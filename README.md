@@ -22,7 +22,7 @@ to the vendor kernel interface.
 | Platform | API support | GPU path | Presentation |
 |---|---|---|---|
 | macOS | **D3D12, Vulkan** | Apple AGX through IOKit (`IOGPU` / `IOAccelerator`) | IOSurface, native window |
-| Linux | **D3D12** | NVIDIA RM/UVM ioctls; AMD KFD/HSA; Intel DRM/GEM | Wayland dmabuf / X11 |
+| Linux | **D3D12** | NVIDIA RM/UVM ioctls; AMD KFD/HSA; Intel DRM/GEM | Wayland dmabuf |
 | Android *(planned)* | **D3D12** | Vendor kernel interfaces: KGSL (Adreno), PVR KMD (PowerVR), mali-kbase (Mali) — Vulkan-free | dma-buf |
 
 It is explicitly **not**:

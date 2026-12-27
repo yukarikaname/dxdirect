@@ -190,7 +190,7 @@ completion and releases retired allocations.
 ## 5. Presentation
 
 - **Linux**: swapchain images allocated in the backend (VRAM), exported as dmabuf or
-  copied into a Wayland shm buffer; target Wayland first, X11 later.
+  copied into a Wayland shm buffer; Wayland only.
 - **macOS**: IOSurface-backed textures presented through a CoreAnimation layer or through
   cocoa-way's Wayland surface; never a `CAMetalLayer`.
 - The frontend's presenter (scaling, gamma) stays shared; only the layer/commit function
