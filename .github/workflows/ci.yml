@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Test workspace (with macOS AGX examples)
+        if: matrix.os == 'macos-latest'
+        run: cargo test --workspace --features dxd-agx/agx-examples
+      - name: Check workspace
+        run: cargo check --workspace
+
+  linux-target-check:
+    name: cross-target check (linux x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Check linux vendor line
+        run: cargo check --workspace --target x86_64-unknown-linux-gnu

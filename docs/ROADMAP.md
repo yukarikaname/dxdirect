@@ -1,0 +1,332 @@
+# Roadmap
+
+Scope (ADR-0003, ADR-0006): **D3D12 on macOS and Linux, Vulkan on macOS only**
+(Linux Vulkan is already served natively by Mesa; D3D11 is dropped), direct-to-GPU,
+Rust-first. Milestones are evidence-gated: each ends with a runnable artifact and
+recorded output. No milestone claims game support without a recorded game run.
+
+## M0 — Repository, architecture and core skeleton (done)
+
+- Project repo `dxdirect` initialized; agx-g16 and agx-vulkan-research merged in
+  (`backends/agx/`, `research/agx-vulkan/`).
+- Decisions recorded: ADR-0002 (Rust core), ADR-0003 (scope); the former
+  source-selection and D3D11-reinstatement ADRs were removed by ADR-0006.
+- `crates/dxd-core` Rust skeleton: buffer/resource model, validated command recording,
+  fence timeline, `Backend` trait, mock backend tests; `crates/dxd-ffi` C ABI with a
+  passing C smoke test (`tools/test-c-abi.sh`).
+
+## M1 — macOS AGX bring-up on this machine (G18, macOS 27)
+
+First direct-GPU evidence on Apple Silicon:
+
+1. Service-name probing for AGX generations (done: G13–G18 list in `backends/agx`).
+2. Fence completion: macOS 27 IOSurface `WAIT_SIGNALED_VALUE` times out; queue-side
+   `WAIT_EVENT` retires correctly (done, recorded in triangle diagnostics).
+3. Pixel proof: render pass must land visible pixels in an IOSurface (sentinel-prefill
+   readback). **In progress** — commands retire but surfaces still read back untouched;
+   investigating surface transaction/APPEND_TRANSACTION (`kIOReturnBadArgument`) and
+   render-target mapping on G18.
+4. Success criterion: HLSL-authored (DXIL) shader reaches an IOSurface, verified by
+   readback, with no Metal and no Vulkan calls in the process.
+
+## M1L — Linux NVIDIA compute smoke test on itx (RTX 5060)
+
+Prove the dxil-spirv → SPIR-V → NIR → NAK → RM/UVM pipeline on our own hardware. Compile
+inside a **distrobox** on itx (Ubuntu 26.04 container), not on the Fedora host.
+
+Status (2026-12-25):
+
+1. ✅ CPU checks green in the distrobox (12/12; `NDX12_TEST_ROOT` must be a
+   container-local root-owned dir — `/var/tmp`; `/tmp` shows as uid 65534 and
+   `$HOME` as uid 1000 inside the rootless container, both failing the
+   fetch-receipt ownership check for euid 0).
+2. ✅ Pinned deps fetched (669 MB cache, receipt PASS) and **built** for the `rtx`
+   target in ~124 s (targeted ninja/cmake: NAK/nil libs + dxil-spirv against system
+   llvm-21; `deps.json` written, `BUILD_EXIT=0`). intel/amd deferred to M6.
+3. Hardware vs pins: itx GPU is **GB206 RTX 5060 = PCI 10de:2d05, SM120 (compute
+   cap 12.0), driver 620.85.02 (open kernel module)**; upstream is pinned to
+   **RTX 4090 = 10de:2684, SM89 (Ada), driver 615.78.08**. The pinned Mesa NAK
+   **already supports Blackwell** (`sm120_instr_latencies`, `BLACKWELL_COMPUTE_A
+   = 0xCDC0`, `BLACKWELL_A = 0xCD97`, Blackwell QMD paths) — the lift is gates +
+   retarget, not new compiler capability.
+
+Gate inventory for the local lift (all in the itx checkout `~/dxdirect-ref/native-dx12-linux`):
+
+- `backends/nvidia/runtime/native_bootstrap.py`: `host['model'].endswith('GeForce
+  RTX 4090')`, `host['card']['device'] == 0x2684`, driver string must appear in
+  `/proc/driver/nvidia/version`, and `abi.json`'s `probe.headers` provenance must
+  equal `nvidia-open-gpu-kernel-modules <driver> export (hashes in SOURCE_LEDGER.md)`
+  — so **abi.json must be regenerated from 620.85.02 headers** (probe:
+  `tools/abi/nvidia_probe.c`; headers not on the itx host yet — fetch the matching
+  NVIDIA tag or extract from Fedora's nvidia-open source).
+- `backends/nvidia/runtime/linux_backend.py`: `CARD_GPU_PROFILE` vendor/device check.
+- `backends/nvidia/compiler/affine/nvidia_batch_compile.c` (+ `parallel_sort/base`):
+  `nv_device_info{device_id=0x2684, chipset=0x192, sm=89, cls_compute=0xc9c0}` and
+  a hard `sm != 89` guard → retarget to GB206 (`device_id=0x2d05, sm=120,
+  cls_compute=0xCDC0`, warp/smem limits from nil's GB20x profile).
+- Plan/admission: the bootstrap is a hash-pinned one-shot executor (`BOOTSTRAP_ENTRY_PIN`
+  self-hash, interpreter/runtime/library/abi pins, admission binding, owner-GO
+  evidence). A local experiment regenerates the plan from live host probes + re-pins
+  after patching (the CPU-only tests show the plan dict shape). Owner GO = this
+  local experiment, authorized by the machine owner.
+
+Run + evidence plan: smallest `affine-u32` workload → GPU readback vs CPU reference
+→ record driver ABI version, QMD/NAK output, completion mechanism, readback hash.
+Known risk: RM/UVM ABI drift 615→620 and Blackwell QMD differences (the abi
+regeneration + probe comparison surfaces both).
+
+### M1L lift progress (2026-12-25, itx checkout commit 845ab9f, tool: `tools/m1l-lift.py`)
+
+Done (all CPU-side, reproducible via `podman exec -u 1000:1000 ndx12-ubuntu python3 ~/m1l-lift.py`):
+
+1. ✅ **620.85.02 headers fetched** (codeload tarball; the Mac's git fetch hits a
+   proxy sha256/sha1 mismatch, tarball works) and **abi.json regenerated**: all 73
+   closure headers present, `probe.headers` → `…620.85.02 export…`. **ABI drift
+   615→620 = 2 structs** (`NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` 28→32 B, new
+   `hObjectError`@0; `NV_CTXSHARE_ALLOCATION_PARAMETERS` 12→16 B), **0 constants** —
+   both sit on the channel-allocation path, so runtime blob builders must be checked.
+2. ✅ Gates patched: bootstrap model/device (`RTX 5060`/`0x2d05`), `CARD_GPU_PROFILE`,
+   and the *actually linked* compiler entry `dxil_shared/compile.c` (its own `main`;
+   `nvidia_batch_compile.c`'s main is GC'd as `legacy_spirv_main`) via `NDX12_SM=120`
+   → `device_id=0x2d05, cls_compute=0xCDC0`; QMD buffer made adaptive.
+3. ✅ Re-pin chain: `ABI_SHA` constants (replacement_inputs/mapping_flags), 54
+   `@PACKAGE@` entries of `runtime_inputs.json`; **libndxwords.so rebuild is
+   byte-identical to the upstream pin** (`a60ddcb4…`, 13848 B).
+4. ✅ **SM120 compile green**: `affine_u32.hlsl` → DXC → DXIL reader → NIR → NAK:
+   960 B code, 60 instrs, 24 GPRs, 0 spills, real Blackwell NAK IR (`shf.l`/`iadd3`/
+   `isetp` + delay annotations). SM89 regression still green.
+5. ⚠️ **Blackwell QMD = 384 B vs Ada 256 B** (`nak_qmd_size_B` via `Qmd5_0`) — the
+   upstream fixed 256 B buffer would have silently failed; adaptive buffer caught it.
+
+6. ✅ **Full pinned pipeline green** (itx commit 6a04236, tool:
+   `tools/m1l-build-pipeline.py`): `build.py --targets rtx` →
+   `{"status": "OFFLINE_BUILD_CPU_VERIFIED", "gpu": "NOT_RUN"}` on the lifted
+   tree. Required re-pinning `sources.lock.json` + `tools/runtime/templates.json`
+   and canonicalizing abi.json to the installer's `encode()` form (indent=2,
+   sort_keys — otherwise `repin_json` re-encoding changes the hash and the
+   installed `ABI_SHA` binding breaks). SM89 artifacts rebuild **byte-identical
+   to the upstream pins** — the rebuilt toolchain is deterministic.
+
+7. ✅ **Blackwell runtime wiring CPU-verified** (itx commit 594d0ba, tool:
+   `tools/m1l-runtime-blackwell.py` + `tools/qmd-blackwell-table.py`): full
+   `build.py --targets rtx` → `OFFLINE_BUILD_CPU_VERIFIED` with the Blackwell
+   path live — Qmd5_0 seed validation (major=5, QMD_TYPE=GRID_CTA, group 0x1f,
+   SHIFTED4/6 program+cbuffer addresses) against the installed 384 B artifact,
+   compare_affine sm120 branch, CDC0 push class, 960 B/384 B profile check in
+   verify.py (normal + optimized). Field table extracted from the pinned Mesa
+   (`clcdc0qmd.h` @ d1e369d8) with semantics cross-checked against `nak/qmd.rs`
+   macros; all NVC9C0 push method addresses verified identical in NVCDC0.
+   Installer quirks handled: templates artifact rows must mirror build.py's
+   receipt serialization; `inspect_affine` has a second hidden 256 B check;
+   repin_json makes package-level stale artifact hashes self-heal at install.
+
+8. ✅✅ **M1L GPU READBACK PROOF** (itx commit c0c7ed0): the full native path
+   executed on the real RTX 5060 and the output is **bit-exact vs the CPU
+   reference** — 128/128 words match `affine_reference.expected()`; official
+   `native_bootstrap.py --execute` reached phase CLOSED / owners 0 with the
+   evidence bundle committed (identity.json, bootstrap-events.json,
+   control.bin, input/output/guard slot images). Tool chain:
+   `tools/m1l-lift.py` → `tools/m1l-runtime-blackwell.py` →
+   `tools/m1l-plan-builder.py` (+ `m1l-exec-harness.py`, `m1l-alloc-probe.py`).
+
+   620.85.02/GB206 driver discoveries (each a documented LOCAL M1L patch):
+   - compute class **BLACKWELL_COMPUTE_B 0xCEC0** (g_gpu_class_list.c: GB206
+     uses B, not A); ADA_COMPUTE_A and BLACKWELL_COMPUTE_A → NOT_SUPPORTED
+   - shader shared-memory window must be **4GB-aligned on Hopper+** (NVK:
+     `1ULL<<32`); Ada's 0xfe000000 → Xid 69 at SET_SHADER_SHARED_MEMORY_WINDOW_B
+   - **NV01_MEMORY_SYSTEM** required (LOCAL_USER → INVALID_ARGUMENT 0x1F)
+   - GET_CTX_BUFFER_INFO denied (0x1B) → REPORTED_TOTAL_SIZE region profile
+   - map replies normalized (MAPPING_DIRECT + CACHING CACHED); arena map
+     identity aligned with the M1 layer's discipline (handles+length only)
+   - GSP-RM updates USERD GPGet/GPPut lazily → ring checks accept observed
+   - kernel 7.3 statx st_dev ≠ maps major:minor → libndxwords image check
+     relaxed to inode+path+RX
+   - rm_arena.py carries its own ABI_SHA (missed by the first re-pin pass)
+
+Remaining for M1L execution (next increment):
+
+- Regenerate `@ARTIFACTS@/nvidia/affine/{shader.bin,qmd,info.bin,json}` from the SM120
+  compile and re-pin those `runtime_inputs.json` entries (installer layout:
+  `@ARTIFACTS@`/`@HEADERS@` are siblings of the package root).
+- Blackwell QMD runtime support: `@HEADERS@` ships Ada class headers
+  (`clc9c0.h`, `clc9c0qmd.h`); the Python QMD builders (`qmd_images`/`qmd_bits` +
+  `qmd_fields.json`) encode the 256 B Ada layout — needs a `clcdc0`/`Qmd5_0` field
+  table and a runtime branch keyed on `cls_compute`.
+- Plan builder (live host probes: `/proc/driver/nvidia/{version,gpus/…/information}`,
+  PCI sysfs, device-node major/minor) + admission + owner-GO evidence, then
+  `native_bootstrap.py --verify-only` → `--execute` detached with stdio to files.
+- Chipset id for GB206 is provisional (`0x1a6`, QMD-uuid informational only; feeds no
+  compile/QMD semantics — verified: only `cls_compute` + smem fields are consumed).
+
+## M2 — First D3D12 triangles (+ macOS Vulkan triangle) on direct GPU
+
+Two parallel tracks:
+
+- **macOS AGX**: port `backends/agx` knowledge into the Rust AGX backend; build Mesa's
+  NIR → AGX compiler as a library on macOS; D3D12 (DXIL) clear+draw triangles and a
+  Vulkan compute/triangle through `libdxdirect_vk`; pixel-verify via readback.
+- **Linux NVIDIA**: bridge the D3D12 frontend onto the M1L backend;
+  clear + draw a triangle into a buffer. (No Vulkan work on Linux — Mesa serves it.)
+
+Success criterion: HLSL shaders (DXIL from D3D12) reach a readback
+buffer or screen through dxdirect on each platform, and on macOS a Vulkan SPIR-V shader
+does too via the ICD — no Metal, no Vulkan runtime in the D3D path (verified via
+`DYLD_PRINT_LIBRARIES`/`ltrace`).
+
+## M2.5 — macOS Vulkan ICD productization
+
+- Fold `research/agx-vulkan` into `libdxdirect_vk` over the shared Rust AGX backend.
+- `vulkaninfo` enumerates the device; compute fill + verified readback; then render
+  passes, graphics pipeline, swapchain via IOSurface/cocoa-way.
+- No MoltenVK, KosmicKrisp or Metal in the process; verify with `DYLD_PRINT_LIBRARIES`.
+
+## M3 — D3D12 feature completion (both OSes)
+
+- D3D12: vertex/index buffers, descriptors/root signatures, draw/draw-indexed, pipeline
+  state objects, fences, timeline semaphores; input assembler, constant buffers,
+  textures/samplers, render targets/depth, blend/raster/depth state, SRV/UAV,
+  map/dirty regions.
+- Linux Wayland swapchain and macOS IOSurface swapchain.
+- Run simple D3D12 samples under Wine on both OSes (Wine D3D test functions as
+  the conformance baseline); macOS Vulkan conformance subset passes.
+
+## M4 — Real D3D12/Vulkan games and apps
+
+- The D3D12 frontend path (command lists/allocators/queues, descriptor heaps, PSO
+  caching, shader cache for DXIL).
+- First real games: a D3D12 title on Linux NVIDIA and macOS AGX; a
+  Vulkan title on macOS via the ICD.
+
+## M4.5 — Wine game validation (gated on M2/M3)
+
+Gated: only after dxdirect's D3D12/Vulkan path (no Metal) works under Wine.
+
+- Precompiled Wine for macOS; test game: any D3D12 title that launches under
+  Wine (community setups as needed).
+- Compare against DX12/Vulkan→Metal translation stacks (e.g. DXVK+MoltenVK,
+  DXMT/Mullion — external projects, not vendored) on the same machine.
+
+## M5 — Performance baseline and comparison
+
+- Compare on identical hardware/workloads:
+  - dxdirect direct backend,
+  - DXMT/Mullion on Metal (macOS) and DXVK/vkd3d-proton on Vulkan (Linux),
+  - MoltenVK/KosmicKrisp for Vulkan on macOS, Mesa Vulkan on Linux,
+  - native Windows where available.
+- Measure CPU frame time (submission/validation), GPU time, shader compile time, memory.
+
+## M6 — AMD / Intel Linux backends and polish
+
+- AMD: direct DRM/AMDGPU submission (radeonsi/ACO as source reference and stepping stone).
+- Intel: Iris/BRW stepping stone, then direct.
+- macOS: present, resize, vsync, multi-threaded command recording.
+
+## Immediate next actions
+
+Status 2026-12-26 (see `backends/agx/NOTES-macos27-G18.md` for the full mechanism
+log). The macOS AGX path went from "render-pass hang" to **real GPU execution in
+pure Rust**:
+
+1. [M1] **Native TRAP0 path fully cracked and ported to Rust** (`crates/dxd-agx`):
+   - BO allocation via sel-0x09 (root-caused the kIOReturnIPCError: IOConnectCallMethod's
+     struct counts are `size_t`, not u32);
+   - pure-Rust replay of the captured add-compute (PASS 5/5, ~40 ms/run): queue
+     bring-up, VA learning, resource restores, trap0 {2,1,0,cb0,cb1};
+   - dxdirect-controlled execution: own input data, CDM thread-count words,
+     **single-byte shader opcode rewrites** (fadd↔fmul↔ffma, located by
+     m6_add/m6_mul/m6_sub/m6_fma/m6_copy capture diffs), **GPU-proven binding
+     redirection** (rid = resource_rid + byte offset), persistent
+     `NativeSession` with multiple leak-free dispatches;
+   - **AgxBackend executes real GPU copies** (region-staged, chunked to the
+     16 KiB budget, host fallback for denormal/-0/NaN payloads and oversizes).
+   Remaining M1 frontiers: bind fresh large resources (rid latches at first
+   creation; parent/cookie semantics open), author whole kernels (full G18G
+   instruction encoding), then the graphics spine (VDM/render passes) and the
+   legacy TRAP4 render stall.
+2. [M1L] itx: distrobox deps installed; Native-DX12-Linux CPU checks green
+   (12/12); pinned deps built for `rtx`; next: lift the 4090 gate to the RTX
+   5060 (SM120), compute readback.
+3. [Core] Descriptor/binding model + textures done; frontend F0–F1d green
+   (COM classes, D3D12CreateDevice, ABI v3.1/3.2, RTS0, binding end-to-end on
+   the mock). `dxd_device_create(DXD_BACKEND_AGX)` opens the real GPU on macOS;
+   C ABI test round-trips a buffer through real AGX memory. Next: run the
+   frontend spine against the AGX backend and wire Wine's d3d12 once the
+   graphics spine lands.
+
+## Linux vendor expansion — owner directive 2026-12-27: support NVIDIA + AMD + Intel simultaneously
+
+Owner directive: the Linux D3D12 backend must support NVIDIA, AMD and Intel
+(not NVIDIA-only indefinitely). Reality check recorded up front:
+
+- **Hardware**: itx has ONLY the RTX 5060 (lspci: one VGA, GB206; no AMD/Intel
+  iGPU). The Mac is Apple silicon. We have NO AMD/Intel GPU on hand — device
+  validation for those vendors needs borrowed/remote hardware or trusting
+  reference data. Stated plainly, not hidden.
+- **NDX12 reference maturity** (reference/native-dx12-linux, v0.1.9):
+  NVIDIA = the only qualified execution path (community benchmarks + our M1L
+  bit-exact readback). AMD = CPU-side checks only (144-line RadeonSI adapter;
+  "AMD GPU benchmark has not yet been qualified"; "Full AMD frontend and
+  device execution have not been qualified"). Intel = early Iris Xe exploration
+  (966-line Gallium/Iris backend; "does not yet include a qualified Intel GPU
+  performance benchmark"; "does not establish GPU execution"). So the
+  vendor-specific kernel-interface work for AMD/Intel is OURS to build, using
+  Mesa as the compiler reference (ACO for AMD, brw/ANV-NIR for Intel) and
+  NDX12's scaffolds as starting points, not as proven code.
+- **Plan** (same lift pattern M1L proved on NVIDIA: gates + retarget + ABI
+  re-pin + exec-harness):
+  1. NVIDIA first (in progress): M1L timed harness on itx → head-to-head vs
+     NDX12 benchmark v0.1.9 on the same RTX 5060.
+  2. AMD: KFD (amdgpu compute queues via /dev/kfd — a clean userspace HSA
+     interface, unlike NVIDIA's RM ioctl maze) + ACO (NIR→AMDGPU ISA).
+     Compile-and-execute affine smoke test when AMD hardware is available.
+  3. Intel: i915/xe DRM exec + Mesa NIR→brw. Same smoke-test pattern.
+  4. The dxdirect execution discipline (pre-encoded streams, batched
+     submits, zero per-dispatch API processing — the proven Mac win) lives
+     ABOVE the vendor layer and applies to all three vendors unchanged;
+     each vendor backend is only "how to talk to that kernel".
+- **NVK relationship** (recorded per owner question): we do NOT run through
+  NVK/Mesa's Vulkan stack — we sit one layer below it (direct RM/UVM), while
+  sharing the same NAK-level compiler code and driver-ABI knowledge. Going
+  via NVK would re-add a translation layer and re-join the category we beat.
+
+## Android — owner directive 2026-12-27: bypass Vulkan, direct vendor kernel GPU interfaces
+
+Owner directive: add Android support to the roadmap — BYPASS VULKAN,
+targeting PowerVR (Pixel 11's GPU, per owner), Qualcomm (Adreno) and
+MediaTek (Mali). Same philosophy as the Linux line: dxdirect's
+execution discipline sits on vendor kernel interfaces; no Vulkan
+runtime in the path.
+
+### Vendor kernel interfaces (all three have OPEN kernel drivers)
+| Vendor | Kernel interface | Compiler/ISA reference | Status |
+|---|---|---|---|
+| Qualcomm (Adreno) | KGSL — /dev/kgsl-3d0, uapi include/uapi/linux/kgsl-3d0.h (upstream); a6xx+ command streams | Mesa freedreno: ir3 compiler + KGSL submission code (open) | best-documented of the three |
+| PowerVR (Pixel 11) | Imagination open PVR KMD (pvrsrvkm lineage; /dev/pvrsrv*) | PowerVR ISA docs + Imagination open tooling (least public of the three) | owner-designated Pixel 11 target |
+| MediaTek (Mali) | ARM open mali-kbase (/dev/mali0); job-slot submission | Panfrost/PanVK NIR chain (Valhall CSF; NIR is the shared intermediate) | kbase driver open; Valhall-without-Vulkan is the hard part |
+
+### Architecture
+- New crate `crates/dxd-android` (pattern of crates/dxd-linux): vendor
+  modules kgsl / pvr / kbase, each implementing the vendor execution
+  surface (dxd-linux's VendorDevice trait shape, or dxd-core's Backend
+  directly once the glue layer lands).
+- Shader chain: DXIL -> SPIR-V (dxil-spirv, pinned) -> NIR -> vendor ISA
+  (ir3 for Adreno; PowerVR compiler for PVR; Panfrost-style NIR->CSF
+  output for Mali). Same shape as the Linux line's ACO/brw seams.
+- The precondition for "bypass Vulkan" holds for all three: open
+  kernel drivers exist (KGSL upstream, PVR KMD open-sourced by
+  Imagination, mali-kbase open-sourced by ARM).
+
+### Verification plan (hardware required)
+- No Android device on hand — same owner directive as the Linux line:
+  code first, verify on borrowed hardware.
+- First-run order (documentation density): KGSL (Adreno) -> mali-kbase
+  (Mali) -> PVR (PowerVR; least public documentation, highest risk).
+- Bit-exact readback vs CPU model is the acceptance gate, same
+  discipline as M1L on NVIDIA.
+
+### Why this line exists
+The end goal (Windows D3D12 programs on Android — the Winlator-class
+compatibility story) needs a Vulkan-free D3D12 execution foundation;
+and dxdirect's direct-execution discipline (proven on Mac: 0.108-0.6
+us/dispatch, 57-99.8% below the translation stacks) is vendor-agnostic
+by design — Android vendors plug into the same core.

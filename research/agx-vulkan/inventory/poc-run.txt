@@ -1,0 +1,15 @@
+[POC] P1 bootstrap device: AGXG18GDevice (name=Apple M6)
+[POC] P1 _acceleratorPort=11011 _deviceRef=0x104fb68a0
+[POC] P1 classes: famDevice=ok famQueue=ok descInternal=ok
+[POC] P2 descriptor: 0x104fbed60 class=MTLCommandQueueDescriptorInternal
+[POC] P2 descriptor _maxCommandBufferCount=64 _qosLevel=2 _devicePartition=0
+[POC] P2 queue created via -[AGXG18GFamilyCommandQueue initWithDevice:descriptor:]
+[POC] P2 private queue: 0x104fc2230 class=AGXG18GFamilyCommandQueue
+[POC] P3 command buffer: 0x104fc2950 class=AGXG18GFamilyCommandBuffer
+[POC] P3b buffer: 0x104fc5350 class=AGXG18GFamilyBuffer
+[POC] P3b contents readback: PASS (first bytes a0 a1 a2 a3)
+[POC] P4 skipped (max_phase=5 encode_ok=0)
+[POC] P5 queue responds to submitCommandBuffers:count:: yes
+[POC] P5 committed via -[AGXG18GFamilyCommandBuffer commit] (internal scheduler submits)
+[POC] P5 buffer final status=4 (3=Completed 4=Error; see FINDINGS for the status quirk)
+POC_DONE

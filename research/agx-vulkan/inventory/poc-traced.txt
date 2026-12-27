@@ -1,0 +1,30 @@
+[TRACE] hooked -[IOGPUMetalCommandQueue submitCommandBuffers:count:] (orig=0x19ab49cbc)
+[TRACE] init hooks installed (register=0x19ab6e2b4 regService=0x19ab4d398 initPort=0x19ab4d9ac newQueue=0x19ab4eaf4)
+[TRACE] lazy accel-service hook installed (init=0x19ad43c58)
+[TRACE] -[MTLIOAccelService initWithAcceleratorPort:deviceClass:] CALLED port=11267 deviceClass=AGXG18GDevice
+[TRACE] backtrace @accelServiceInit:
+   #0 Metal+0x1c48c0
+   #1 libdispatch.dylib+0x1a6c0
+   #2 libdispatch.dylib+0x109f8
+   #3 Metal+0x1c49a4
+   #4 Metal+0x1c50d8
+   #5 Metal+0x154f0
+[TRACE] lazy G18 hooks installed (initPort=0x258bdf46c qInit=0x258c70d80 famNewQ=0x258bd55f8)
+[POC] P1 bootstrap device: AGXG18GDevice (name=Apple M6)
+[POC] P1 _acceleratorPort=11267 _deviceRef=0x102c4ee20
+[POC] P1 classes: famDevice=ok famQueue=ok descInternal=ok
+[POC] P2 descriptor: 0x102c5ad40 class=MTLCommandQueueDescriptorInternal
+[POC] P2 descriptor _maxCommandBufferCount=64 _qosLevel=2 _devicePartition=0
+[TRACE] -[AGXG18GFamilyCommandQueue initWithDevice:descriptor:] CALLED dev=0x102c518f0 desc=0x102c5ad40 descClass=MTLCommandQueueDescriptorInternal
+[POC] P2 queue created via -[AGXG18GFamilyCommandQueue initWithDevice:descriptor:]
+[POC] P2 private queue: 0x102c5e210 class=AGXG18GFamilyCommandQueue
+[POC] P3 command buffer: 0x102c5e930 class=AGXG18GFamilyCommandBuffer
+[POC] P3b buffer: 0x102c61330 class=AGXG18GFamilyBuffer
+[POC] P3b contents readback: PASS (first bytes a0 a1 a2 a3)
+[POC] P4 skipped (max_phase=5 encode_ok=0)
+[POC] P5 queue responds to submitCommandBuffers:count:: yes
+[TRACE] submitCommandBuffers self=0x102c5e210 count=1 cbs0=0x102c5e930
+[TRACE]   cb0 class=AGXG18GFamilyCommandBuffer
+[POC] P5 committed via -[AGXG18GFamilyCommandBuffer commit] (internal scheduler submits)
+[POC] P5 buffer final status=4 (3=Completed 4=Error; see FINDINGS for the status quirk)
+POC_DONE

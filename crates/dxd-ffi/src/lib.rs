@@ -1,0 +1,1244 @@
+//! C ABI for the dxdirect native core.
+//!
+//! The definitions here mirror `include/dxd.h` exactly. The C++ Direct3D
+//! frontend (and later the macOS Vulkan ICD) loads the resulting cdylib and
+//! calls these functions. No panic may unwind across the boundary: every entry
+//! point runs inside `catch_unwind`.
+
+use std::cell::RefCell;
+use std::ffi::{CString, c_char, c_int};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::slice;
+use std::sync::Arc;
+
+use dxd_core::{
+    Backend, BackendKind, BindingKind, BufferDesc, BufferUsage, CommandList, DescriptorBinding,
+    DescriptorSetLayout, DescriptorSlot, Device, Error, Fence, MockBackend, PipelineDesc,
+    PipelineKind, ShaderSource, ShaderStage, TextureDesc, TextureFormat, TextureUsage,
+};
+
+/// C mirror of `dxd_descriptor_slot` in include/dxd.h.
+#[repr(C)]
+pub struct DxdDescriptorSlot {
+    pub index: u32,
+    pub kind: c_int,
+}
+
+/// C mirror of `dxd_descriptor_binding` in include/dxd.h.
+#[repr(C)]
+pub struct DxdDescriptorBinding {
+    pub slot: u32,
+    pub kind: c_int,
+    pub resource: u64,
+}
+
+const DXD_ABI_VERSION: u32 = 3;
+
+const DXD_OK: c_int = 0;
+const DXD_ERR_UNSUPPORTED: c_int = -1;
+const DXD_ERR_INVALID_ARGUMENT: c_int = -2;
+const DXD_ERR_OUT_OF_MEMORY: c_int = -3;
+const DXD_ERR_DEVICE_LOST: c_int = -4;
+const DXD_ERR_BACKEND: c_int = -5;
+const DXD_ERR_PANIC: c_int = -6;
+
+const DXD_BACKEND_MOCK: i32 = 0;
+
+const DXD_BUFFER_USAGE_COPY_SRC: u32 = 1 << 0;
+const DXD_BUFFER_USAGE_COPY_DST: u32 = 1 << 1;
+const DXD_BUFFER_USAGE_SHADER_READ: u32 = 1 << 2;
+const DXD_BUFFER_USAGE_SHADER_WRITE: u32 = 1 << 3;
+const DXD_BUFFER_USAGE_HOST_VISIBLE: u32 = 1 << 4;
+
+thread_local! {
+    static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
+
+fn set_last_error(message: &str) {
+    let cleaned = message.replace('\0', " ");
+    let cstring = CString::new(cleaned).unwrap_or_default();
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = Some(cstring));
+}
+
+fn clear_last_error() {
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn error_code(error: &Error) -> c_int {
+    match error {
+        Error::Unsupported(what) => {
+            set_last_error(&format!("unsupported: {what}"));
+            DXD_ERR_UNSUPPORTED
+        }
+        Error::InvalidArgument(what) => {
+            set_last_error(&format!("invalid argument: {what}"));
+            DXD_ERR_INVALID_ARGUMENT
+        }
+        Error::OutOfMemory => {
+            set_last_error("out of memory");
+            DXD_ERR_OUT_OF_MEMORY
+        }
+        Error::DeviceLost => {
+            set_last_error("device lost");
+            DXD_ERR_DEVICE_LOST
+        }
+        Error::Backend(message) => {
+            set_last_error(&format!("backend error: {message}"));
+            DXD_ERR_BACKEND
+        }
+        Error::Status(code) => {
+            set_last_error(&format!("backend status {code}"));
+            DXD_ERR_BACKEND
+        }
+    }
+}
+
+fn guard<F>(body: F) -> c_int
+where
+    F: FnOnce() -> Result<(), c_int>,
+{
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(Ok(())) => DXD_OK,
+        Ok(Err(code)) => code,
+        Err(_) => {
+            set_last_error("panic in dxd ffi");
+            DXD_ERR_PANIC
+        }
+    }
+}
+
+fn map_result<T>(result: dxd_core::Result<T>) -> Result<T, c_int> {
+    result.map_err(|error| error_code(&error))
+}
+
+/// Opaque device handle exposed to C.
+pub struct DxdDevice {
+    inner: Device,
+}
+
+/// Opaque command list handle exposed to C.
+pub struct DxdCommandList {
+    inner: CommandList,
+}
+
+/// Opaque D3D12-style fence handle exposed to C (ABI v3).
+pub struct DxFence {
+    inner: Fence,
+}
+
+/// # Safety
+/// `device` must be null or a pointer returned by [`dxd_device_create`] that
+/// has not been destroyed.
+unsafe fn device_ref<'a>(device: *const DxdDevice) -> Result<&'a DxdDevice, c_int> {
+    if device.is_null() {
+        set_last_error("device handle is null");
+        return Err(DXD_ERR_INVALID_ARGUMENT);
+    }
+    // SAFETY: guaranteed by the caller contract above.
+    Ok(unsafe { &*device })
+}
+
+/// # Safety
+/// `list` must be null or a live pointer returned by [`dxd_cmdlist_create`].
+unsafe fn list_ref<'a>(list: *const DxdCommandList) -> Result<&'a DxdCommandList, c_int> {
+    if list.is_null() {
+        set_last_error("command list handle is null");
+        return Err(DXD_ERR_INVALID_ARGUMENT);
+    }
+    // SAFETY: guaranteed by the caller contract above.
+    Ok(unsafe { &*list })
+}
+
+/// # Safety
+/// `fence` must be null or a pointer returned by [`dxd_fence_create`] that has
+/// not been destroyed, and the caller promises exclusive mutable access for
+/// the duration of the call.
+unsafe fn fence_mut<'a>(fence: *mut DxFence) -> Result<&'a mut DxFence, c_int> {
+    if fence.is_null() {
+        set_last_error("fence handle is null");
+        return Err(DXD_ERR_INVALID_ARGUMENT);
+    }
+    // SAFETY: guaranteed by the caller contract above.
+    Ok(unsafe { &mut *fence })
+}
+
+/// # Safety
+/// `list` must be null or a live pointer returned by [`dxd_cmdlist_create`].
+unsafe fn list_mut<'a>(list: *mut DxdCommandList) -> Result<&'a mut DxdCommandList, c_int> {
+    if list.is_null() {
+        set_last_error("command list handle is null");
+        return Err(DXD_ERR_INVALID_ARGUMENT);
+    }
+    // SAFETY: guaranteed by the caller contract above.
+    Ok(unsafe { &mut *list })
+}
+
+fn out_ptr<T>(out: *mut T) -> Result<(), c_int> {
+    if out.is_null() {
+        set_last_error("output pointer is null");
+        return Err(DXD_ERR_INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+fn decode_usage(bits: u32) -> Result<BufferUsage, c_int> {
+    if bits & !0x1f != 0 {
+        set_last_error("unknown buffer usage bit");
+        return Err(DXD_ERR_INVALID_ARGUMENT);
+    }
+    Ok(BufferUsage {
+        copy_src: bits & DXD_BUFFER_USAGE_COPY_SRC != 0,
+        copy_dst: bits & DXD_BUFFER_USAGE_COPY_DST != 0,
+        shader_read: bits & DXD_BUFFER_USAGE_SHADER_READ != 0,
+        shader_write: bits & DXD_BUFFER_USAGE_SHADER_WRITE != 0,
+        host_visible: bits & DXD_BUFFER_USAGE_HOST_VISIBLE != 0,
+    })
+}
+
+fn decode_stage(stage: i32) -> Result<ShaderStage, c_int> {
+    match stage {
+        0 => Ok(ShaderStage::Vertex),
+        1 => Ok(ShaderStage::Hull),
+        2 => Ok(ShaderStage::Domain),
+        3 => Ok(ShaderStage::Geometry),
+        4 => Ok(ShaderStage::Pixel),
+        5 => Ok(ShaderStage::Compute),
+        _ => {
+            set_last_error("unknown shader stage");
+            Err(DXD_ERR_INVALID_ARGUMENT)
+        }
+    }
+}
+
+fn decode_backend(kind: i32) -> Result<BackendKind, c_int> {
+    match kind {
+        DXD_BACKEND_MOCK => Ok(BackendKind::Mock),
+        1 => Ok(BackendKind::Agx),
+        2 => Ok(BackendKind::NvidiaRm),
+        3 => Ok(BackendKind::AmdDrm),
+        4 => Ok(BackendKind::IntelDrm),
+        _ => {
+            set_last_error("unknown backend kind");
+            Err(DXD_ERR_INVALID_ARGUMENT)
+        }
+    }
+}
+
+fn encode_backend(kind: BackendKind) -> i32 {
+    match kind {
+        BackendKind::Mock => 0,
+        BackendKind::Agx => 1,
+        BackendKind::NvidiaRm => 2,
+        BackendKind::AmdDrm => 3,
+        BackendKind::IntelDrm => 4,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dxd_abi_version() -> u32 {
+    DXD_ABI_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dxd_error_string(status: c_int) -> *const c_char {
+    match status {
+        DXD_OK => c"ok".as_ptr(),
+        DXD_ERR_UNSUPPORTED => c"unsupported".as_ptr(),
+        DXD_ERR_INVALID_ARGUMENT => c"invalid argument".as_ptr(),
+        DXD_ERR_OUT_OF_MEMORY => c"out of memory".as_ptr(),
+        DXD_ERR_DEVICE_LOST => c"device lost".as_ptr(),
+        DXD_ERR_BACKEND => c"backend error".as_ptr(),
+        DXD_ERR_PANIC => c"panic".as_ptr(),
+        _ => c"unknown status".as_ptr(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dxd_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| match &*slot.borrow() {
+        Some(message) => message.as_ptr(),
+        None => c"".as_ptr(),
+    })
+}
+
+/// # Safety
+/// `out_device` must be a valid writable pointer. On success it receives a
+/// handle that must be released with [`dxd_device_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create(
+    kind: i32,
+    out_device: *mut *mut DxdDevice,
+) -> c_int {
+    guard(|| {
+        out_ptr(out_device)?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_device = ptr::null_mut() };
+        let kind = decode_backend(kind)?;
+        let backend: Arc<dyn Backend> = match kind {
+            BackendKind::Mock => Arc::new(MockBackend::new()),
+            #[cfg(target_os = "macos")]
+            BackendKind::Agx => match dxd_agx::AgxBackend::new() {
+                Ok(backend) => Arc::new(backend),
+                Err(error) => {
+                    set_last_error(&format!("agx device open failed: {error}"));
+                    return Err(DXD_ERR_BACKEND);
+                }
+            },
+            #[allow(unreachable_patterns)]
+            _ => {
+                let error = Error::Unsupported("backend not implemented yet");
+                return Err(error_code(&error));
+            }
+        };
+        let device = map_result(Device::new(backend))?;
+        // SAFETY: out_device is valid per the caller contract.
+        unsafe {
+            *out_device = Box::into_raw(Box::new(DxdDevice { inner: device }));
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be null or a live handle from [`dxd_device_create`]. It must
+/// not be used after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_destroy(device: *mut DxdDevice) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !device.is_null() {
+            // SAFETY: ownership returns to Rust here.
+            drop(unsafe { Box::from_raw(device) });
+        }
+    }));
+}
+
+/// # Safety
+/// `device` must be null or a live device handle.
+/// Returns a dxd_backend_kind value, or -1 if `device` is not valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_backend_kind(device: *const DxdDevice) -> i32 {
+    clear_last_error();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let device = unsafe { device_ref(device) }?;
+        Ok::<i32, c_int>(encode_backend(device.inner.backend().kind()))
+    })) {
+        Ok(Ok(kind)) => kind,
+        Ok(Err(_)) => -1,
+        Err(_) => {
+            set_last_error("panic in dxd ffi");
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `device` must be a live device handle, `out_buffer` a valid writable
+/// pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create_buffer(
+    device: *mut DxdDevice,
+    size: u64,
+    usage: u32,
+    out_buffer: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_buffer)?;
+        let usage = decode_usage(usage)?;
+        let desc = map_result(BufferDesc::new(size, usage))?;
+        let id = map_result(device.inner.create_buffer(desc))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_buffer = id.0 };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_destroy_buffer(device: *mut DxdDevice, buffer: u64) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        map_result(device.inner.destroy_buffer(dxd_core::BufferId(buffer)))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `data` must point to `len` readable
+/// bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_write_buffer(
+    device: *mut DxdDevice,
+    buffer: u64,
+    offset: u64,
+    data: *const u8,
+    len: usize,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        if data.is_null() && len != 0 {
+            set_last_error("data pointer is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        // SAFETY: caller guarantees len readable bytes when non-null; a null
+        // pointer with len == 0 yields an empty slice.
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(data, len) }
+        };
+        // SAFETY: write_buffer needs a host-visible buffer, validated by the backend.
+        map_result(
+            device
+                .inner
+                .backend()
+                .write_buffer(dxd_core::BufferId(buffer), offset, bytes),
+        )?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `dst` must point to `len` writable
+/// bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_read_buffer(
+    device: *const DxdDevice,
+    buffer: u64,
+    offset: u64,
+    dst: *mut u8,
+    len: usize,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        if dst.is_null() && len != 0 {
+            set_last_error("destination pointer is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        // SAFETY: caller guarantees len writable bytes when non-null.
+        let bytes = if len == 0 {
+            &mut [][..]
+        } else {
+            unsafe { slice::from_raw_parts_mut(dst, len) }
+        };
+        map_result(
+            device
+                .inner
+                .backend()
+                .read_buffer(dxd_core::BufferId(buffer), offset, bytes),
+        )?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `buffer` a live host-visible
+/// buffer; `out_ptr` a valid writable pointer. The mapped pointer stays valid
+/// until `dxd_buffer_unmap` on the same buffer or until the buffer is
+/// destroyed. Backends without a persistent mapping return
+/// `DXD_ERR_UNSUPPORTED` (fall back to write/read_buffer).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_buffer_map(
+    device: *const DxdDevice,
+    buffer: u64,
+    offset: u64,
+    len: usize,
+    mapped_out: *mut *mut u8,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(mapped_out)?;
+        let len64 = u64::try_from(len).map_err(|_| DXD_ERR_INVALID_ARGUMENT)?;
+        let ptr = map_result(
+            device
+                .inner
+                .backend()
+                .map_buffer(dxd_core::BufferId(buffer), offset, len64),
+        )?;
+        // SAFETY: mapped_out validated above; ptr is valid per the backend
+        // contract until unmap/destroy.
+        unsafe { *mapped_out = ptr };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `buffer` must have been mapped with
+/// `dxd_buffer_map` and not yet unmapped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_buffer_unmap(device: *const DxdDevice, buffer: u64) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        map_result(device.inner.backend().unmap_buffer(dxd_core::BufferId(buffer)))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `buffer` a live buffer; `out_address`
+/// a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_buffer_get_gpu_address(
+    device: *const DxdDevice,
+    buffer: u64,
+    out_address: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_address)?;
+        let addr = map_result(
+            device
+                .inner
+                .backend()
+                .buffer_gpu_address(dxd_core::BufferId(buffer)),
+        )?;
+        // SAFETY: out_address validated above.
+        unsafe { *out_address = addr };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `texture` a live texture;
+/// `out_address` a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_texture_get_gpu_address(
+    device: *const DxdDevice,
+    texture: u64,
+    out_address: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_address)?;
+        let addr = map_result(
+            device
+                .inner
+                .backend()
+                .texture_gpu_address(dxd_core::TextureId(texture)),
+        )?;
+        // SAFETY: out_address validated above.
+        unsafe { *out_address = addr };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `bytecode` must point to `len`
+/// readable bytes; `out_shader` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create_shader(
+    device: *mut DxdDevice,
+    stage: i32,
+    source_kind: i32,
+    bytecode: *const u8,
+    len: usize,
+    out_shader: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_shader)?;
+        let stage = decode_stage(stage)?;
+        if bytecode.is_null() && len != 0 {
+            set_last_error("bytecode pointer is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        // SAFETY: caller guarantees len readable bytes when non-null.
+        let bytes = if len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(bytecode, len) }
+        };
+        let source = match source_kind {
+            0 => ShaderSource::Dxbc(bytes),
+            1 => ShaderSource::Dxil(bytes),
+            2 => ShaderSource::SpirV(bytes),
+            _ => {
+                set_last_error("unknown shader source kind");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+        };
+        let id = map_result(device.inner.create_shader(stage, source))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_shader = id.0 };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_destroy_shader(device: *mut DxdDevice, shader: u64) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        // SAFETY: destroy is forwarded through the backend trait.
+        map_result(
+            device
+                .inner
+                .backend()
+                .destroy_shader(dxd_core::ShaderId(shader)),
+        )?;
+        Ok(())
+    })
+}
+
+fn decode_texture_format(format: c_int) -> Result<TextureFormat, c_int> {
+    match format {
+        0 => Ok(TextureFormat::R8G8B8A8Unorm),
+        1 => Ok(TextureFormat::R32G32B32A32Float),
+        2 => Ok(TextureFormat::D32Float),
+        _ => {
+            set_last_error("unknown texture format");
+            Err(DXD_ERR_INVALID_ARGUMENT)
+        }
+    }
+}
+
+fn decode_texture_usage(bits: u32) -> Result<TextureUsage, c_int> {
+    if bits & !0x1f != 0 {
+        set_last_error("unknown texture usage bit");
+        return Err(DXD_ERR_INVALID_ARGUMENT);
+    }
+    Ok(TextureUsage {
+        copy_src: bits & DXD_TEXTURE_USAGE_COPY_SRC != 0,
+        copy_dst: bits & DXD_TEXTURE_USAGE_COPY_DST != 0,
+        shader_read: bits & DXD_TEXTURE_USAGE_SHADER_READ != 0,
+        shader_write: bits & DXD_TEXTURE_USAGE_SHADER_WRITE != 0,
+        render_target: bits & DXD_TEXTURE_USAGE_RENDER_TARGET != 0,
+    })
+}
+
+const DXD_TEXTURE_USAGE_COPY_SRC: u32 = 1 << 0;
+const DXD_TEXTURE_USAGE_COPY_DST: u32 = 1 << 1;
+const DXD_TEXTURE_USAGE_SHADER_READ: u32 = 1 << 2;
+const DXD_TEXTURE_USAGE_SHADER_WRITE: u32 = 1 << 3;
+const DXD_TEXTURE_USAGE_RENDER_TARGET: u32 = 1 << 4;
+
+fn decode_binding_kind(kind: c_int) -> Result<BindingKind, c_int> {
+    match kind {
+        0 => Ok(BindingKind::Buffer),
+        1 => Ok(BindingKind::Texture),
+        _ => {
+            set_last_error("unknown binding kind");
+            Err(DXD_ERR_INVALID_ARGUMENT)
+        }
+    }
+}
+
+/// # Safety
+/// `device` must be a live device handle; `out_texture` a valid writable
+/// pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create_texture(
+    device: *mut DxdDevice,
+    width: u32,
+    height: u32,
+    format: c_int,
+    usage: u32,
+    out_texture: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_texture)?;
+        let format = decode_texture_format(format)?;
+        let usage = decode_texture_usage(usage)?;
+        let desc = map_result(TextureDesc::new(width, height, format, usage))?;
+        let id = map_result(device.inner.create_texture(desc))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_texture = id.0 };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_destroy_texture(device: *mut DxdDevice, texture: u64) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        // SAFETY: destroy is forwarded through the backend trait.
+        map_result(
+            device
+                .inner
+                .backend()
+                .destroy_texture(dxd_core::TextureId(texture)),
+        )?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `slots` must point to `count`
+/// readable `dxd_descriptor_slot` values (may be null when count is 0);
+/// `out_layout` a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create_descriptor_set_layout(
+    device: *mut DxdDevice,
+    slots: *const DxdDescriptorSlot,
+    count: usize,
+    out_layout: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_layout)?;
+        // SAFETY: caller guarantees count readable slots; null is allowed
+        // only for an empty layout.
+        let mut decoded = Vec::with_capacity(count);
+        if count > 0 {
+            // SAFETY: caller guarantees count readable slots.
+            let raw = unsafe { slice::from_raw_parts(slots, count) };
+            for slot in raw {
+                decoded.push(DescriptorSlot {
+                    index: slot.index,
+                    kind: decode_binding_kind(slot.kind)?,
+                });
+            }
+        }
+        let slots = decoded;
+        let layout = map_result(device.inner.create_descriptor_set_layout(
+            DescriptorSetLayout { slots },
+        ))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_layout = layout.0 };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_destroy_descriptor_set_layout(
+    device: *mut DxdDevice,
+    layout: u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        // SAFETY: destroy is forwarded through the backend trait.
+        map_result(
+            device
+                .inner
+                .backend()
+                .destroy_descriptor_set_layout(dxd_core::DescriptorSetLayoutId(layout)),
+        )?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `bindings` must point to `count`
+/// readable `dxd_descriptor_binding` values (may be null when count is 0);
+/// `out_set` a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create_descriptor_set(
+    device: *mut DxdDevice,
+    layout: u64,
+    bindings: *const DxdDescriptorBinding,
+    count: usize,
+    out_set: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_set)?;
+        // SAFETY: caller guarantees count readable bindings; null is allowed
+        // only for an empty set. decode_binding_kind errors are mapped below.
+        let raw: &[DxdDescriptorBinding] = if count == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(bindings, count) }
+        };
+        let mut decoded = Vec::with_capacity(raw.len());
+        for binding in raw {
+            let kind = decode_binding_kind(binding.kind)?;
+            decoded.push(match kind {
+                BindingKind::Buffer => DescriptorBinding::Buffer {
+                    slot: binding.slot,
+                    buffer: dxd_core::BufferId(binding.resource),
+                },
+                BindingKind::Texture => DescriptorBinding::Texture {
+                    slot: binding.slot,
+                    texture: dxd_core::TextureId(binding.resource),
+                },
+            });
+        }
+        let set = map_result(
+            device
+                .inner
+                .create_descriptor_set(dxd_core::DescriptorSetLayoutId(layout), &decoded),
+        )?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_set = set.0 };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_destroy_descriptor_set(
+    device: *mut DxdDevice,
+    set: u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        // SAFETY: destroy is forwarded through the backend trait.
+        map_result(
+            device
+                .inner
+                .backend()
+                .destroy_descriptor_set(dxd_core::DescriptorSetId(set)),
+        )?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `out_pipeline` a valid writable
+/// pointer. `layout` is a descriptor set layout created on `device`;
+/// `pixel_shader` may be 0 for a vertex-only pipeline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create_graphics_pipeline(
+    device: *mut DxdDevice,
+    layout: u64,
+    vertex_shader: u64,
+    pixel_shader: u64,
+    out_pipeline: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_pipeline)?;
+        let desc = PipelineDesc {
+            kind: PipelineKind::Graphics {
+                vertex: dxd_core::ShaderId(vertex_shader),
+                pixel: (pixel_shader != 0).then_some(dxd_core::ShaderId(pixel_shader)),
+            },
+            layout: dxd_core::DescriptorSetLayoutId(layout),
+        };
+        let id = map_result(device.inner.create_pipeline(desc))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_pipeline = id.0 };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle; `out_pipeline` a valid writable
+/// pointer. `layout` is a descriptor set layout created on `device`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create_compute_pipeline(
+    device: *mut DxdDevice,
+    layout: u64,
+    compute_shader: u64,
+    out_pipeline: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_pipeline)?;
+        let desc = PipelineDesc {
+            kind: PipelineKind::Compute {
+                shader: dxd_core::ShaderId(compute_shader),
+            },
+            layout: dxd_core::DescriptorSetLayoutId(layout),
+        };
+        let id = map_result(device.inner.create_pipeline(desc))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_pipeline = id.0 };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_destroy_pipeline(
+    device: *mut DxdDevice,
+    pipeline: u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        // SAFETY: destroy is forwarded through the backend trait.
+        map_result(
+            device
+                .inner
+                .backend()
+                .destroy_pipeline(dxd_core::PipelineId(pipeline)),
+        )?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `out_list` must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_create(out_list: *mut *mut DxdCommandList) -> c_int {
+    guard(|| {
+        out_ptr(out_list)?;
+        let list = Box::new(DxdCommandList {
+            inner: CommandList::new(),
+        });
+        // SAFETY: out_list is valid per the caller contract.
+        unsafe { *out_list = Box::into_raw(list) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be null or a live handle from [`dxd_cmdlist_create`]. It must
+/// not be used after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_destroy(list: *mut DxdCommandList) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !list.is_null() {
+            // SAFETY: ownership returns to Rust here.
+            drop(unsafe { Box::from_raw(list) });
+        }
+    }));
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_set_pipeline(
+    list: *mut DxdCommandList,
+    pipeline: u64,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        list.inner.set_pipeline(dxd_core::PipelineId(pipeline));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_copy_buffer(
+    list: *mut DxdCommandList,
+    dst: u64,
+    dst_offset: u64,
+    src: u64,
+    src_offset: u64,
+    size: u64,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        map_result(list.inner.copy_buffer(
+            dxd_core::BufferId(dst),
+            dst_offset,
+            dxd_core::BufferId(src),
+            src_offset,
+            size,
+        ))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_copy_buffer_to_texture(
+    list: *mut DxdCommandList,
+    buffer: u64,
+    buffer_offset: u64,
+    texture: u64,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        list.inner
+            .copy_buffer_to_texture(dxd_core::BufferId(buffer), buffer_offset, dxd_core::TextureId(texture));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_copy_texture_to_buffer(
+    list: *mut DxdCommandList,
+    texture: u64,
+    buffer: u64,
+    buffer_offset: u64,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        list.inner
+            .copy_texture_to_buffer(dxd_core::TextureId(texture), dxd_core::BufferId(buffer), buffer_offset);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle; `dst`/`src` live texture
+/// handles of the device.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_copy_texture_to_texture(
+    list: *mut DxdCommandList,
+    dst: u64,
+    src: u64,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        list.inner
+            .copy_texture_to_texture(dxd_core::TextureId(dst), dxd_core::TextureId(src));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_bind_descriptor_set(
+    list: *mut DxdCommandList,
+    set: u64,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        list.inner.bind_descriptor_set(dxd_core::DescriptorSetId(set));
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_dispatch(
+    list: *mut DxdCommandList,
+    x: u32,
+    y: u32,
+    z: u32,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        map_result(list.inner.dispatch(x, y, z))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_draw(
+    list: *mut DxdCommandList,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        map_result(
+            list.inner
+                .draw(vertex_count, instance_count, first_vertex, first_instance),
+        )?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_barrier_all(list: *mut DxdCommandList) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        list.inner.barrier(dxd_core::Barrier::All);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle, `list` a live command list handle,
+/// and `out_signal_value` a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_submit(
+    device: *mut DxdDevice,
+    list: *const DxdCommandList,
+    out_signal_value: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        let list = unsafe { list_ref(list) }?;
+        out_ptr(out_signal_value)?;
+        let value = map_result(device.inner.queue().submit(list.inner.commands()))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_signal_value = value };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Same as [`dxd_device_submit`]; `wait_value` must be an earlier returned
+/// timeline value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_submit_after(
+    device: *mut DxdDevice,
+    list: *const DxdCommandList,
+    wait_value: u64,
+    out_signal_value: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        let list = unsafe { list_ref(list) }?;
+        out_ptr(out_signal_value)?;
+        let value = map_result(
+            device
+                .inner
+                .queue()
+                .submit_after(list.inner.commands(), Some(wait_value)),
+        )?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_signal_value = value };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle and `out_value` a valid writable
+/// pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_queue_poll(
+    device: *const DxdDevice,
+    out_value: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_value)?;
+        let value = map_result(device.inner.queue().poll())?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_value = value };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_queue_wait(device: *const DxdDevice, value: u64) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        map_result(device.inner.queue().wait(value))?;
+        Ok(())
+    })
+}
+
+/* ---- ABI v3: D3D12-style fences (docs/FRONTEND-D3D12.md §5 G1) ---- */
+
+/// # Safety
+/// `device` must be a live device handle and `out_fence` a valid writable
+/// pointer; on success `*out_fence` receives a new fence handle owned by the
+/// caller (release with [`dxd_fence_destroy`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_fence_create(
+    device: *const DxdDevice,
+    initial: u64,
+    out_fence: *mut *mut DxFence,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        if out_fence.is_null() {
+            set_last_error("out_fence is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        let fence = map_result(device.inner.create_fence(initial))?;
+        // SAFETY: checked non-null above; the pointer is freshly written.
+        unsafe {
+            *out_fence = Box::into_raw(Box::new(DxFence { inner: fence }));
+        }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `fence` must be null or a live fence handle from [`dxd_fence_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_fence_destroy(fence: *mut DxFence) -> c_int {
+    guard(|| {
+        if fence.is_null() {
+            return Ok(());
+        }
+        // SAFETY: the caller hands over ownership of the live handle.
+        drop(unsafe { Box::from_raw(fence) });
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` and `list` must be live handles, `fence` a live fence handle with
+/// exclusive access, and `out_signal_value` a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_fence_signal(
+    device: *mut DxdDevice,
+    list: *const DxdCommandList,
+    fence: *mut DxFence,
+    out_signal_value: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        let list = unsafe { list_ref(list) }?;
+        let fence = unsafe { fence_mut(fence) }?;
+        if out_signal_value.is_null() {
+            set_last_error("out_signal_value is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        let value = map_result(device.inner.signal_fence(list.inner.commands(), &mut fence.inner))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_signal_value = value };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle, `fence` a live fence handle with
+/// exclusive access, and `out_value` a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_fence_get_value(
+    device: *const DxdDevice,
+    fence: *mut DxFence,
+    out_value: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        let fence = unsafe { fence_mut(fence) }?;
+        if out_value.is_null() {
+            set_last_error("out_value is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        let value = map_result(device.inner.fence_value(&mut fence.inner))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_value = value };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle and `fence` a live fence handle with
+/// exclusive access. Blocks until the fence's pending value retires; an
+/// unsignaled fence returns immediately.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_fence_wait(device: *const DxdDevice, fence: *mut DxFence) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        let fence = unsafe { fence_mut(fence) }?;
+        map_result(device.inner.wait_fence(&mut fence.inner))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `device` must be a live device handle and `fence` a live fence handle with
+/// exclusive access. Binds the fence to an existing timeline value without
+/// submitting (the D3D12 `ID3D12CommandQueue::Signal` shape); frontends should
+/// pass the value of the most recent submission.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_fence_bind(
+    device: *const DxdDevice,
+    fence: *mut DxFence,
+    value: u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        let fence = unsafe { fence_mut(fence) }?;
+        map_result(device.inner.bind_fence(&mut fence.inner, value))?;
+        Ok(())
+    })
+}

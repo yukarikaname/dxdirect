@@ -1,0 +1,8 @@
+[package]
+name = "dxd-core"
+description = "Backend-neutral device, command and synchronization core for dxdirect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

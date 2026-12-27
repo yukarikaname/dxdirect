@@ -1,0 +1,3320 @@
+[
+ {
+  "idx": 0,
+  "off": 356688,
+  "text_size": 614,
+  "name": "blit_fast_clear_gen2_meta_copy"
+ },
+ {
+  "idx": 1,
+  "off": 358880,
+  "text_size": 2262,
+  "name": "blit_fast_clear_gen2_5"
+ },
+ {
+  "idx": 2,
+  "off": 362800,
+  "text_size": 2958,
+  "name": "blit_vertex_fast_clear_gen2_4"
+ },
+ {
+  "idx": 3,
+  "off": 367536,
+  "text_size": 1672,
+  "name": "blit_fast_clear_gen2_8"
+ },
+ {
+  "idx": 4,
+  "off": 370848,
+  "text_size": 1644,
+  "name": "blit_fast_clear_gen2_4"
+ },
+ {
+  "idx": 5,
+  "off": 374096,
+  "text_size": 1824,
+  "name": "blit_fast_clear_gen2_2"
+ },
+ {
+  "idx": 6,
+  "off": 377520,
+  "text_size": 2168,
+  "name": "blit_fast_clear_gen2_16"
+ },
+ {
+  "idx": 7,
+  "off": 381296,
+  "text_size": 2390,
+  "name": "blit_vertex_fast_clear_gen2_1"
+ },
+ {
+  "idx": 8,
+  "off": 385440,
+  "text_size": 2176,
+  "name": "blit_vertex_fast_clear_gen2_8"
+ },
+ {
+  "idx": 9,
+  "off": 389440,
+  "text_size": 2414,
+  "name": "blit_vertex_fast_clear_gen2_2"
+ },
+ {
+  "idx": 10,
+  "off": 393616,
+  "text_size": 2716,
+  "name": "blit_vertex_fast_clear_gen2_16"
+ },
+ {
+  "idx": 11,
+  "off": 398128,
+  "text_size": 2156,
+  "name": "blit_vertex_fast_clear_gen2_5"
+ },
+ {
+  "idx": 12,
+  "off": 402112,
+  "text_size": 386,
+  "name": "blit_fast_clear_gen2_meta"
+ },
+ {
+  "idx": 13,
+  "off": 404112,
+  "text_size": 1752,
+  "name": "blit_fast_clear_gen2_1"
+ },
+ {
+  "idx": 14,
+  "off": 407456,
+  "text_size": 1860,
+  "name": "blit_vertex_fast_clear_gen2_meta"
+ },
+ {
+  "idx": 15,
+  "off": 411088,
+  "text_size": 338468,
+  "name": "mediumBuilderBinningSAHKernel"
+ },
+ {
+  "idx": 16,
+  "off": 751248,
+  "text_size": 1490,
+  "name": "indirectRefitPrefixSum"
+ },
+ {
+  "idx": 17,
+  "off": 754384,
+  "text_size": 1696,
+  "name": "riaBVHEncodeLeavesForProcedural"
+ },
+ {
+  "idx": 18,
+  "off": 758000,
+  "text_size": 1438,
+  "name": "riaBVHEncodeForInstanceIndirectMotionDefault"
+ },
+ {
+  "idx": 19,
+  "off": 761408,
+  "text_size": 1146,
+  "name": "writeGenericBVHStructureSizes_1_1"
+ },
+ {
+  "idx": 20,
+  "off": 764112,
+  "text_size": 5302,
+  "name": "riaBVHEncodeLeavesForCurve"
+ },
+ {
+  "idx": 21,
+  "off": 771328,
+  "text_size": 476462,
+  "name": "riaBVHEncodeNodesDefaultMulti"
+ },
+ {
+  "idx": 22,
+  "off": 1250736,
+  "text_size": 1494,
+  "name": "smallBVHComputeCompactedSizeKernel"
+ },
+ {
+  "idx": 23,
+  "off": 1254000,
+  "text_size": 22282,
+  "name": "getRiaInstanceBoundsMotion"
+ },
+ {
+  "idx": 24,
+  "off": 1277904,
+  "text_size": 761734,
+  "name": "refitGenericMultiKernel"
+ },
+ {
+  "idx": 25,
+  "off": 2042752,
+  "text_size": 45530,
+  "name": "getCurveFragmentsWriteKernel"
+ },
+ {
+  "idx": 26,
+  "off": 2090448,
+  "text_size": 43926,
+  "name": "writeGenericBVHStructuresLoopEncodePrimitivesAndInstances"
+ },
+ {
+  "idx": 27,
+  "off": 2136224,
+  "text_size": 33574,
+  "name": "riaBVHEncodeLeavesForTrianglePairs"
+ },
+ {
+  "idx": 28,
+  "off": 2171792,
+  "text_size": 1440,
+  "name": "riaBVHEncodeForInstanceMotionDefault"
+ },
+ {
+  "idx": 29,
+  "off": 2175152,
+  "text_size": 535620,
+  "name": "riaBVHEncodeNodesMotionMulti"
+ },
+ {
+  "idx": 30,
+  "off": 2713776,
+  "text_size": 3260,
+  "name": "bvhMediumAllocateSubtreesKernel"
+ },
+ {
+  "idx": 31,
+  "off": 2718592,
+  "text_size": 13398,
+  "name": "riaBVHEncodeLeavesForTrianglesInlinePPD"
+ },
+ {
+  "idx": 32,
+  "off": 2733952,
+  "text_size": 390,
+  "name": "patchInstanceLeavesStatic"
+ },
+ {
+  "idx": 33,
+  "off": 2735936,
+  "text_size": 9090,
+  "name": "getBoundingBoxFragmentsWriteKernel"
+ },
+ {
+  "idx": 34,
+  "off": 2747120,
+  "text_size": 349522,
+  "name": "refitKernelSingleThreadgroup"
+ },
+ {
+  "idx": 35,
+  "off": 3099616,
+  "text_size": 4560,
+  "name": "initializeQueueKernel"
+ },
+ {
+  "idx": 36,
+  "off": 3105808,
+  "text_size": 2006,
+  "name": "getInstanceFragmentsWriteKernel"
+ },
+ {
+  "idx": 37,
+  "off": 3109792,
+  "text_size": 737588,
+  "name": "refitGenericSingleIndirectKernel"
+ },
+ {
+  "idx": 38,
+  "off": 3850416,
+  "text_size": 758368,
+  "name": "refitGenericSingleKernel"
+ },
+ {
+  "idx": 39,
+  "off": 4611920,
+  "text_size": 140,
+  "name": "riaCopyWordsExplicit"
+ },
+ {
+  "idx": 40,
+  "off": 4613648,
+  "text_size": 1722,
+  "name": "riaBVHNodeAllocationLoopFinishDefault"
+ },
+ {
+  "idx": 41,
+  "off": 4617328,
+  "text_size": 1712,
+  "name": "bvhPatchUpperSubtree"
+ },
+ {
+  "idx": 42,
+  "off": 4620864,
+  "text_size": 4622,
+  "name": "trianglePairsDoPairingInParallelSmall"
+ },
+ {
+  "idx": 43,
+  "off": 4627280,
+  "text_size": 3748,
+  "name": "trianglePairsDoPairingInParallelLargeNoConflicts"
+ },
+ {
+  "idx": 44,
+  "off": 4632864,
+  "text_size": 25270,
+  "name": "riaBVHEncodeLeavesForTrianglesMotion"
+ },
+ {
+  "idx": 45,
+  "off": 4660112,
+  "text_size": 5714,
+  "name": "copyAndCompactInitKernel"
+ },
+ {
+  "idx": 46,
+  "off": 4667376,
+  "text_size": 96,
+  "name": "bvh_clear_release"
+ },
+ {
+  "idx": 47,
+  "off": 4668944,
+  "text_size": 24788,
+  "name": "riaBVHEncodeLeavesForTrianglesMotion"
+ },
+ {
+  "idx": 48,
+  "off": 4695728,
+  "text_size": 129786,
+  "name": "sortReduceKernel"
+ },
+ {
+  "idx": 49,
+  "off": 4827328,
+  "text_size": 322832,
+  "name": "getPolygonFragmentsWriteKernel"
+ },
+ {
+  "idx": 50,
+  "off": 5152272,
+  "text_size": 3884,
+  "name": "riaBVHNodeAllocationLoopAllocateNodeSpaceDefault"
+ },
+ {
+  "idx": 51,
+  "off": 5158192,
+  "text_size": 6632,
+  "name": "riaBVHNodeAllocationLoopCalcSizesDefaultMulti"
+ },
+ {
+  "idx": 52,
+  "off": 5166976,
+  "text_size": 1660,
+  "name": "riaBVHEncodeLeavesForProcedural"
+ },
+ {
+  "idx": 53,
+  "off": 5170608,
+  "text_size": 1386,
+  "name": "writeGenericBVHStructuresLoopEncodeGeometries_1_0"
+ },
+ {
+  "idx": 54,
+  "off": 5173728,
+  "text_size": 1550,
+  "name": "wideBVHSAHFinishIterationKernel"
+ },
+ {
+  "idx": 55,
+  "off": 5176816,
+  "text_size": 320,
+  "name": "mediumBuilderBinningSAH"
+ },
+ {
+  "idx": 56,
+  "off": 5178672,
+  "text_size": 2892,
+  "name": "bvhMediumMakeSpans"
+ },
+ {
+  "idx": 57,
+  "off": 5183120,
+  "text_size": 9298,
+  "name": "mediumBuilderBinnedSAHCommitSplitKernel"
+ },
+ {
+  "idx": 58,
+  "off": 5194160,
+  "text_size": 770330,
+  "name": "refitGenericMultiIndirectKernel"
+ },
+ {
+  "idx": 59,
+  "off": 5967632,
+  "text_size": 4604,
+  "name": "getRiaInstanceBoundsIndirectMotion"
+ },
+ {
+  "idx": 60,
+  "off": 5973952,
+  "text_size": 363822,
+  "name": "buildSmallBVHIndirect"
+ },
+ {
+  "idx": 61,
+  "off": 6339520,
+  "text_size": 2426,
+  "name": "bvhMediumMakeLeafHandlesKernel"
+ },
+ {
+  "idx": 62,
+  "off": 6343520,
+  "text_size": 2108,
+  "name": "riaBVHEncodeLeavesForProcedural"
+ },
+ {
+  "idx": 63,
+  "off": 6347584,
+  "text_size": 284,
+  "name": "addBlockSumsKernel"
+ },
+ {
+  "idx": 64,
+  "off": 6349440,
+  "text_size": 3518,
+  "name": "mediumBuilderBinnedSAHQueueBatches"
+ },
+ {
+  "idx": 65,
+  "off": 6354576,
+  "text_size": 648,
+  "name": "clearBatchesKernel"
+ },
+ {
+  "idx": 66,
+  "off": 6356832,
+  "text_size": 442972,
+  "name": "refitGenericQtbsIndirectKernel"
+ },
+ {
+  "idx": 67,
+  "off": 6802128,
+  "text_size": 2246,
+  "name": "riaNodeAllocationInitMotion"
+ },
+ {
+  "idx": 68,
+  "off": 6806176,
+  "text_size": 2982,
+  "name": "allocateBVHSpaceKernel"
+ },
+ {
+  "idx": 69,
+  "off": 6810720,
+  "text_size": 24788,
+  "name": "riaBVHEncodeLeavesForTrianglesMotion"
+ },
+ {
+  "idx": 70,
+  "off": 6837504,
+  "text_size": 3520,
+  "name": "bvhMediumBuildInit"
+ },
+ {
+  "idx": 71,
+  "off": 6842560,
+  "text_size": 354604,
+  "name": "refitKernelSingleThreadgroup"
+ },
+ {
+  "idx": 72,
+  "off": 7199968,
+  "text_size": 236,
+  "name": "patchBvhHeapIndexTableKernel"
+ },
+ {
+  "idx": 73,
+  "off": 7201776,
+  "text_size": 5308,
+  "name": "riaBVHNodeAllocationLoopCalcSizesMotion"
+ },
+ {
+  "idx": 74,
+  "off": 7209216,
+  "text_size": 34930,
+  "name": "riaBVHEncodeLeavesForTrianglePairs"
+ },
+ {
+  "idx": 75,
+  "off": 7246112,
+  "text_size": 5946,
+  "name": "finalizeGBVHKernelMotion"
+ },
+ {
+  "idx": 76,
+  "off": 7253904,
+  "text_size": 17906,
+  "name": "wideBVHSAHCommitKernel"
+ },
+ {
+  "idx": 77,
+  "off": 7273376,
+  "text_size": 196,
+  "name": "writeDeserializedRIABVHKernel"
+ },
+ {
+  "idx": 78,
+  "off": 7275136,
+  "text_size": 21890,
+  "name": "getCurveFragmentsCountKernel"
+ },
+ {
+  "idx": 79,
+  "off": 7298912,
+  "text_size": 729310,
+  "name": "refitGenericSingleKernel"
+ },
+ {
+  "idx": 80,
+  "off": 8031264,
+  "text_size": 1080,
+  "name": "getCompactedRiaBvhSizeKernel"
+ },
+ {
+  "idx": 81,
+  "off": 8033840,
+  "text_size": 108,
+  "name": "getDeserializedRIABVHSizeKernel"
+ },
+ {
+  "idx": 82,
+  "off": 8035440,
+  "text_size": 5436,
+  "name": "writeGenericBVHStructuresInit_1_5"
+ },
+ {
+  "idx": 83,
+  "off": 8042496,
+  "text_size": 442228,
+  "name": "refitGenericQtbsKernel"
+ },
+ {
+  "idx": 84,
+  "off": 8486960,
+  "text_size": 4848,
+  "name": "writeGenericBVHStructuresLoopEncodeGeometries_1_3"
+ },
+ {
+  "idx": 85,
+  "off": 8493552,
+  "text_size": 15776,
+  "name": "binFragmentsKernelMotion"
+ },
+ {
+  "idx": 86,
+  "off": 8511664,
+  "text_size": 537426,
+  "name": "riaBVHEncodeNodesMotionMulti"
+ },
+ {
+  "idx": 87,
+  "off": 9052160,
+  "text_size": 1238,
+  "name": "riaCopyPpd"
+ },
+ {
+  "idx": 88,
+  "off": 9054960,
+  "text_size": 870,
+  "name": "bvhMediumBinnedSahWriteSubteesKernel"
+ },
+ {
+  "idx": 89,
+  "off": 9057488,
+  "text_size": 390,
+  "name": "patchInstanceLeavesMotion"
+ },
+ {
+  "idx": 90,
+  "off": 9059472,
+  "text_size": 2328,
+  "name": "riaBVHEncodeForInstanceWithUserID"
+ },
+ {
+  "idx": 91,
+  "off": 9063712,
+  "text_size": 23578,
+  "name": "processIterationKernelMotion"
+ },
+ {
+  "idx": 92,
+  "off": 9089184,
+  "text_size": 4474,
+  "name": "getInstanceFragmentsWriteKernelMotion"
+ },
+ {
+  "idx": 93,
+  "off": 9095728,
+  "text_size": 5092,
+  "name": "bvh2ToBVH8InitKernel"
+ },
+ {
+  "idx": 94,
+  "off": 9102336,
+  "text_size": 1386,
+  "name": "writeGenericBVHStructuresLoopEncodeGeometries_1_1"
+ },
+ {
+  "idx": 95,
+  "off": 9105456,
+  "text_size": 1226,
+  "name": "writeGenericBVHStructureSizes_1_2"
+ },
+ {
+  "idx": 96,
+  "off": 9108240,
+  "text_size": 842,
+  "name": "writeAccelerationStructureSerializationData"
+ },
+ {
+  "idx": 97,
+  "off": 9110640,
+  "text_size": 574,
+  "name": "copy_instance_transforms"
+ },
+ {
+  "idx": 98,
+  "off": 9112848,
+  "text_size": 5374,
+  "name": "riaBVHEncodeLeavesForCurve"
+ },
+ {
+  "idx": 99,
+  "off": 9120192,
+  "text_size": 1722,
+  "name": "riaBVHNodeAllocationLoopFinishMotion"
+ },
+ {
+  "idx": 100,
+  "off": 9123888,
+  "text_size": 3336,
+  "name": "wideBVHSAHCountKernel"
+ },
+ {
+  "idx": 101,
+  "off": 9129056,
+  "text_size": 5338,
+  "name": "writeGenericBVHStructuresInit_1_4"
+ },
+ {
+  "idx": 102,
+  "off": 9136016,
+  "text_size": 3984,
+  "name": "riaBVHNodeAllocationLoopAllocateNodeSpaceMotion"
+ },
+ {
+  "idx": 103,
+  "off": 9142032,
+  "text_size": 485898,
+  "name": "smallBVHEncodeNodesKernel"
+ },
+ {
+  "idx": 104,
+  "off": 9630864,
+  "text_size": 16970,
+  "name": "processIterationKernel"
+ },
+ {
+  "idx": 105,
+  "off": 9649712,
+  "text_size": 194,
+  "name": "writeRIABVHSerializationData"
+ },
+ {
+  "idx": 106,
+  "off": 9651424,
+  "text_size": 2376,
+  "name": "riaBVHEncodeForInstanceDefault"
+ },
+ {
+  "idx": 107,
+  "off": 9655712,
+  "text_size": 124762,
+  "name": "bvhMediumMakeLeafHandlesKernel"
+ },
+ {
+  "idx": 108,
+  "off": 9782144,
+  "text_size": 11400,
+  "name": "sortLocalScanKernel"
+ },
+ {
+  "idx": 109,
+  "off": 9795216,
+  "text_size": 22346,
+  "name": "getRiaInstanceBoundsIndirectMotion"
+ },
+ {
+  "idx": 110,
+  "off": 9819312,
+  "text_size": 4492,
+  "name": "computeSAHScoresInLevelKernel"
+ },
+ {
+  "idx": 111,
+  "off": 9825376,
+  "text_size": 796564,
+  "name": "refitGenericMultiKernel"
+ },
+ {
+  "idx": 112,
+  "off": 10625136,
+  "text_size": 10364,
+  "name": "splitFragmentsCommitKernelMotion"
+ },
+ {
+  "idx": 113,
+  "off": 10637760,
+  "text_size": 114,
+  "name": "riaAddConstant"
+ },
+ {
+  "idx": 114,
+  "off": 10639424,
+  "text_size": 672,
+  "name": "copy_motion_transforms"
+ },
+ {
+  "idx": 115,
+  "off": 10641792,
+  "text_size": 1414,
+  "name": "encodeMetadataKernel"
+ },
+ {
+  "idx": 116,
+  "off": 10645008,
+  "text_size": 634,
+  "name": "riaCopyBytesStridedExplicit"
+ },
+ {
+  "idx": 117,
+  "off": 10647232,
+  "text_size": 398,
+  "name": "writeGenericBVHStructuresLoopPrimitivePrefixSum"
+ },
+ {
+  "idx": 118,
+  "off": 10649376,
+  "text_size": 154,
+  "name": "writeNumBVHHeapIndicesKernel"
+ },
+ {
+  "idx": 119,
+  "off": 10651040,
+  "text_size": 3354,
+  "name": "trianglePairsDoPairing"
+ },
+ {
+  "idx": 120,
+  "off": 10656192,
+  "text_size": 1722,
+  "name": "riaBVHNodeAllocationLoopFinishMotion"
+ },
+ {
+  "idx": 121,
+  "off": 10659888,
+  "text_size": 3984,
+  "name": "riaBVHNodeAllocationLoopAllocateNodeSpaceMotion"
+ },
+ {
+  "idx": 122,
+  "off": 10665904,
+  "text_size": 1422,
+  "name": "riaBVHEncodeForInstanceMotionDefault"
+ },
+ {
+  "idx": 123,
+  "off": 10669264,
+  "text_size": 19606,
+  "name": "mediumBuilderBinningSAHFindBestSplitKernel"
+ },
+ {
+  "idx": 124,
+  "off": 10690512,
+  "text_size": 1526,
+  "name": "getRiaInstanceBoundsDefault"
+ },
+ {
+  "idx": 125,
+  "off": 10693696,
+  "text_size": 384,
+  "name": "writeGenericBVHLoopUpdateCounters"
+ },
+ {
+  "idx": 126,
+  "off": 10695680,
+  "text_size": 5652,
+  "name": "riaBVHEncodeLeavesForCurve"
+ },
+ {
+  "idx": 127,
+  "off": 10703280,
+  "text_size": 122,
+  "name": "bvh_fill_release"
+ },
+ {
+  "idx": 128,
+  "off": 10704832,
+  "text_size": 33574,
+  "name": "riaBVHEncodeLeavesForTrianglePairs"
+ },
+ {
+  "idx": 129,
+  "off": 10740400,
+  "text_size": 812882,
+  "name": "refitGenericMultiIndirectKernel"
+ },
+ {
+  "idx": 130,
+  "off": 11556528,
+  "text_size": 5198,
+  "name": "riaBVHNodeAllocationLoopCalcSizesDefault"
+ },
+ {
+  "idx": 131,
+  "off": 11563856,
+  "text_size": 4848,
+  "name": "writeGenericBVHStructuresLoopEncodeGeometries_1_2"
+ },
+ {
+  "idx": 132,
+  "off": 11570448,
+  "text_size": 61490,
+  "name": "splitFragmentsCommitKernel"
+ },
+ {
+  "idx": 133,
+  "off": 11634320,
+  "text_size": 2108,
+  "name": "riaBVHEncodeLeavesForProcedural"
+ },
+ {
+  "idx": 134,
+  "off": 11638400,
+  "text_size": 25418,
+  "name": "trianglePairsCalcConnectivityForSerial"
+ },
+ {
+  "idx": 135,
+  "off": 11665664,
+  "text_size": 53826,
+  "name": "copyAndCompactKernel"
+ },
+ {
+  "idx": 136,
+  "off": 11721184,
+  "text_size": 300,
+  "name": "writeGenericBVHStructuresLoopNodesPrefixSum"
+ },
+ {
+  "idx": 137,
+  "off": 11723088,
+  "text_size": 3496,
+  "name": "splitFragmentsKernelMotion"
+ },
+ {
+  "idx": 138,
+  "off": 11728816,
+  "text_size": 446870,
+  "name": "refitQtbKernelSingleThreadgroup"
+ },
+ {
+  "idx": 139,
+  "off": 12177824,
+  "text_size": 22974,
+  "name": "buildWideBVH_SAHKernel"
+ },
+ {
+  "idx": 140,
+  "off": 12202368,
+  "text_size": 17492,
+  "name": "riaBVHEncodeLeavesForTrianglePairs"
+ },
+ {
+  "idx": 141,
+  "off": 12221808,
+  "text_size": 706,
+  "name": "assignBVHOffsetKernel"
+ },
+ {
+  "idx": 142,
+  "off": 12224032,
+  "text_size": 210594,
+  "name": "getPolygonFragmentsCountKernel"
+ },
+ {
+  "idx": 143,
+  "off": 12436512,
+  "text_size": 775504,
+  "name": "refitGenericSingleIndirectKernel"
+ },
+ {
+  "idx": 144,
+  "off": 13215152,
+  "text_size": 882,
+  "name": "prefixSumKernelWithBlockSums"
+ },
+ {
+  "idx": 145,
+  "off": 13217632,
+  "text_size": 9504,
+  "name": "binFragmentsKernel"
+ },
+ {
+  "idx": 146,
+  "off": 13229456,
+  "text_size": 670,
+  "name": "riaWriteMetadata"
+ },
+ {
+  "idx": 147,
+  "off": 13231856,
+  "text_size": 442114,
+  "name": "refitGenericQtbsKernel"
+ },
+ {
+  "idx": 148,
+  "off": 13676208,
+  "text_size": 25270,
+  "name": "riaBVHEncodeLeavesForTrianglesMotion"
+ },
+ {
+  "idx": 149,
+  "off": 13703440,
+  "text_size": 1262,
+  "name": "writeGenericBVHStructureSizes_1_5"
+ },
+ {
+  "idx": 150,
+  "off": 13706256,
+  "text_size": 147730,
+  "name": "singlePassBinningKernel"
+ },
+ {
+  "idx": 151,
+  "off": 13856336,
+  "text_size": 656,
+  "name": "sortGlobalScan"
+ },
+ {
+  "idx": 152,
+  "off": 13858640,
+  "text_size": 1660,
+  "name": "riaBVHEncodeLeavesForProcedural"
+ },
+ {
+  "idx": 153,
+  "off": 13862272,
+  "text_size": 826,
+  "name": "prefixSumKernel"
+ },
+ {
+  "idx": 154,
+  "off": 13864640,
+  "text_size": 568,
+  "name": "bvhMediumBuildInit"
+ },
+ {
+  "idx": 155,
+  "off": 13866720,
+  "text_size": 347974,
+  "name": "buildSmallBVH"
+ },
+ {
+  "idx": 156,
+  "off": 14216432,
+  "text_size": 1870,
+  "name": "riaNodeAllocationInitMotion"
+ },
+ {
+  "idx": 157,
+  "off": 14220096,
+  "text_size": 25544,
+  "name": "trianglePairsCalcConnectivityForParallel"
+ },
+ {
+  "idx": 158,
+  "off": 14247472,
+  "text_size": 91490,
+  "name": "'7VUUU"
+ },
+ {
+  "idx": 159,
+  "off": 14341456,
+  "text_size": 5318,
+  "name": "writeGenericBVHStructuresInit_1_3"
+ },
+ {
+  "idx": 160,
+  "off": 14348400,
+  "text_size": 114,
+  "name": "getSerializedRIABVHSizeKernel"
+ },
+ {
+  "idx": 161,
+  "off": 14350000,
+  "text_size": 34930,
+  "name": "riaBVHEncodeLeavesForTrianglePairs"
+ },
+ {
+  "idx": 162,
+  "off": 14386912,
+  "text_size": 1114,
+  "name": "bvh_copy_release"
+ },
+ {
+  "idx": 163,
+  "off": 14389632,
+  "text_size": 10540,
+  "name": "writeGenericBVHStructuresLoopEncodeInnerAndLeafNodes"
+ },
+ {
+  "idx": 164,
+  "off": 14402000,
+  "text_size": 1056,
+  "name": "getInstanceFragmentsCountKernelMotion"
+ },
+ {
+  "idx": 165,
+  "off": 14404864,
+  "text_size": 110866,
+  "name": "bvhMediumMakeSubtreesKernel"
+ },
+ {
+  "idx": 166,
+  "off": 14517376,
+  "text_size": 348666,
+  "name": "buildSmallBVHIndirect"
+ },
+ {
+  "idx": 167,
+  "off": 14867792,
+  "text_size": 1262,
+  "name": "writeGenericBVHStructureSizes_1_4"
+ },
+ {
+  "idx": 168,
+  "off": 14870608,
+  "text_size": 218,
+  "name": "writeAccelerationStructureTraversalDepth"
+ },
+ {
+  "idx": 169,
+  "off": 14872352,
+  "text_size": 1640,
+  "name": "wideBVHSAHPrefixSumKernel"
+ },
+ {
+  "idx": 170,
+  "off": 14875536,
+  "text_size": 5318,
+  "name": "writeGenericBVHStructuresInit_1_1"
+ },
+ {
+  "idx": 171,
+  "off": 14882480,
+  "text_size": 443046,
+  "name": "refitGenericQtbsIndirectKernel"
+ },
+ {
+  "idx": 172,
+  "off": 15327824,
+  "text_size": 347736,
+  "name": "buildSmallBVHIndirect"
+ },
+ {
+  "idx": 173,
+  "off": 15677312,
+  "text_size": 280,
+  "name": "writeThreadsPerGridXArgDoubleIndirect"
+ },
+ {
+  "idx": 174,
+  "off": 15679120,
+  "text_size": 1524,
+  "name": "bvh_copy_indirect_release"
+ },
+ {
+  "idx": 175,
+  "off": 15682384,
+  "text_size": 347990,
+  "name": "buildSmallBVH"
+ },
+ {
+  "idx": 176,
+  "off": 16032112,
+  "text_size": 110,
+  "name": "initializeFragmentIndicesKernel"
+ },
+ {
+  "idx": 177,
+  "off": 16033792,
+  "text_size": 22104,
+  "name": "trianglePairsCombinedPairingInClique"
+ },
+ {
+  "idx": 178,
+  "off": 16057728,
+  "text_size": 1226,
+  "name": "writeGenericBVHStructureSizes_1_3"
+ },
+ {
+  "idx": 179,
+  "off": 16060512,
+  "text_size": 4848,
+  "name": "writeGenericBVHStructuresLoopEncodeGeometries_1_4"
+ },
+ {
+  "idx": 180,
+  "off": 16067104,
+  "text_size": 1432,
+  "name": "riaBVHEncodeForInstanceIndirectMotionDefault"
+ },
+ {
+  "idx": 181,
+  "off": 16070496,
+  "text_size": 29406,
+  "name": "singlePassBinningKernelMotion"
+ },
+ {
+  "idx": 182,
+  "off": 16102192,
+  "text_size": 2332,
+  "name": "riaBVHEncodeForInstanceIndirectDefault"
+ },
+ {
+  "idx": 183,
+  "off": 16106480,
+  "text_size": 1540,
+  "name": "writeThreadsPerGridXArg"
+ },
+ {
+  "idx": 184,
+  "off": 16109680,
+  "text_size": 4798,
+  "name": "riaCopyControlPoints"
+ },
+ {
+  "idx": 185,
+  "off": 16116160,
+  "text_size": 4540,
+  "name": "getRiaInstanceBoundsMotion"
+ },
+ {
+  "idx": 186,
+  "off": 16122368,
+  "text_size": 5318,
+  "name": "writeGenericBVHStructuresInit_1_2"
+ },
+ {
+  "idx": 187,
+  "off": 16129312,
+  "text_size": 1870,
+  "name": "riaNodeAllocationInitDefault"
+ },
+ {
+  "idx": 188,
+  "off": 16132976,
+  "text_size": 1212,
+  "name": "writeGenericBVHStructureSizes_1_0"
+ },
+ {
+  "idx": 189,
+  "off": 16135744,
+  "text_size": 720,
+  "name": "initializeFragmentsKernel"
+ },
+ {
+  "idx": 190,
+  "off": 16138256,
+  "text_size": 1938,
+  "name": "writeGenericBVHStructuresFinalize"
+ },
+ {
+  "idx": 191,
+  "off": 16141744,
+  "text_size": 1596,
+  "name": "getRiaInstanceBoundsIndirect"
+ },
+ {
+  "idx": 192,
+  "off": 16145040,
+  "text_size": 1526,
+  "name": "getRiaInstanceBoundsUserID"
+ },
+ {
+  "idx": 193,
+  "off": 16148224,
+  "text_size": 1838,
+  "name": "refitMediumBvhQtb"
+ },
+ {
+  "idx": 194,
+  "off": 16151680,
+  "text_size": 3286,
+  "name": "splitLeafNodesKernel"
+ },
+ {
+  "idx": 195,
+  "off": 16156976,
+  "text_size": 130,
+  "name": "copyKernel"
+ },
+ {
+  "idx": 196,
+  "off": 16158512,
+  "text_size": 728,
+  "name": "getInstanceFragmentsCountKernel"
+ },
+ {
+  "idx": 197,
+  "off": 16161024,
+  "text_size": 5230,
+  "name": "writeGenericBVHStructuresInit_1_0"
+ },
+ {
+  "idx": 198,
+  "off": 16167872,
+  "text_size": 82082,
+  "name": "'7VUUU"
+ },
+ {
+  "idx": 199,
+  "off": 16252400,
+  "text_size": 79482,
+  "name": "binFragmentsSpatialKernel"
+ },
+ {
+  "idx": 200,
+  "off": 16334160,
+  "text_size": 6450,
+  "name": "finalizeGBVHKernel"
+ },
+ {
+  "idx": 201,
+  "off": 16342432,
+  "text_size": 4848,
+  "name": "writeGenericBVHStructuresLoopEncodeGeometries_1_5"
+ },
+ {
+  "idx": 202,
+  "off": 16349024,
+  "text_size": 1696,
+  "name": "riaBVHEncodeLeavesForProcedural"
+ },
+ {
+  "idx": 203,
+  "off": 16352640,
+  "text_size": 92672,
+  "name": "'7VUUU"
+ },
+ {
+  "idx": 204,
+  "off": 16447792,
+  "text_size": 446996,
+  "name": "refitQtbKernelSingleThreadgroup"
+ },
+ {
+  "idx": 205,
+  "off": 16896848,
+  "text_size": 2756,
+  "name": "bvhMediumBinnedSahWriteSubteesKernel"
+ },
+ {
+  "idx": 206,
+  "off": 16901232,
+  "text_size": 13398,
+  "name": "riaBVHEncodeLeavesForTriangles"
+ },
+ {
+  "idx": 207,
+  "off": 16916576,
+  "text_size": 360168,
+  "name": "buildSmallBVH"
+ },
+ {
+  "idx": 208,
+  "off": 17278480,
+  "text_size": 17492,
+  "name": "riaBVHEncodeLeavesForTrianglePairs"
+ },
+ {
+  "idx": 209,
+  "off": 17297920,
+  "text_size": 6718,
+  "name": "splitLeafNodesKernelMotion"
+ },
+ {
+  "idx": 210,
+  "off": 17306656,
+  "text_size": 61476,
+  "name": "splitFragmentsKernel"
+ },
+ {
+  "idx": 211,
+  "off": 17370432,
+  "text_size": 7144,
+  "name": "mediumBuilderBinningSAHKernel"
+ },
+ {
+  "idx": 212,
+  "off": 17379312,
+  "text_size": 3750,
+  "name": "getBoundingBoxFragmentsCountKernel"
+ },
+ {
+  "idx": 213,
+  "off": 17384928,
+  "text_size": 2334,
+  "name": "bvh8ComputeCompactedSizeKernel"
+ },
+ {
+  "idx": 214,
+  "off": 17388960,
+  "text_size": 5668,
+  "name": "riaBVHNodeAllocationLoopCalcSizesMotion"
+ },
+ {
+  "idx": 215,
+  "off": 17396752,
+  "text_size": 605528,
+  "name": "encodeInnerNodesKernel"
+ },
+ {
+  "idx": 216,
+  "off": 18005168,
+  "text_size": 8474,
+  "name": "binFragmentsTemporalKernel"
+ },
+ {
+  "idx": 217,
+  "off": 18015824,
+  "text_size": 236522,
+  "name": "bgo_uber"
+ },
+ {
+  "idx": 218,
+  "off": 18255040,
+  "text_size": 236522,
+  "name": "bgo_uber"
+ },
+ {
+  "idx": 219,
+  "off": 18494256,
+  "text_size": 432180,
+  "name": "bgo_uber"
+ },
+ {
+  "idx": 220,
+  "off": 18929120,
+  "text_size": 236522,
+  "name": "bgo_uber"
+ },
+ {
+  "idx": 221,
+  "off": 19168336,
+  "text_size": 66,
+  "name": null
+ },
+ {
+  "idx": 222,
+  "off": 19169984,
+  "text_size": 34486,
+  "name": "eot_uber"
+ },
+ {
+  "idx": 223,
+  "off": 19206128,
+  "text_size": 34964,
+  "name": "eot_uber"
+ },
+ {
+  "idx": 224,
+  "off": 19242752,
+  "text_size": 21498,
+  "name": "eot_uber"
+ },
+ {
+  "idx": 225,
+  "off": 19265728,
+  "text_size": 22432,
+  "name": "eot_uber"
+ },
+ {
+  "idx": 226,
+  "off": 19289632,
+  "text_size": 2,
+  "name": null
+ },
+ {
+  "idx": 227,
+  "off": 19290688,
+  "text_size": 844,
+  "name": "get_counters"
+ },
+ {
+  "idx": 228,
+  "off": 19293008,
+  "text_size": 9536,
+  "name": "update_mapping"
+ },
+ {
+  "idx": 229,
+  "off": 19304192,
+  "text_size": 4652,
+  "name": "update_placement_mapping"
+ },
+ {
+  "idx": 230,
+  "off": 19310416,
+  "text_size": 466,
+  "name": "reset_counters"
+ },
+ {
+  "idx": 231,
+  "off": 19312464,
+  "text_size": 35744,
+  "name": "setup_indirect_update_mapping"
+ },
+ {
+  "idx": 232,
+  "off": 19349824,
+  "text_size": 96,
+  "name": "clearvertex"
+ },
+ {
+  "idx": 233,
+  "off": 19351520,
+  "text_size": 80,
+  "name": "progress_marker_compute"
+ },
+ {
+  "idx": 234,
+  "off": 19353088,
+  "text_size": 1894,
+  "name": "threadgroup_size_opt"
+ },
+ {
+  "idx": 235,
+  "off": 19356544,
+  "text_size": 1474,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 236,
+  "off": 19359632,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 237,
+  "off": 19361360,
+  "text_size": 5920,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 238,
+  "off": 19369072,
+  "text_size": 59872,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 239,
+  "off": 19430752,
+  "text_size": 4764,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 240,
+  "off": 19437264,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 241,
+  "off": 19438944,
+  "text_size": 2866,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 242,
+  "off": 19443456,
+  "text_size": 5748,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 243,
+  "off": 19450928,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 244,
+  "off": 19452784,
+  "text_size": 2144,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 245,
+  "off": 19456608,
+  "text_size": 8130,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 246,
+  "off": 19466496,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 247,
+  "off": 19468192,
+  "text_size": 55426,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 248,
+  "off": 19525344,
+  "text_size": 4798,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 249,
+  "off": 19531904,
+  "text_size": 2752,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 250,
+  "off": 19536352,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 251,
+  "off": 19538096,
+  "text_size": 114,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 252,
+  "off": 19539760,
+  "text_size": 1554,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 253,
+  "off": 19542960,
+  "text_size": 6448,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 254,
+  "off": 19551232,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 255,
+  "off": 19553104,
+  "text_size": 888,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 256,
+  "off": 19555616,
+  "text_size": 7832,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 257,
+  "off": 19565232,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 258,
+  "off": 19566976,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 259,
+  "off": 19568896,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 260,
+  "off": 19570656,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 261,
+  "off": 19572544,
+  "text_size": 1158,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 262,
+  "off": 19575312,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 263,
+  "off": 19577184,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 264,
+  "off": 19579040,
+  "text_size": 3778,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 265,
+  "off": 19584544,
+  "text_size": 7212,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 266,
+  "off": 19593504,
+  "text_size": 57662,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 267,
+  "off": 19652912,
+  "text_size": 114,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 268,
+  "off": 19654560,
+  "text_size": 5212,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 269,
+  "off": 19661584,
+  "text_size": 1158,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 270,
+  "off": 19664336,
+  "text_size": 2928,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 271,
+  "off": 19668944,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 272,
+  "off": 19670752,
+  "text_size": 702,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 273,
+  "off": 19673056,
+  "text_size": 114,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 274,
+  "off": 19674688,
+  "text_size": 5176,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 275,
+  "off": 19681568,
+  "text_size": 5214,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 276,
+  "off": 19688496,
+  "text_size": 5184,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 277,
+  "off": 19695472,
+  "text_size": 646,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 278,
+  "off": 19697712,
+  "text_size": 5316,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 279,
+  "off": 19704832,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 280,
+  "off": 19706688,
+  "text_size": 1554,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 281,
+  "off": 19709888,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 282,
+  "off": 19711808,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 283,
+  "off": 19713664,
+  "text_size": 5478,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 284,
+  "off": 19720848,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 285,
+  "off": 19722672,
+  "text_size": 5814,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 286,
+  "off": 19730224,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 287,
+  "off": 19731888,
+  "text_size": 3306,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 288,
+  "off": 19736864,
+  "text_size": 57932,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 289,
+  "off": 19796544,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 290,
+  "off": 19798480,
+  "text_size": 7012,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 291,
+  "off": 19807360,
+  "text_size": 7208,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 292,
+  "off": 19816336,
+  "text_size": 4226,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 293,
+  "off": 19822288,
+  "text_size": 4406,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 294,
+  "off": 19828432,
+  "text_size": 57546,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 295,
+  "off": 19887760,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 296,
+  "off": 19889472,
+  "text_size": 4556,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 297,
+  "off": 19895840,
+  "text_size": 58584,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 298,
+  "off": 19956176,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 299,
+  "off": 19958160,
+  "text_size": 6206,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 300,
+  "off": 19966192,
+  "text_size": 4456,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 301,
+  "off": 19972416,
+  "text_size": 3292,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 302,
+  "off": 19977392,
+  "text_size": 4090,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 303,
+  "off": 19983248,
+  "text_size": 1554,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 304,
+  "off": 19986432,
+  "text_size": 3546,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 305,
+  "off": 19991680,
+  "text_size": 2172,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 306,
+  "off": 19995504,
+  "text_size": 702,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 307,
+  "off": 19997856,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 308,
+  "off": 19999760,
+  "text_size": 888,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 309,
+  "off": 20002224,
+  "text_size": 1554,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 310,
+  "off": 20005440,
+  "text_size": 5058,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 311,
+  "off": 20012288,
+  "text_size": 6484,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 312,
+  "off": 20020560,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 313,
+  "off": 20022288,
+  "text_size": 4868,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 314,
+  "off": 20028880,
+  "text_size": 4558,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 315,
+  "off": 20035200,
+  "text_size": 4568,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 316,
+  "off": 20041440,
+  "text_size": 114,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 317,
+  "off": 20043056,
+  "text_size": 2774,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 318,
+  "off": 20047536,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 319,
+  "off": 20049136,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 320,
+  "off": 20050784,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 321,
+  "off": 20052464,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 322,
+  "off": 20054272,
+  "text_size": 4784,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 323,
+  "off": 20060768,
+  "text_size": 700,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 324,
+  "off": 20063088,
+  "text_size": 4966,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 325,
+  "off": 20069824,
+  "text_size": 3596,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 326,
+  "off": 20075136,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 327,
+  "off": 20076992,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 328,
+  "off": 20078624,
+  "text_size": 4440,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 329,
+  "off": 20084816,
+  "text_size": 59656,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 330,
+  "off": 20146224,
+  "text_size": 6042,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 331,
+  "off": 20154016,
+  "text_size": 3402,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 332,
+  "off": 20159120,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 333,
+  "off": 20160976,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 334,
+  "off": 20162592,
+  "text_size": 4482,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 335,
+  "off": 20168800,
+  "text_size": 4788,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 336,
+  "off": 20175392,
+  "text_size": 3390,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 337,
+  "off": 20180464,
+  "text_size": 6004,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 338,
+  "off": 20188224,
+  "text_size": 7056,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 339,
+  "off": 20197072,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 340,
+  "off": 20198736,
+  "text_size": 5428,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 341,
+  "off": 20205856,
+  "text_size": 888,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 342,
+  "off": 20208320,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 343,
+  "off": 20210144,
+  "text_size": 6884,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 344,
+  "off": 20218832,
+  "text_size": 702,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 345,
+  "off": 20221168,
+  "text_size": 5968,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 346,
+  "off": 20228912,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 347,
+  "off": 20230816,
+  "text_size": 56620,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 348,
+  "off": 20289152,
+  "text_size": 702,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 349,
+  "off": 20291520,
+  "text_size": 61234,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 350,
+  "off": 20354608,
+  "text_size": 296,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 351,
+  "off": 20356400,
+  "text_size": 5838,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 352,
+  "off": 20363952,
+  "text_size": 57692,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 353,
+  "off": 20423392,
+  "text_size": 2596,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 354,
+  "off": 20427648,
+  "text_size": 4484,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 355,
+  "off": 20433856,
+  "text_size": 704,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 356,
+  "off": 20436160,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 357,
+  "off": 20438048,
+  "text_size": 6306,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 358,
+  "off": 20446144,
+  "text_size": 59942,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 359,
+  "off": 20507872,
+  "text_size": 57368,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 360,
+  "off": 20566960,
+  "text_size": 6864,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 361,
+  "off": 20575632,
+  "text_size": 1158,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 362,
+  "off": 20578464,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 363,
+  "off": 20580384,
+  "text_size": 6236,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 364,
+  "off": 20588464,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 365,
+  "off": 20590288,
+  "text_size": 2924,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 366,
+  "off": 20594848,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 367,
+  "off": 20596720,
+  "text_size": 114,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 368,
+  "off": 20598320,
+  "text_size": 3078,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 369,
+  "off": 20603120,
+  "text_size": 3882,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 370,
+  "off": 20608720,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 371,
+  "off": 20610640,
+  "text_size": 3550,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 372,
+  "off": 20615840,
+  "text_size": 6198,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 373,
+  "off": 20623792,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 374,
+  "off": 20625472,
+  "text_size": 4752,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 375,
+  "off": 20631952,
+  "text_size": 62256,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 376,
+  "off": 20696048,
+  "text_size": 59896,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 377,
+  "off": 20757728,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 378,
+  "off": 20759600,
+  "text_size": 2254,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 379,
+  "off": 20763552,
+  "text_size": 60886,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 380,
+  "off": 20826224,
+  "text_size": 60848,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 381,
+  "off": 20888880,
+  "text_size": 1474,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 382,
+  "off": 20891984,
+  "text_size": 1660,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 383,
+  "off": 20895280,
+  "text_size": 5728,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 384,
+  "off": 20902752,
+  "text_size": 4920,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 385,
+  "off": 20909376,
+  "text_size": 6032,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 386,
+  "off": 20917168,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 387,
+  "off": 20919008,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 388,
+  "off": 20920912,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 389,
+  "off": 20922720,
+  "text_size": 2308,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 390,
+  "off": 20926672,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 391,
+  "off": 20928560,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 392,
+  "off": 20930432,
+  "text_size": 700,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 393,
+  "off": 20932768,
+  "text_size": 1694,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 394,
+  "off": 20936128,
+  "text_size": 700,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 395,
+  "off": 20938432,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 396,
+  "off": 20940192,
+  "text_size": 3940,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 397,
+  "off": 20945856,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 398,
+  "off": 20947664,
+  "text_size": 1694,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 399,
+  "off": 20951040,
+  "text_size": 8778,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 400,
+  "off": 20961616,
+  "text_size": 60004,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 401,
+  "off": 21023424,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 402,
+  "off": 21025312,
+  "text_size": 1554,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 403,
+  "off": 21028544,
+  "text_size": 5220,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 404,
+  "off": 21035520,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 405,
+  "off": 21037424,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 406,
+  "off": 21039136,
+  "text_size": 58620,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 407,
+  "off": 21099504,
+  "text_size": 61960,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 408,
+  "off": 21163264,
+  "text_size": 5768,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 409,
+  "off": 21170784,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 410,
+  "off": 21172560,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 411,
+  "off": 21174384,
+  "text_size": 2126,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 412,
+  "off": 21178176,
+  "text_size": 4800,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 413,
+  "off": 21184672,
+  "text_size": 5410,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 414,
+  "off": 21191808,
+  "text_size": 2278,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 415,
+  "off": 21195744,
+  "text_size": 5412,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 416,
+  "off": 21202912,
+  "text_size": 1158,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 417,
+  "off": 21205696,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 418,
+  "off": 21207536,
+  "text_size": 114,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 419,
+  "off": 21209200,
+  "text_size": 5118,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 420,
+  "off": 21216080,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 421,
+  "off": 21217984,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 422,
+  "off": 21219872,
+  "text_size": 2706,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 423,
+  "off": 21224256,
+  "text_size": 704,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 424,
+  "off": 21226544,
+  "text_size": 4756,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 425,
+  "off": 21232976,
+  "text_size": 700,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 426,
+  "off": 21235296,
+  "text_size": 6010,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 427,
+  "off": 21243056,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 428,
+  "off": 21244896,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 429,
+  "off": 21246704,
+  "text_size": 6234,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 430,
+  "off": 21254768,
+  "text_size": 2134,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 431,
+  "off": 21258528,
+  "text_size": 5766,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 432,
+  "off": 21266080,
+  "text_size": 1554,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 433,
+  "off": 21269328,
+  "text_size": 702,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 434,
+  "off": 21271648,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 435,
+  "off": 21273440,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 436,
+  "off": 21275376,
+  "text_size": 5210,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 437,
+  "off": 21282432,
+  "text_size": 5126,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 438,
+  "off": 21289248,
+  "text_size": 5312,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 439,
+  "off": 21296288,
+  "text_size": 5840,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 440,
+  "off": 21303840,
+  "text_size": 4018,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 441,
+  "off": 21309552,
+  "text_size": 6354,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 442,
+  "off": 21317648,
+  "text_size": 2812,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 443,
+  "off": 21322112,
+  "text_size": 5116,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 444,
+  "off": 21328960,
+  "text_size": 3542,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 445,
+  "off": 21334160,
+  "text_size": 59544,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 446,
+  "off": 21395472,
+  "text_size": 1694,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 447,
+  "off": 21398800,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 448,
+  "off": 21400656,
+  "text_size": 5062,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 449,
+  "off": 21407536,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 450,
+  "off": 21409344,
+  "text_size": 5384,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 451,
+  "off": 21416464,
+  "text_size": 3040,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 452,
+  "off": 21421168,
+  "text_size": 4314,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 453,
+  "off": 21427248,
+  "text_size": 1694,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 454,
+  "off": 21430576,
+  "text_size": 234,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 455,
+  "off": 21432384,
+  "text_size": 646,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 456,
+  "off": 21434608,
+  "text_size": 888,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 457,
+  "off": 21437056,
+  "text_size": 934,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 458,
+  "off": 21439536,
+  "text_size": 3480,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 459,
+  "off": 21444640,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 460,
+  "off": 21446480,
+  "text_size": 2270,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 461,
+  "off": 21450464,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 462,
+  "off": 21452336,
+  "text_size": 4906,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 463,
+  "off": 21459008,
+  "text_size": 5024,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 464,
+  "off": 21465792,
+  "text_size": 1192,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 465,
+  "off": 21468592,
+  "text_size": 59040,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 466,
+  "off": 21529376,
+  "text_size": 2862,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 467,
+  "off": 21533888,
+  "text_size": 56624,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 468,
+  "off": 21592256,
+  "text_size": 6144,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 469,
+  "off": 21600192,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 470,
+  "off": 21602160,
+  "text_size": 228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 471,
+  "off": 21604112,
+  "text_size": 3736,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 472,
+  "off": 21609552,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 473,
+  "off": 21611360,
+  "text_size": 700,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 474,
+  "off": 21613728,
+  "text_size": 702,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 475,
+  "off": 21616048,
+  "text_size": 114,
+  "name": "cliqueS-pop-intersection-(driver)"
+ },
+ {
+  "idx": 476,
+  "off": 21617728,
+  "text_size": 58822,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 477,
+  "off": 21678352,
+  "text_size": 114,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 478,
+  "off": 21679968,
+  "text_size": 1694,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 479,
+  "off": 21683280,
+  "text_size": 6320,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 480,
+  "off": 21691392,
+  "text_size": 3630,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 481,
+  "off": 21696736,
+  "text_size": 6228,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 482,
+  "off": 21704848,
+  "text_size": 1158,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 483,
+  "off": 21707648,
+  "text_size": 3952,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 484,
+  "off": 21713344,
+  "text_size": 6590,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 485,
+  "off": 21721712,
+  "text_size": 1192,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 486,
+  "off": 21724480,
+  "text_size": 6394,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 487,
+  "off": 21732640,
+  "text_size": 3668,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 488,
+  "off": 21737984,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 489,
+  "off": 21739824,
+  "text_size": 3760,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 490,
+  "off": 21745280,
+  "text_size": 2804,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 491,
+  "off": 21749696,
+  "text_size": 888,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 492,
+  "off": 21752192,
+  "text_size": 5814,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 493,
+  "off": 21759712,
+  "text_size": 4758,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 494,
+  "off": 21766208,
+  "text_size": 3028,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 495,
+  "off": 21770912,
+  "text_size": 114,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 496,
+  "off": 21772528,
+  "text_size": 700,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 497,
+  "off": 21774880,
+  "text_size": 6574,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 498,
+  "off": 21783184,
+  "text_size": 1694,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 499,
+  "off": 21786528,
+  "text_size": 4842,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 500,
+  "off": 21793072,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 501,
+  "off": 21794912,
+  "text_size": 5468,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 502,
+  "off": 21802080,
+  "text_size": 934,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 503,
+  "off": 21804576,
+  "text_size": 5490,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 504,
+  "off": 21811872,
+  "text_size": 5416,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 505,
+  "off": 21819056,
+  "text_size": 208,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 506,
+  "off": 21820928,
+  "text_size": 5938,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 507,
+  "off": 21828592,
+  "text_size": 2768,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 508,
+  "off": 21833008,
+  "text_size": 3934,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 509,
+  "off": 21838624,
+  "text_size": 7498,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 510,
+  "off": 21847856,
+  "text_size": 1158,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 511,
+  "off": 21850640,
+  "text_size": 1660,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 512,
+  "off": 21853920,
+  "text_size": 3488,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 513,
+  "off": 21859072,
+  "text_size": 4138,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 514,
+  "off": 21864960,
+  "text_size": 4508,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 515,
+  "off": 21871200,
+  "text_size": 2964,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 516,
+  "off": 21875856,
+  "text_size": 5194,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 517,
+  "off": 21882784,
+  "text_size": 3412,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 518,
+  "off": 21887920,
+  "text_size": 4030,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 519,
+  "off": 21893664,
+  "text_size": 5182,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 520,
+  "off": 21900640,
+  "text_size": 8126,
+  "name": "cliqueS-push-intersection-(driver)"
+ },
+ {
+  "idx": 521,
+  "off": 21910544,
+  "text_size": 888,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 522,
+  "off": 21913024,
+  "text_size": 58954,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 523,
+  "off": 21973760,
+  "text_size": 2290,
+  "name": "intersection-(driver)"
+ },
+ {
+  "idx": 524,
+  "off": 21977728,
+  "text_size": 114,
+  "name": "cliqueS-general-(driver)"
+ },
+ {
+  "idx": 525,
+  "off": 21979360,
+  "text_size": 122,
+  "name": "dummy-feedback"
+ },
+ {
+  "idx": 526,
+  "off": 21981056,
+  "text_size": 8236,
+  "name": "compute_ei_patch_kernel"
+ },
+ {
+  "idx": 527,
+  "off": 21990976,
+  "text_size": 436,
+  "name": "encode_execution_range"
+ },
+ {
+  "idx": 528,
+  "off": 21992992,
+  "text_size": 264,
+  "name": "gei_range_exec"
+ },
+ {
+  "idx": 529,
+  "off": 21994896,
+  "text_size": 13350,
+  "name": "gei_esl_patchup_shader"
+ },
+ {
+  "idx": 530,
+  "off": 22010064,
+  "text_size": 3332,
+  "name": "gpe_post_os"
+ },
+ {
+  "idx": 531,
+  "off": 22014960,
+  "text_size": 1392,
+  "name": "gpe_setup"
+ },
+ {
+  "idx": 532,
+  "off": 22017872,
+  "text_size": 1626,
+  "name": "gpe_pre_ms_umd"
+ },
+ {
+  "idx": 533,
+  "off": 22021024,
+  "text_size": 100,
+  "name": "object_passthrough"
+ },
+ {
+  "idx": 534,
+  "off": 22022672,
+  "text_size": 160,
+  "name": "object_passthrough"
+ },
+ {
+  "idx": 535,
+  "off": 22024400,
+  "text_size": 150,
+  "name": "object_passthrough"
+ },
+ {
+  "idx": 536,
+  "off": 22026112,
+  "text_size": 168,
+  "name": "object_passthrough"
+ },
+ {
+  "idx": 537,
+  "off": 22027840,
+  "text_size": 174,
+  "name": "passthrough_vertexfetch"
+ },
+ {
+  "idx": 538,
+  "off": 22029712,
+  "text_size": 536,
+  "name": "tile_dispatch_vertex_rect(base)"
+ },
+ {
+  "idx": 539,
+  "off": 22032176,
+  "text_size": 530,
+  "name": "tile_dispatch_vertex_rect(layer_index)"
+ },
+ {
+  "idx": 540,
+  "off": 22034672,
+  "text_size": 634,
+  "name": "tile_dispatch_vertex_rect(layer_index/indirect/per_layer_region)"
+ },
+ {
+  "idx": 541,
+  "off": 22037264,
+  "text_size": 634,
+  "name": "tile_dispatch_vertex_rect(layer_index/per_layer_region)"
+ },
+ {
+  "idx": 542,
+  "off": 22039920,
+  "text_size": 634,
+  "name": "tile_dispatch_vertex_rect(indirect/per_layer_region)"
+ },
+ {
+  "idx": 543,
+  "off": 22042464,
+  "text_size": 634,
+  "name": "tile_dispatch_vertex_rect(per_layer_region)"
+ },
+ {
+  "idx": 544,
+  "off": 22045088,
+  "text_size": 4926,
+  "name": "blit_uber_tex_to_buf"
+ },
+ {
+  "idx": 545,
+  "off": 22051792,
+  "text_size": 34576,
+  "name": "blit_uber_icb"
+ },
+ {
+  "idx": 546,
+  "off": 22088464,
+  "text_size": 770,
+  "name": "blit_uber_buf_to_buf"
+ },
+ {
+  "idx": 547,
+  "off": 22090800,
+  "text_size": 3592,
+  "name": "blit_uber_buf_to_tex_float"
+ },
+ {
+  "idx": 548,
+  "off": 22096368,
+  "text_size": 878,
+  "name": "blit_uber_tex_to_tex"
+ },
+ {
+  "idx": 549,
+  "off": 22099088,
+  "text_size": 966,
+  "name": "blit_uber_filter"
+ },
+ {
+  "idx": 550,
+  "off": 22101920,
+  "text_size": 2646,
+  "name": "blit_uber_buf_to_tex_uint"
+ },
+ {
+  "idx": 551,
+  "off": 22106512,
+  "text_size": 624,
+  "name": "blit_uber_sparse_miptail"
+ },
+ {
+  "idx": 552,
+  "off": 22108704,
+  "text_size": 4722,
+  "name": "gpu_patch_late_latched_vrr"
+ }
+]

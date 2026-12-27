@@ -1,0 +1,47 @@
+[agx_exec] bootstrapped: AGXG18GDevice (0x1056cced0)
+[agx_icd] device created (queue=AGXG18GFamilyCommandQueue)
+[agx_icd] Begin: cb=0x104ec6040 queue=0x1056d4560
+[agx_exec] new_command_buffer: queue=AGXG18GFamilyCommandQueue(0x1056d4560) cb=0x1056e1f90
+[agx_exec] compute pipeline: AGXG18GFamilyComputePipeline
+[agx_icd] Begin: cb=0x104ec6078 queue=0x1056d4560
+[agx_exec] new_command_buffer: queue=AGXG18GFamilyCommandQueue(0x1056d4560) cb=0x1056b5c90
+[agx_icd] Begin: cb=0x104ec60b0 queue=0x1056d4560
+[agx_exec] new_command_buffer: queue=AGXG18GFamilyCommandQueue(0x1056d4560) cb=0x1056e7170
+negotiated loader interface v5
+[P1] instance layers: 0
+[P1] vkCreateInstance: 0 instance=0x760f02c440
+[P1] vkEnumeratePhysicalDevices: 0 count=1
+[P1] deviceName: Apple AGX (AGXG18GDevice) agx_icd
+[P1] vendorID: 0x41475831 apiVersion: 0x0403000
+[P2] vkCreateDevice: 0
+[P2] vkGetDeviceQueue: 0x1056d4560
+[P2] vkCreateBuffer(16384): 0
+[P2] buffer reqs: size=16384 align=64
+[P2] vkAllocateMemory(buffer): 0 -> 0x104ec4240 (private AGXG18GFamilyBuffer)
+[P2] vkMapMemory: 0 -> 0x1050d4000
+[P2] vkCreateImage(64x64 BGRA8): 0 -> 0x104ec5240 (private AGXG18GFamilyTexture)
+[P2] vkAllocateMemory(image): 0 (size=16384)
+[P2] vkCreateCommandPool: 0
+[P2] vkAllocateCommandBuffers: 0
+[P2] vkBeginCommandBuffer: 0
+[P2] vkEndCommandBuffer: 0
+[P2] vkQueueSubmit: 0
+[P2] vkQueueWaitIdle: 0
+[P2] pixel B,G,R,A = 191,128,64,255 (expect ~191,128,64,255)
+[P2] ICD_GPU_VERIFY: PASS
+[P3] compute buffer: 0 mapped=0x105078d00
+[P3] vkCreateShaderModule: 0
+[P3] descriptor pool/layout/set: 0
+[P3] vkCreateComputePipelines: 0 pipeline=0x104ec9a40
+[P3] vkQueueSubmit(compute): 0
+[P3] vkQueueWaitIdle: 0
+[P3] bytes 0..7: c0 c1 c2 c3 c4 c5 c6 c7 (expect c0 c1 c2 c3 c4 c5 c6 c7)
+[P3] COMPUTE_VERIFY: PASS
+[P4] vkCreateFence: 0 initial status=1 (VK_NOT_READY=1)
+[P4] vkQueueSubmit(with fence): 0
+[P4] fence status after submit: 0 (VK_SUCCESS=0)
+[P4] vkResetFences: 0 status=1 (expect VK_NOT_READY=1)
+[P4] vkWaitForFences(unsigmented): 2 (expect VK_TIMEOUT=2)
+[P4] copied bytes 0..7: 30 31 32 33 34 35 36 37
+[P4] COPY_FENCE_VERIFY: PASS
+SELFTEST_DONE

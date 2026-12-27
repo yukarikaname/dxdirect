@@ -1,0 +1,112 @@
+[TRACE] init hooks installed (register=0x19ab6e2b4 regService=0x19ab4d398 initPort=0x19ab4d9ac newQueue=0x19ab4eaf4)
+[TRACE] lazy accel-service hook installed (init=0x19ad43c58)
+[TRACE] -[MTLIOAccelService initWithAcceleratorPort:deviceClass:] CALLED port=11267 deviceClass=AGXG18GDevice
+[TRACE] backtrace @accelServiceInit:
+[TRACE] lazy G18 hooks installed (initPort=0x258bdf46c qInit=0x258c70d80 famNewQ=0x258bd55f8)
+   #0 Metal+0x1c48c0
+   #1 libdispatch.dylib+0x1a6c0
+   #2 libdispatch.dylib+0x109f8
+   #3 Metal+0x1c49a4
+   #4 Metal+0x1c50d8
+   #5 Metal+0x154f0
+[TRACE] -[AGXG18GDevice initWithAcceleratorPort:] CALLED port=11267 self=0x10377dbc0
+[TRACE] backtrace @g18InitPort:
+   #0 Metal+0x1c4e44
+   #1 init_trace.dylib+0x133c
+   #2 Metal+0x1c48c0
+   #3 libdispatch.dylib+0x1a6c0
+   #4 libdispatch.dylib+0x109f8
+   #5 Metal+0x1c49a4
+[1] dlopen IOGPU: OK
+[2] device class: AGXG18GDevice
+[2] device name: Apple M6
+  chain: AGXG18GDevice
+  chain: AGXG18GFamilyDevice
+  chain: IOGPUMetalDevice
+  chain: _MTLDevice
+  chain: NSObject
+[3] isKindOfClass(IOGPUMetalDevice): YES
+[4] device ivars:
+-- ivars of AGXG18GDevice (96 shown, cap 48) --
+   _impl: ^v = 0x7ca6cdc000
+   _telemetry: {AGXATelemetry="usage"[2{atomic<unsigned long long>="__a_"{__cxx_atomic_impl<unsigned long long, std::__cxx_atomic_base_impl<unsigned long long>>="__a_value"AQ}}]"prevUsage"[2Q]"mlTelemetry"{set<std::string, std::less<std::string>, std::allocator<std::string>>="__tree_"{__tree<std::string, std::less<std::string>, std::allocator<std::string>>="__begin_node_"^v""{?="__end_node_"{__tree_end_node<std::__tree_node_base<void *> *>="__left_"^v}}""{?="__size_"Q}}}"mlTelemetryMutex"{mutex="__m_"{_opaque_pthread_mutex_t="__sig"q"__opaque"[56c]}}"commandQsInFlight"{atomic<unsigned short>="__a_"{__cxx_atomic_impl<unsigned short, std::__cxx_atomic_base_impl<unsigned short>>="__a_value"AS}}"clientKeys"@"NSArray""clientMask"{atomic<unsigned int>="__a_"{__cxx_atomic_impl<unsigned int, std::__cxx_atomic_base_impl<unsigned int>>="__a_value"AI}}"prevClientMask"I"queue"@"NSObject<OS_dispatch_queue>""timer"@"NSObject<OS_dispatch_source>""backtraceQueue"@"NSObject<OS_dispatch_queue>""deviceName"@"NSString""device"^{__IOGPUDevice}"backtracePayload"@"NSMutableDictionary""dimensionPayload"@"NSMutableDictionary""agxAllPayload"@"NSMutableDictionary""sptmEventPayload"@"NSMutableDictionary""isEnabled"B"genericCounts"{AGXATelemetryCounts="count"[30{atomic<unsigned long long>="__a_"{__cxx_atomic_impl<unsigned long long, std::__cxx_atomic_base_impl<unsigned long long>>="__a_value"AQ}}]}"genericMaxs"{AGXATelemetryMaxs<5ULL>="max"[5{atomic<unsigned long long>="__a_"{__cxx_atomic_impl<unsigned long long, std::__cxx_atomic_base_impl<unsigned long long>>="__a_value"AQ}}]}"sptmEvents"{AGXATelemetryMaxs<54ULL>="max"[54{atomic<unsigned long long>="__a_"{__cxx_atomic_impl<unsigned long long, std::__cxx_atomic_base_impl<unsigned long long>>="__a_value"AQ}}]}"textureCounts"{AGXATelemetryTextureCounts="count"[89{atomic<unsigned long long>="__a_"{__cxx_atomic_impl<unsigned long long, std::__cxx_atomic_base_impl<unsigned long long>>="__a_value"AQ}}]}} = <encoding not decoded>
+   cdmSubstreamProcessor: ^v = 0x7ca7028030
+   _pipelineStates: @"NSPointerArray" = 0x103784060 (NSConcretePointerArray)
+   _pipelineStatesLock: {os_unfair_lock_s="_os_unfair_lock_opaque"I} = <encoding not decoded>
+   _signpostEnablementCallback: @? = 0x7ca700a340 (__NSMallocBlock__)
+   _compatDeviceName: @"NSString" = 0x0 (nil)
+   _compatDeviceVendor: @"NSString" = 0x0 (nil)
+   performance_state_assertion: {?="existingAssertion"@"AGXG18GFamilyPerformanceStateAssertion""lock"{AGXA_UnfairLock="lock"{os_unfair_lock_s="_os_unfair_lock_opaque"I}}} = <encoding not decoded>
+   _metalAssertionsEnabled: B = 0
+   _disableComputeEncoderCoalescing: B = 0
+   _disableBlitEncoderCoalescing: B = 0
+   _disableEncoderCoalescing: B = 0
+   _deviceRef: ^{__IOGPUDevice=} = 0x10377ed10
+   _acceleratorPort: I = 11267
+   _acceleratorService: @"MTLIOAccelService" = 0x7ca6c90140 (MTLIOAccelService)
+   _storageCreateParams: {?="segmentListShmemPool"@"IOGPUMetalDeviceShmemPool""kernelCommandShmemPool"@"IOGPUMetalDeviceShmemPool""sidebandPool"@"IOGPUMetalDeviceShmemPool""hwResourcePools"^@"hwResourcePoolCount"I"akResourceListPool"@"MTLResourceListPool""akPrivateResourceListPool"@"MTLResourceListPool""debugBufferShmemPool"@"IOGPUMetalDeviceShmemPool"} = <encoding not decoded>
+   _commandBufferStoragePool: ^{IOGPUMetalCommandBufferStoragePool={gpuStorageQueue=^{IOGPUMetalCommandBufferStorage}^^{IOGPUMetalCommandBufferStorage}}{os_unfair_lock_s=I}iii@^{?}} = 0x7ca700a1c0
+   _configBits: I = 17216
+   _deviceBits: I = 0
+   _textureRam: Q = 0
+   _videoRam: Q = 0
+   _sharedMemorySize: Q = 12713115648
+   _accelID: I = 2
+   _numCommandBuffers: i = 0
+   _segmentByteThreshold: Q = 17179869184
+   _peerGroupID: Q = 0
+   _peerIndex: I = 0
+   _peerCount: I = 0
+   _peerMask: I = 0
+   _peerConnections[TRACE] -[AGXG18GFamilyCommandQueue initWithDevice:descriptor:] CALLED dev=0x10377dbc0 desc=0x10377fc30 descClass=MTLCommandQueueDescriptorInternal
+Lock: @"NSLock" = 0x0 (nil)
+   _peerConnections: [4{?="device"@"IOGPUMetalDevice""refCount"i}] = <encoding not decoded>
+   _ioKernelCommandListShmemPool: @"IOGPUMetalDeviceShmemPool" = 0x7ca6c902c0 (IOGPUMetalDeviceShmemPool)
+   _disableGPUIO: B = 0
+   _buffer_suballocator: ^{IOGPUMetalSuballocator=} = 0x7ca7090000
+   _device_dispatch_queue: @"NSObject<OS_dispatch_queue>" = 0x7ca708c480 (OS_dispatch_queue_serial)
+   _device_pool_cleanup_queue: @"NSObject<OS_dispatch_queue>" = 0x7ca708c500 (OS_dispatch_queue_serial)
+   _device_pool_cleanup_source: @"NSObject<OS_dispatch_source>" = 0x7ca708c580 (OS_dispatch_source)
+   _device_pool_cleanup_lock: {os_unfair_lock_s="_os_unfair_lock_opaque"I} = <encoding not decoded>
+   _device_pool_cleanup_scheduled: B = 0
+   _device_pool_cleanup_requested: B = 0
+   _bufferClass: # = 0x0 (nil)
+   _registryID: Q = 4294968391
+   _location: Q = 0
+   _locationNumber: Q = 0
+   _maxTransferRate: Q = 0
+   _deviceWrapper: @"<MTLDeviceSPI>" = 0x0 (nil)
+   _mappingQueue: @"NSObject<OS_dispatch_queue>" = 0x0 (nil)
+[5] _deviceRef = 0x10377ed10; first 16 qwords of __IOGPUDevice:
+   +000: 01000001f48c0441
+   +008: 00002f53ca004c00
+   +010: 00003c0300002c03
+   +018: 0000000102fd0000
+   +020: 000000010377ee00
+   +028: 0000000800000080
+   +030: 0000000000000008
+   +038: 0000000000000000
+   +040: 0000000000000000
+   +048: 0000000000000000
+   +050: 00000001ad274800
+   +058: 00000005762b05c0
+   +060: 0000000102fe4000
+   +068: 0000000102fd8000
+   +070: 0000000000000000
+   +078: 0000000000000000
+== IOGPUMetalDevice class methods (2) ==
+   + registerDevices
+   + registerAcceleratorService:
+== IOGPUMetalCommandQueue class methods (0) ==
+[6] command queue class: AGXG18GFamilyCommandQueue
+  chain: AGXG18GFamilyCommandQueue
+  chain: IOGPUMetalCommandQueue
+  chain: _MTLCommandQueue
+  chain: _MTLObjectWithLabel
+  chain: NSObject
+[7] empty command buffer status: 4 (0=notEncountered 1=queued 2=committed 3=completed 4=error) error=none
+[8] clear-render status: 4 error=none (domain=0 code=0)
+[8b] device headless property: 0; lowPower: 0
+[9] readback status: 4; first pixel B,G,R,A = 191,128,64,255 (expect ~191,128,64,255)
+[9] PIXEL_VERIFY: PASS
+SPIKE_DONE

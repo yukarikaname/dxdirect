@@ -1,0 +1,32 @@
+[POC] P1 bootstrap device: AGXG18GDevice (name=Apple M6)
+[POC] P1 _acceleratorPort=16131 _deviceRef=0x102d46170
+[POC] P1 classes: famDevice=ok famQueue=ok descInternal=ok
+[POC] P2 descriptor: 0x102d3bc80 class=MTLCommandQueueDescriptorInternal
+[POC] P2 descriptor _maxCommandBufferCount=64 _qosLevel=2 _devicePartition=0
+[POC] P2 queue via PUBLIC [dev newCommandQueue] (T2 bisection)
+[POC] P2 private queue: 0x102d4f5f0 class=AGXG18GFamilyCommandQueue
+[POC] P3 command buffer: 0x102d5d220 class=AGXG18GFamilyCommandBuffer
+[POC] P3b buffer: 0x7a63400c40 class=AGXG18GFamilyBuffer
+[POC] P3b contents readback: PASS (first bytes a0 a1 a2 a3)
+[POC] P4 skipped (max_phase=5 encode_ok=0)
+[POC] P5 queue responds to submitCommandBuffers:count:: yes
+[POC] P5 committed via -[AGXG18GFamilyCommandBuffer commit] (internal scheduler submits)
+[POC] P5 buffer final status=4 (3=Completed 4=Error; see FINDINGS for the status quirk)
+[POC] P6 full private execution (AGX_POC_EXEC=1)
+[POC] P6 texture: 0x102d5f9a0 class=AGXG18GFamilyTexture
+[POC] P6 buffer: 0x7a63400e00 class=AGXG18GFamilyBuffer
+[POC] P6 command buffer: class=AGXG18GFamilyCommandBuffer
+[POC] P6 render encoder: 0x7a6301d0e0 class=AGXG18GFamilyRenderContext
+[POC] P6 render encoder ended
+[POC] P6 blit encoder: 0x7a6301d040 class=AGXG18GFamilyBlitContext
+[POC] P6 diag: blit class=AGXG18GFamilyBlitContext responds9=0 responds10=0
+[POC] P6 diag: declared copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:
+[POC] P6 diag: declared copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:
+[POC] P6 blit copy issued
+[POC] P6 blit encoder ended
+[POC] P6 committed
+[POC] P6 waitUntilCompleted returned
+[POC] P6 final status=4
+[POC] P6 pixel B,G,R,A = 191,128,64,255 (expect ~191,128,64,255)
+[POC] P6 GPU_EXEC_VERIFY: PASS
+POC_DONE

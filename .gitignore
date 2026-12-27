@@ -1,0 +1,27 @@
+# Reference checkouts (external trees, not vendored)
+/reference/
+
+# Build outputs
+/build/
+/build-*/
+/dist/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+.DS_Store
+
+# AGX backend demo binary
+/backends/agx/triangle/triangle
+
+# Rust build output
+/target/
+frontend/test_d3d12_com
+frontend/test_com
+backends/agx/ringscan/ringscan
+backends/agx/ringscan/last-run.txt
+frontend/test_d3d12_entry
+
+# Apple proprietary extracted machine code — local research evidence only, never distributed
+backends/agx/refs/g18g-metallib/*.bin

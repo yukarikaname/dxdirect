@@ -1,0 +1,9 @@
+[package]
+name = "dxd-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "dxdirect Linux D3D12 vendor execution layer: AMD (KFD/HSA), Intel (DRM/GEM), NVIDIA (RM/UVM via proven M1L knowledge). Kernel-interface code from vendored uapi headers; device verification pending hardware."
+
+[dependencies]
+libc = "0.2"

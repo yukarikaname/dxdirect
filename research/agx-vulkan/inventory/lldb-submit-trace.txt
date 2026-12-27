@@ -1,0 +1,4 @@
+error: module importing failed: invalid pathname '/Volumes/Compatibility/UnrealEngine/Engine/Build/BatchFiles/Mac/../../../Extras/LLDBDataFormatters/UEDataFormatters_2ByteChars.py'
+(lldb) target create "/tmp/agx_spike"
+Current executable set to '/tmp/agx_spike' (arm64).
+(lldb) run

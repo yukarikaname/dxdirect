@@ -1,0 +1,73 @@
+# Third-party components and provenance
+
+This repository is licensed MIT (see [LICENSE](LICENSE)), but it is **not**
+uniformly "all our own code". This file lists every component with a
+different origin, its license/provenance status, and the rules that apply
+to it.
+
+## Vendored code
+
+| Path | Origin | License | Status |
+|---|---|---|---|
+| `third_party/directx-headers/` | [microsoft/DirectX-Headers](https://github.com/microsoft/DirectX-Headers) @ `364a2f4` | MIT (own `LICENSE` + `PROVENANCE.md`) | Vendored, compliant as-is |
+| `backends/agx/refs/asahi_drm.h` | asahi Linux UAPI (`aurora-silicon/linux`, `include/uapi/drm/asahi_drm.h`) | MIT **or** GPL-2.0-only (dual; SPDX header in file) | Reference copy, dual-licensed → MIT-compatible; not compiled into dxdirect |
+
+## Merged in-repo research code (same owner, different repos)
+
+| Path | Origin | Notes |
+|---|---|---|
+| `backends/agx/` | The owner's `agx-g16` sandbox ("A sandbox for exploring the M4 GPU"), merged as the backend-lineage reference | Original README + credits kept in `backends/agx/README.md`. The reverse-engineering *method* credits third parties (Alyssa Rosenzweig's asahi blog series, Mesa's asahi driver) — those are references/inspiration, no code copied from them. No external LICENSE file applies: the code is the owner's own work |
+| `research/agx-vulkan/` | The owner's `agx-vulkan-research` local-only research repo, merged as the frontend-lineage research record | Same ownership; the original "local-only" status is superseded by this merge |
+
+## External tools used to produce data (not vendored)
+
+| Tool | Origin | Relation to this repo |
+|---|---|---|
+| `applegpu` | [allbilly/applegpu](https://github.com/allbilly/applegpu) (upstream: dougallj/applegpu) | **No license declared**: the upstream repository contains no LICENSE/COPYING file (GitHub API reports `license: null`; verified 2026-12-27). Earlier notes calling it "MIT-style" were an unverified assumption and are corrected here. It is used strictly as a *tool* on the research machine (rebuilt locally from source for our own use); **no applegpu code is vendored or redistributed in this repository** |
+
+## Recorded GPU data (captures) — provenance
+
+The files `backends/agx/refs/*.cap` and `backends/agx/refs/m6_fill_stream23.bin`
+are **recordings made on the owner's own machine** (macOS 27.3, M6 /
+AGXG18G), produced by running applegpu's capture tooling
+(`iokit_capture.dylib` + sample harnesses) against *our own test
+dispatches* (add/mul/fill/tri compute samples and our own command
+streams):
+
+- Content: GPU command-stream verb structures, uniform/window records and
+  memory images of those workloads — protocol-level data captured from
+  live GPU memory. **Not Apple-compiled code, not Apple binaries, not
+  Apple shader source.** (`m6_fill_stream23.bin` is 32 KiB of which only
+  the first 256 bytes are non-zero: command words + small window records;
+  see NOTES "Stream structure note".)
+- Why redistributed: they are the primary evidence for the reverse-
+  engineered submission format and are embedded (`include_bytes!`) as
+  reference payloads in `crates/dxd-agx` (`backend.rs`, examples).
+- Residual risk acknowledged: the recorded verb grammar encodes
+  observations of a proprietary interface; the files are kept for
+  interoperability research, consistent with the notes' position.
+
+## Excluded proprietary artifacts
+
+| Artifact | Status |
+|---|---|
+| Compiled AGX machine code extracted from Apple's `AGXMetalG18G.bundle` (`backends/agx/refs/g18g-metallib/*.bin`) | **Proprietary Apple output — not distributed.** The extraction tool (`extract_kernel.py`) and our kernel inventory metadata stay in the repo; the extracted `.bin` files are gitignored and exist only as local research evidence. See `backends/agx/refs/g18g-metallib/README.md` |
+
+## Gitignored reference trees (knowledge sources, not code sources)
+
+`reference/` holds pinned external checkouts used as *knowledge bases*
+(Native-DX12-Linux — GPL-3.0-or-later; vkd3d-proton; dxpk; etc.). They are
+deliberately excluded from this repository.
+
+**Licensing rule:** anything read from `reference/` may inform *knowledge*
+(interface shapes, protocol semantics, measured behavior), but **GPL or
+otherwise incompatible code must not be copied into this MIT tree** without
+an explicit license decision. Where `docs/ARCHITECTURE.md` says "borrow",
+it means borrowing design knowledge and re-implementing, not copying code.
+
+## Apple-adjacent material in notes
+
+`backends/agx/NOTES-macos27-G18.md` documents reverse-engineering findings
+about Apple's private GPU stack (interfaces, command formats, timings).
+These are factual observations recorded for interoperability research; no
+Apple code or binaries are distributed with them.

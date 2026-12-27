@@ -1,0 +1,650 @@
+/* dxdirect D3D12 frontend — F0 end-to-end test over the dxd C ABI (mock).
+ *
+ * Exercises the real COM path with real vtables and refcounts:
+ *   Device -> CreateCommandQueue/CreateFence/CreateCommandAllocator/
+ *   CreateCommandList/CreateComputePipelineState ->
+ *   SetPipelineState/Dispatch/Close -> ExecuteCommandLists ->
+ *   Queue::Signal -> fence wait -> GetCompletedValue.
+ *
+ * Links against libdxd (dxd-ffi cdylib). */
+
+#define COM_NO_WINDOWS_H 1
+
+#include <dxd_fe/backend_select.h>
+#include <dxd_fe/d3d12_com.h>
+
+#include <cstdio>
+#include <cstring>
+
+using namespace dxd::fe::com;
+
+/* The mock accepts any non-empty bytecode. */
+static const unsigned char kFakeCS[] = {0xd6, 0xa3, 0xf8, 0x5c, 0x01, 0x00, 0x00, 0x00};
+
+/* Always-on checks: the test must stay meaningful under -DNDEBUG. */
+#define CHECK_HR(expr)                                                              \
+    do {                                                                            \
+        const HRESULT hr_ = (expr);                                                 \
+        if (FAILED(hr_)) {                                                          \
+            std::fprintf(stderr, "FAIL %s:%d: %s -> 0x%08lX\n", __FILE__, __LINE__, \
+                         #expr, static_cast<unsigned long>(hr_));                   \
+            return 1;                                                               \
+        }                                                                           \
+    } while (0)
+
+#define CHECK_TRUE(expr)                                                            \
+    do {                                                                            \
+        if (!(expr)) {                                                              \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);    \
+            return 1;                                                               \
+        }                                                                           \
+    } while (0)
+
+int main()
+{
+    /* ---- device (select_backend_kind: mock, or the real GPU with
+     * DXD_TEST_BACKEND=agx) wrapped in the COM Device ---- */
+    dxd_device *raw = nullptr;
+    if (dxd_device_create(select_backend_kind(), &raw) != DXD_OK) {
+        std::fprintf(stderr, "FAIL: device create (backend %d): %s\n",
+                     select_backend_kind(), dxd_last_error());
+        return 1;
+    }
+    Device *device_raw = new (std::nothrow) Device(raw);
+    if (device_raw == nullptr) {
+        dxd_device_destroy(raw);
+        return 1;
+    }
+
+    ID3D12Device *device = nullptr;
+    CHECK_HR(device_raw->QueryInterface(&IID_ID3D12Device, reinterpret_cast<void **>(&device)));
+    device_raw->Release(); /* the QI reference keeps it alive */
+    CHECK_TRUE(device != nullptr);
+
+    /* ---- queue ---- */
+    ID3D12CommandQueue *queue = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qdesc{};
+    qdesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    qdesc.Priority = 0;
+    CHECK_HR(device->CreateCommandQueue(&qdesc, &IID_ID3D12CommandQueue,
+                                        reinterpret_cast<void **>(&queue)));
+    CHECK_TRUE(queue != nullptr);
+
+    /* ---- fence ---- */
+    ID3D12Fence *fence = nullptr;
+    CHECK_HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
+                                 reinterpret_cast<void **>(&fence)));
+    CHECK_TRUE(fence != nullptr);
+    CHECK_TRUE(fence->GetCompletedValue() == 0);
+
+    /* ---- allocator + command list ---- */
+    ID3D12CommandAllocator *alloc = nullptr;
+    CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                                            &IID_ID3D12CommandAllocator,
+                                            reinterpret_cast<void **>(&alloc)));
+    CHECK_TRUE(alloc != nullptr);
+    CHECK_HR(alloc->Reset());
+
+    ID3D12GraphicsCommandList *list = nullptr;
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc, nullptr,
+                                       &IID_ID3D12GraphicsCommandList,
+                                       reinterpret_cast<void **>(&list)));
+    CHECK_TRUE(list != nullptr);
+
+    /* ---- compute pipeline (fake DXBC blob) ---- */
+    ID3D12PipelineState *pso = nullptr;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pdesc{};
+    pdesc.CS.pShaderBytecode = kFakeCS;
+    pdesc.CS.BytecodeLength = sizeof(kFakeCS);
+    CHECK_HR(device->CreateComputePipelineState(&pdesc, &IID_ID3D12PipelineState,
+                                                reinterpret_cast<void **>(&pso)));
+    CHECK_TRUE(pso != nullptr);
+
+    /* ---- record: SetPipelineState -> Dispatch -> Close ---- */
+    list->SetPipelineState(pso);
+    list->Dispatch(1, 1, 1);
+    CHECK_HR(list->Close());
+
+    /* ---- execute: ID3D12CommandList view of the same object ---- */
+    ID3D12CommandList *cmd_list = nullptr;
+    CHECK_HR(list->QueryInterface(&IID_ID3D12CommandList, reinterpret_cast<void **>(&cmd_list)));
+    queue->ExecuteCommandLists(1, &cmd_list);
+    auto *queue_impl = static_cast<CommandQueue *>(queue);
+    if (queue_impl->last_hresult() != S_OK) {
+        std::fprintf(stderr, "FAIL: ExecuteCommandLists -> 0x%08lX\n",
+                     static_cast<unsigned long>(queue_impl->last_hresult()));
+        return 1;
+    }
+    const uint64_t submitted = queue_impl->last_value();
+    CHECK_TRUE(submitted >= 1);
+    cmd_list->Release();
+
+    /* ---- signal + wait (the D3D12 completion idiom) ---- */
+    CHECK_HR(queue->Signal(fence, submitted));
+    CHECK_HR(fence->SetEventOnCompletion(submitted, nullptr));
+    {
+        auto *fence_impl = static_cast<Fence *>(fence);
+        CHECK_HR(fence_impl->WaitUntilCompleted());
+    }
+    CHECK_TRUE(fence->GetCompletedValue() == submitted);
+
+    /* ---- F1a: committed resources, Map, CopyBufferRegion, barrier ---- */
+    D3D12_RESOURCE_DESC rdesc{};
+    rdesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rdesc.Width = 64;
+    rdesc.Height = 1;
+    rdesc.DepthOrArraySize = 1;
+    rdesc.MipLevels = 1;
+    rdesc.Format = DXGI_FORMAT_UNKNOWN;
+    rdesc.SampleDesc.Count = 1;
+
+    ID3D12Resource *res_src = nullptr;
+    ID3D12Resource *res_dst = nullptr;
+    CHECK_HR(device->CreateCommittedResource(
+        nullptr, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        &IID_ID3D12Resource, reinterpret_cast<void **>(&res_src)));
+    CHECK_HR(device->CreateCommittedResource(
+        nullptr, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        &IID_ID3D12Resource, reinterpret_cast<void **>(&res_dst)));
+    CHECK_TRUE(res_src != nullptr && res_dst != nullptr);
+    CHECK_TRUE(res_src->GetDesc().Width == 64);
+    const D3D12_GPU_VIRTUAL_ADDRESS va_src = res_src->GetGPUVirtualAddress();
+    const D3D12_GPU_VIRTUAL_ADDRESS va_dst = res_dst->GetGPUVirtualAddress();
+    CHECK_TRUE(va_src != 0 && va_dst != 0 && va_src != va_dst);
+
+    uint32_t pattern[16];
+    for (int i = 0; i < 16; ++i) {
+        pattern[i] = 0xF1A00000u + static_cast<uint32_t>(i);
+    }
+    void *mapped = nullptr;
+    CHECK_HR(res_src->Map(0, nullptr, &mapped));
+    CHECK_TRUE(mapped != nullptr);
+    memcpy(mapped, pattern, sizeof(pattern));
+    res_src->Unmap(0, nullptr);
+
+    /* copy list: CopyBufferRegion + ResourceBarrier on a COPY-type list */
+    ID3D12CommandAllocator *copy_alloc = nullptr;
+    CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY,
+                                            &IID_ID3D12CommandAllocator,
+                                            reinterpret_cast<void **>(&copy_alloc)));
+    CHECK_HR(copy_alloc->Reset());
+    ID3D12GraphicsCommandList *copy_list = nullptr;
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, copy_alloc, nullptr,
+                                       &IID_ID3D12GraphicsCommandList,
+                                       reinterpret_cast<void **>(&copy_list)));
+    copy_list->CopyBufferRegion(res_dst, 0, res_src, 0, sizeof(pattern));
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    copy_list->ResourceBarrier(1, &barrier);
+    CHECK_HR(copy_list->Close());
+
+    ID3D12CommandList *copy_cl = nullptr;
+    CHECK_HR(copy_list->QueryInterface(&IID_ID3D12CommandList,
+                                       reinterpret_cast<void **>(&copy_cl)));
+    queue->ExecuteCommandLists(1, &copy_cl);
+    CHECK_TRUE(queue_impl->last_hresult() == S_OK);
+    const uint64_t submitted2 = queue_impl->last_value();
+    CHECK_TRUE(submitted2 > submitted);
+    copy_cl->Release();
+
+    CHECK_HR(queue->Signal(fence, submitted2));
+    {
+        auto *fence2 = static_cast<Fence *>(fence);
+        CHECK_HR(fence2->WaitUntilCompleted());
+    }
+    CHECK_TRUE(fence->GetCompletedValue() == submitted2);
+
+    void *mapped_dst = nullptr;
+    CHECK_HR(res_dst->Map(0, nullptr, &mapped_dst));
+    CHECK_TRUE(mapped_dst != nullptr);
+    CHECK_TRUE(memcmp(mapped_dst, pattern, sizeof(pattern)) == 0);
+    res_dst->Unmap(0, nullptr);
+
+    /* texture resource: supported format creates, Map is E_NOTIMPL, and an
+     * unsupported DXGI format is rejected. Runs on BOTH backends — the AGX
+     * backend's textures are BO-backed linear storage (create/gpu-address
+     * real; Map stays E_NOTIMPL at the COM layer: the dxd ABI has no
+     * texture CPU mapping). */
+    {
+        D3D12_RESOURCE_DESC tdesc = rdesc;
+        tdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tdesc.Width = 4;
+        tdesc.Height = 4;
+        tdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        ID3D12Resource *texture = nullptr;
+        CHECK_HR(device->CreateCommittedResource(
+            nullptr, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            &IID_ID3D12Resource, reinterpret_cast<void **>(&texture)));
+        CHECK_TRUE(texture != nullptr && texture->GetGPUVirtualAddress() != 0);
+        void *tex_map = reinterpret_cast<void *>(0x1);
+        CHECK_TRUE(texture->Map(0, nullptr, &tex_map) == E_NOTIMPL);
+
+        D3D12_RESOURCE_DESC bdesc = tdesc;
+        bdesc.Format = DXGI_FORMAT_R32G32B32_FLOAT; /* not in the dxd texture set */
+        ID3D12Resource *bad = nullptr;
+        CHECK_TRUE(device->CreateCommittedResource(
+                       nullptr, D3D12_HEAP_FLAG_NONE, &bdesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                       &IID_ID3D12Resource, reinterpret_cast<void **>(&bad)) == E_NOTIMPL);
+
+        /* CopyTextureRegion round-trip (the D3D12 staging pattern):
+         * buffer -> texture (PLACED_FOOTPRINT source) -> buffer
+         * (PLACED_FOOTPRINT destination), bit-exact on both backends. */
+        D3D12_RESOURCE_DESC udesc{};
+        udesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        udesc.Width = 4 * 4 * 4; /* 4x4 RGBA8 = 64 B */
+        udesc.Height = 1;
+        udesc.DepthOrArraySize = 1;
+        udesc.MipLevels = 1;
+        udesc.Format = DXGI_FORMAT_UNKNOWN;
+        udesc.SampleDesc.Count = 1;
+        ID3D12Resource *up_buf = nullptr;
+        ID3D12Resource *down_buf = nullptr;
+        CHECK_HR(device->CreateCommittedResource(
+            nullptr, D3D12_HEAP_FLAG_NONE, &udesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            &IID_ID3D12Resource, reinterpret_cast<void **>(&up_buf)));
+        CHECK_HR(device->CreateCommittedResource(
+            nullptr, D3D12_HEAP_FLAG_NONE, &udesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            &IID_ID3D12Resource, reinterpret_cast<void **>(&down_buf)));
+        uint32_t texel[16];
+        for (int i = 0; i < 16; ++i) {
+            texel[i] = 0xC0FFEE00u + static_cast<uint32_t>(i);
+        }
+        void *up_map = nullptr;
+        CHECK_HR(up_buf->Map(0, nullptr, &up_map));
+        memcpy(up_map, texel, sizeof(texel));
+        up_buf->Unmap(0, nullptr);
+
+        D3D12_TEXTURE_COPY_LOCATION tex_side{};
+        tex_side.pResource = texture;
+        tex_side.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        tex_side.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION buf_side{};
+        buf_side.pResource = up_buf;
+        buf_side.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        buf_side.PlacedFootprint.Offset = 0;
+        buf_side.PlacedFootprint.Footprint.Width = 4;
+        buf_side.PlacedFootprint.Footprint.Height = 4;
+        buf_side.PlacedFootprint.Footprint.Depth = 1;
+        buf_side.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        ID3D12CommandAllocator *tex_alloc = nullptr;
+        CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY,
+                                                &IID_ID3D12CommandAllocator,
+                                                reinterpret_cast<void **>(&tex_alloc)));
+        CHECK_HR(tex_alloc->Reset());
+        ID3D12GraphicsCommandList *tex_list = nullptr;
+        CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, tex_alloc, nullptr,
+                                           &IID_ID3D12GraphicsCommandList,
+                                           reinterpret_cast<void **>(&tex_list)));
+        /* upload: buffer -> texture */
+        tex_list->CopyTextureRegion(&tex_side, 0, 0, 0, &buf_side, nullptr);
+        /* download: texture -> buffer (swap the sides) */
+        D3D12_TEXTURE_COPY_LOCATION down_side = buf_side;
+        down_side.pResource = down_buf;
+        tex_list->CopyTextureRegion(&down_side, 0, 0, 0, &tex_side, nullptr);
+        CHECK_HR(tex_list->Close());
+
+        ID3D12CommandList *tex_cl = nullptr;
+        CHECK_HR(tex_list->QueryInterface(&IID_ID3D12CommandList,
+                                          reinterpret_cast<void **>(&tex_cl)));
+        queue->ExecuteCommandLists(1, &tex_cl);
+        CHECK_TRUE(queue_impl->last_hresult() == S_OK);
+        const uint64_t submitted_tex = queue_impl->last_value();
+        CHECK_TRUE(submitted_tex > submitted2);
+        tex_cl->Release();
+        CHECK_HR(queue->Signal(fence, submitted_tex));
+        {
+            auto *fence5 = static_cast<Fence *>(fence);
+            CHECK_HR(fence5->WaitUntilCompleted());
+        }
+        CHECK_TRUE(fence->GetCompletedValue() == submitted_tex);
+
+        void *down_map = nullptr;
+        CHECK_HR(down_buf->Map(0, nullptr, &down_map));
+        CHECK_TRUE(memcmp(down_map, texel, sizeof(texel)) == 0);
+        down_buf->Unmap(0, nullptr);
+
+        /* CopyResource (texture<->texture, buffer<->buffer) +
+         * CopyTextureRegion (texture->texture, SUB/SUB): whole-storage
+         * copies into fresh resources, each verified against the pattern. */
+        ID3D12Resource *texture2 = nullptr;
+        ID3D12Resource *texture3 = nullptr;
+        ID3D12Resource *dl2 = nullptr;
+        ID3D12Resource *dl3 = nullptr;
+        ID3D12Resource *clone_buf = nullptr;
+        for (auto *slot : {&texture2, &texture3}) {
+            CHECK_HR(device->CreateCommittedResource(
+                nullptr, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                &IID_ID3D12Resource, reinterpret_cast<void **>(slot)));
+        }
+        for (auto *slot : {&dl2, &dl3, &clone_buf}) {
+            CHECK_HR(device->CreateCommittedResource(
+                nullptr, D3D12_HEAP_FLAG_NONE, &udesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                &IID_ID3D12Resource, reinterpret_cast<void **>(slot)));
+        }
+
+        ID3D12CommandAllocator *cr_alloc = nullptr;
+        CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY,
+                                                &IID_ID3D12CommandAllocator,
+                                                reinterpret_cast<void **>(&cr_alloc)));
+        CHECK_HR(cr_alloc->Reset());
+        ID3D12GraphicsCommandList *cr_list = nullptr;
+        CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, cr_alloc, nullptr,
+                                           &IID_ID3D12GraphicsCommandList,
+                                           reinterpret_cast<void **>(&cr_list)));
+        cr_list->CopyResource(texture2, texture); /* texture -> texture */
+        D3D12_TEXTURE_COPY_LOCATION tex2_side{};
+        tex2_side.pResource = texture2;
+        tex2_side.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        tex2_side.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION tex3_side{};
+        tex3_side.pResource = texture3;
+        tex3_side.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        tex3_side.SubresourceIndex = 0;
+        cr_list->CopyTextureRegion(&tex3_side, 0, 0, 0, &tex_side, nullptr); /* tex -> tex */
+        D3D12_TEXTURE_COPY_LOCATION dl2_side = buf_side;
+        dl2_side.pResource = dl2;
+        cr_list->CopyTextureRegion(&dl2_side, 0, 0, 0, &tex2_side, nullptr); /* verify 2 */
+        D3D12_TEXTURE_COPY_LOCATION dl3_side = buf_side;
+        dl3_side.pResource = dl3;
+        cr_list->CopyTextureRegion(&dl3_side, 0, 0, 0, &tex3_side, nullptr); /* verify 3 */
+        cr_list->CopyResource(clone_buf, down_buf); /* buffer -> buffer */
+        CHECK_HR(cr_list->Close());
+
+        ID3D12CommandList *cr_cl = nullptr;
+        CHECK_HR(cr_list->QueryInterface(&IID_ID3D12CommandList,
+                                         reinterpret_cast<void **>(&cr_cl)));
+        queue->ExecuteCommandLists(1, &cr_cl);
+        CHECK_TRUE(queue_impl->last_hresult() == S_OK);
+        const uint64_t submitted_cr = queue_impl->last_value();
+        CHECK_TRUE(submitted_cr > submitted_tex);
+        cr_cl->Release();
+        CHECK_HR(queue->Signal(fence, submitted_cr));
+        {
+            auto *fence6 = static_cast<Fence *>(fence);
+            CHECK_HR(fence6->WaitUntilCompleted());
+        }
+        CHECK_TRUE(fence->GetCompletedValue() == submitted_cr);
+
+        for (auto *res : {dl2, dl3, clone_buf}) {
+            void *m = nullptr;
+            CHECK_HR(res->Map(0, nullptr, &m));
+            CHECK_TRUE(memcmp(m, texel, sizeof(texel)) == 0);
+            res->Unmap(0, nullptr);
+        }
+
+        cr_list->Release();
+        cr_alloc->Release();
+        texture2->Release();
+        texture3->Release();
+        dl2->Release();
+        dl3->Release();
+        clone_buf->Release();
+        tex_list->Release();
+        tex_alloc->Release();
+        up_buf->Release();
+        down_buf->Release();
+        texture->Release();
+    }
+
+    /* ---- F1b: descriptor heaps + handle space ---- */
+    D3D12_DESCRIPTOR_HEAP_DESC hdesc{};
+    hdesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hdesc.NumDescriptors = 64;
+    ID3D12DescriptorHeap *hp_main = nullptr;
+    CHECK_HR(device->CreateDescriptorHeap(&hdesc, &IID_ID3D12DescriptorHeap,
+                                          reinterpret_cast<void **>(&hp_main)));
+    CHECK_TRUE(hp_main != nullptr);
+    CHECK_TRUE(hp_main->GetDesc().NumDescriptors == 64);
+    CHECK_TRUE(hp_main->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    const D3D12_CPU_DESCRIPTOR_HANDLE cpu0 = hp_main->GetCPUDescriptorHandleForHeapStart();
+    const D3D12_GPU_DESCRIPTOR_HANDLE gpu0 = hp_main->GetGPUDescriptorHandleForHeapStart();
+    CHECK_TRUE(cpu0.ptr != 0);
+    CHECK_TRUE(gpu0.ptr == cpu0.ptr); /* mock: one opaque handle space */
+
+    const UINT incr =
+        device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    CHECK_TRUE(incr > 0 && (incr & (incr - 1)) == 0); /* power of two */
+    CHECK_TRUE(device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) <
+               incr);
+
+    /* A second heap lives in a different handle space. */
+    ID3D12DescriptorHeap *hp_second = nullptr;
+    CHECK_HR(device->CreateDescriptorHeap(&hdesc, &IID_ID3D12DescriptorHeap,
+                                          reinterpret_cast<void **>(&hp_second)));
+    CHECK_TRUE(hp_second->GetCPUDescriptorHandleForHeapStart().ptr != cpu0.ptr);
+
+    /* Zero-descriptor heaps are rejected. */
+    D3D12_DESCRIPTOR_HEAP_DESC hdesc_zero = hdesc;
+    hdesc_zero.NumDescriptors = 0;
+    ID3D12DescriptorHeap *hp_zero = nullptr;
+    CHECK_TRUE(device->CreateDescriptorHeap(&hdesc_zero, &IID_ID3D12DescriptorHeap,
+                                            reinterpret_cast<void **>(&hp_zero)) == E_INVALIDARG);
+
+    /* ---- F1c: root signature + descriptor binding vertical slice ---- */
+    /* buffer resource -> SRV into a heap -> mock-blob root signature with
+     * one descriptor table -> PSO with that RS -> SetComputeRootDescriptorTable
+     * -> Dispatch -> execute -> fence wait. */
+    D3D12_RESOURCE_DESC rdesc2{};
+    rdesc2.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rdesc2.Width = 64;
+    rdesc2.Height = 1;
+    rdesc2.DepthOrArraySize = 1;
+    rdesc2.MipLevels = 1;
+    rdesc2.Format = DXGI_FORMAT_UNKNOWN;
+    rdesc2.SampleDesc.Count = 1;
+    ID3D12Resource *srv_resource = nullptr;
+    CHECK_HR(device->CreateCommittedResource(
+        nullptr, D3D12_HEAP_FLAG_NONE, &rdesc2, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        &IID_ID3D12Resource, reinterpret_cast<void **>(&srv_resource)));
+
+    D3D12_DESCRIPTOR_HEAP_DESC srv_heap_desc{};
+    srv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srv_heap_desc.NumDescriptors = 16;
+    ID3D12DescriptorHeap *srv_heap = nullptr;
+    CHECK_HR(device->CreateDescriptorHeap(&srv_heap_desc, &IID_ID3D12DescriptorHeap,
+                                          reinterpret_cast<void **>(&srv_heap)));
+    const D3D12_CPU_DESCRIPTOR_HANDLE srv_dest = srv_heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateShaderResourceView(srv_resource, nullptr, srv_dest);
+
+    /* mock blob: 'SXRD' v1, one table {root 0, base register 0, 1 descriptor} */
+    static const unsigned char kRsBlob[] = {
+        0x53, 0x58, 0x52, 0x44, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    };
+    ID3D12RootSignature *root_sig = nullptr;
+    CHECK_HR(device->CreateRootSignature(0, kRsBlob, sizeof(kRsBlob),
+                                         &IID_ID3D12RootSignature,
+                                         reinterpret_cast<void **>(&root_sig)));
+    CHECK_TRUE(root_sig != nullptr);
+
+    ID3D12PipelineState *pso_rs = nullptr;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pdesc_rs{};
+    pdesc_rs.pRootSignature = root_sig;
+    pdesc_rs.CS.pShaderBytecode = kFakeCS;
+    pdesc_rs.CS.BytecodeLength = sizeof(kFakeCS);
+    CHECK_HR(device->CreateComputePipelineState(&pdesc_rs, &IID_ID3D12PipelineState,
+                                                reinterpret_cast<void **>(&pso_rs)));
+
+    ID3D12GraphicsCommandList *bind_list = nullptr;
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, copy_alloc, nullptr,
+                                       &IID_ID3D12GraphicsCommandList,
+                                       reinterpret_cast<void **>(&bind_list)));
+    bind_list->SetPipelineState(pso_rs);
+    const D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu =
+        srv_heap->GetGPUDescriptorHandleForHeapStart(); /* descriptor 0 */
+    bind_list->SetComputeRootDescriptorTable(0, srv_gpu);
+    bind_list->Dispatch(1, 1, 1);
+    CHECK_HR(bind_list->Close());
+
+    ID3D12CommandList *bind_cl = nullptr;
+    CHECK_HR(bind_list->QueryInterface(&IID_ID3D12CommandList,
+                                       reinterpret_cast<void **>(&bind_cl)));
+    queue->ExecuteCommandLists(1, &bind_cl);
+    CHECK_TRUE(queue_impl->last_hresult() == S_OK);
+    const uint64_t submitted3 = queue_impl->last_value();
+    CHECK_TRUE(submitted3 > submitted2);
+    bind_cl->Release();
+
+    CHECK_HR(queue->Signal(fence, submitted3));
+    {
+        auto *fence3 = static_cast<Fence *>(fence);
+        CHECK_HR(fence3->WaitUntilCompleted());
+    }
+    CHECK_TRUE(fence->GetCompletedValue() == submitted3);
+
+    /* ---- F1d: real RTS0 chunk parsing (DXBC container form) ----
+     * Hand-built v1.0 RTS0 chunk: one descriptor-table parameter with one
+     * SRV range of 1 descriptor. Layout per LLVM DXContainer docs /
+     * Microsoft SerializedRootSignatures: chunk = 'RTS0' + size + payload;
+     * payload header {version, num_params, params_off, num_samplers,
+     * samplers_off, flags}; param header {type, visibility, payload_off};
+     * table payload {num_ranges, ranges_off}; range (20 B) {type, num,
+     * base_reg, space, table_start_offset}. */
+    {
+        uint32_t payload[17] = {0};
+        payload[0] = 1;   /* version: v1.0 */
+        payload[1] = 1;   /* num_parameters */
+        payload[2] = 24;  /* parameters_offset: right after the header */
+        payload[3] = 0;   /* num_static_samplers */
+        payload[4] = 0;   /* static_samplers_offset */
+        payload[5] = 0;   /* flags */
+        payload[6] = 0;   /* param 0: type = descriptor table */
+        payload[7] = 0;   /* visibility = all */
+        payload[8] = 36;  /* payload offset: after the 12 B param header */
+        payload[9] = 1;   /* num_ranges */
+        payload[10] = 48; /* ranges_offset: payload[12] */
+        payload[12] = 0;  /* range 0: type = SRV */
+        payload[13] = 1;  /* num_descriptors */
+        payload[14] = 0;  /* base_shader_register */
+        payload[15] = 0;  /* register_space */
+        payload[16] = 0;  /* offset_in_descriptors_from_table_start */
+
+        unsigned char rts0_blob[8 + sizeof(payload)];
+        const uint32_t chunk_size = static_cast<uint32_t>(sizeof(payload));
+        rts0_blob[0] = 'R'; rts0_blob[1] = 'T'; rts0_blob[2] = 'S'; rts0_blob[3] = '0';
+        memcpy(rts0_blob + 4, &chunk_size, 4);
+        memcpy(rts0_blob + 8, payload, sizeof(payload));
+
+        ID3D12RootSignature *rts0_rs = nullptr;
+        CHECK_HR(device->CreateRootSignature(0, rts0_blob, sizeof(rts0_blob),
+                                             &IID_ID3D12RootSignature,
+                                             reinterpret_cast<void **>(&rts0_rs)));
+        CHECK_TRUE(rts0_rs != nullptr);
+
+        /* bind + dispatch through it, exactly like the mock-blob path */
+        ID3D12PipelineState *pso_rts0 = nullptr;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pdesc_rts0{};
+        pdesc_rts0.pRootSignature = rts0_rs;
+        pdesc_rts0.CS.pShaderBytecode = kFakeCS;
+        pdesc_rts0.CS.BytecodeLength = sizeof(kFakeCS);
+        CHECK_HR(device->CreateComputePipelineState(&pdesc_rts0, &IID_ID3D12PipelineState,
+                                                    reinterpret_cast<void **>(&pso_rts0)));
+
+        ID3D12GraphicsCommandList *rts0_list = nullptr;
+        CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, copy_alloc,
+                                           nullptr, &IID_ID3D12GraphicsCommandList,
+                                           reinterpret_cast<void **>(&rts0_list)));
+        rts0_list->SetPipelineState(pso_rts0);
+        rts0_list->SetComputeRootDescriptorTable(0, srv_gpu);
+        rts0_list->Dispatch(1, 1, 1);
+        CHECK_HR(rts0_list->Close());
+
+        ID3D12CommandList *rts0_cl = nullptr;
+        CHECK_HR(rts0_list->QueryInterface(&IID_ID3D12CommandList,
+                                           reinterpret_cast<void **>(&rts0_cl)));
+        queue->ExecuteCommandLists(1, &rts0_cl);
+        CHECK_TRUE(queue_impl->last_hresult() == S_OK);
+        const uint64_t submitted4 = queue_impl->last_value();
+        CHECK_TRUE(submitted4 > submitted3);
+        rts0_cl->Release();
+
+        CHECK_HR(queue->Signal(fence, submitted4));
+        {
+            auto *fence4 = static_cast<Fence *>(fence);
+            CHECK_HR(fence4->WaitUntilCompleted());
+        }
+        CHECK_TRUE(fence->GetCompletedValue() == submitted4);
+
+        rts0_list->Release();
+        pso_rts0->Release();
+        rts0_rs->Release();
+    }
+
+    /* malformed blobs are rejected; out-of-range tables and PSO-less binding
+     * are ignored without crashing */
+    ID3D12RootSignature *bad_rs = nullptr;
+    static const unsigned char kBadBlob[] = {0x00, 0x01, 0x02, 0x03};
+    CHECK_TRUE(device->CreateRootSignature(0, kBadBlob, sizeof(kBadBlob),
+                                           &IID_ID3D12RootSignature,
+                                           reinterpret_cast<void **>(&bad_rs)) == E_INVALIDARG);
+    CHECK_TRUE(bad_rs == nullptr);
+
+    bind_list->SetComputeRootDescriptorTable(7, srv_gpu); /* no PSO state after Close? still set */
+    ID3D12GraphicsCommandList *orphan_list = nullptr;
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, copy_alloc, nullptr,
+                                       &IID_ID3D12GraphicsCommandList,
+                                       reinterpret_cast<void **>(&orphan_list)));
+    orphan_list->SetComputeRootDescriptorTable(0, srv_gpu); /* no pipeline: ignored */
+    orphan_list->Dispatch(1, 1, 1);
+    CHECK_HR(orphan_list->Close());
+    orphan_list->Release();
+
+    /* ---- refcount / QI discipline ---- */
+    CHECK_TRUE(fence->AddRef() == 2); /* creator + test each hold one reference */
+    fence->Release();
+    void *bogus = reinterpret_cast<void *>(0x1234);
+    CHECK_TRUE(fence->QueryInterface(&IID_ID3D12Device, &bogus) == E_NOINTERFACE);
+    CHECK_TRUE(bogus == nullptr);
+    CHECK_TRUE(fence->QueryInterface(nullptr, &bogus) == E_NOINTERFACE);
+    CHECK_TRUE(bogus == nullptr);
+
+    /* ---- argument validation + unimplemented surface ---- */
+    ID3D12DescriptorHeap *heap = nullptr;
+    CHECK_TRUE(device->CreateDescriptorHeap(nullptr, &IID_ID3D12DescriptorHeap,
+                                             reinterpret_cast<void **>(&heap)) == E_POINTER);
+    CHECK_TRUE(heap == nullptr);
+
+    /* CreateRootSignature is implemented (F1c): a malformed blob is
+     * rejected, not crashed on. */
+    ID3D12RootSignature *rs_rejected = nullptr;
+    CHECK_TRUE(device->CreateRootSignature(0, kFakeCS, sizeof(kFakeCS),
+                                           &IID_ID3D12RootSignature,
+                                           reinterpret_cast<void **>(&rs_rejected)) ==
+               E_INVALIDARG);
+    CHECK_TRUE(rs_rejected == nullptr);
+
+    /* CreateGraphicsPipelineState is still a generated stub: E_NOTIMPL,
+     * no crash. */
+    ID3D12PipelineState *graphics_pso = nullptr;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_desc{};
+    CHECK_TRUE(device->CreateGraphicsPipelineState(&graphics_desc, &IID_ID3D12PipelineState,
+                                                   reinterpret_cast<void **>(&graphics_pso)) ==
+               E_NOTIMPL);
+    CHECK_TRUE(graphics_pso == nullptr);
+
+    /* ---- teardown (Release drops the last references) ---- */
+    bind_list->Release();
+    pso_rs->Release();
+    root_sig->Release();
+    srv_heap->Release();
+    srv_resource->Release();
+    hp_main->Release();
+    hp_second->Release();
+    res_src->Release();
+    res_dst->Release();
+    copy_list->Release();
+    copy_alloc->Release();
+    pso->Release();
+    list->Release();
+    alloc->Release();
+    fence->Release();
+    queue->Release();
+    device->Release();
+
+    std::printf("d3d12 COM F0 end-to-end (%s): OK (fence value %llu)\n",
+                select_backend_kind() == DXD_BACKEND_AGX ? "agx-gpu" : "mock",
+                static_cast<unsigned long long>(submitted));
+    return 0;
+}

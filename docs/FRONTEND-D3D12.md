@@ -1,0 +1,197 @@
+# D3D12 frontend design
+
+Status: design sketch, first increment planned. This document is the build plan
+for the Windows-side D3D12/DXGI frontend that now carries the D3D track
+(D3D11 dropped; the Mullion/DXMT forks are removed).
+
+## 1. Position and principles
+
+- Built **in this repository** (C++, per ARCHITECTURE §2.2); reaches the Rust
+  native core exclusively through the dxdirect C ABI (`include/dxd.h`, v2).
+- COM object shapes follow **Native-DX12-Linux** `src/frontend/runtime.cpp`
+  (1,202 lines, proven on real NVIDIA hardware via M1L): `Object` base +
+  `Box<I>` + `Typed<I, Vtbl, Kind>` + `Ref<T>` counting + `protected_call` /
+  `unsupported` HRESULT discipline.
+- **Compute-first**: the first executable path mirrors the proven M1L
+  pipeline (DXIL → SPIR-V → NIR → NAK → RM/UVM dispatch → readback), then
+  graphics is layered on.
+- No Metal, no Vulkan runtime, no translation API in the execution path
+  (hard constraints, ARCHITECTURE §1).
+
+## 2. Layers
+
+```
+Windows PE (Wine: d3d12.dll, dxgi.dll)
+        │  COM vtables (ID3D12Device, ID3D12CommandQueue, …)
+frontend/runtime (C++, this repo)
+        │  dxd C ABI v2+ (include/dxd.h)
+dxdirect core (Rust, crates/dxd-core + dxd-ffi)
+        │  Backend trait / C ABI
+backends (macOS AGX IOKit · Linux NVIDIA RM/UVM · later AMD/Intel)
+```
+
+The frontend is split Windows-side / Unix-side at the same seam Mullion
+validated: COM recording happens on the caller thread; the C ABI call is the
+only boundary into the Rust core.
+
+## 3. COM object model
+
+Follow runtime.cpp's pattern exactly (it is proven and small):
+
+- `Object` base with `Kind` + `interface_ptr()`; `Box<I>` pairs an interface
+  vtable with its object; `Typed<I, Vtbl, K>` derives; `Ref<T>` handles
+  AddRef/Release/QI.
+- `Kind` values map to dxd-core handles: device, resource (buffer/texture),
+  allocator (→ dxd heap once present), list (cmdlist), queue, fence, root
+  (root signature), heap (descriptor heap), pipeline.
+- Every vtable entry goes through `protected_call`; unimplemented entries use
+  `unsupported<F>` returning `E_NOTIMPL` (fail loudly, never silently).
+
+## 4. Interface roadmap (staged, each stage evidence-gated)
+
+**F0 — compute spine (matches M1L proof):**
+- `ID3D12Device`: CreateCommittedResource, CreatePlacedResource (subset),
+  CreateCommandQueue, CreateCommandAllocator, CreateFence,
+  CreateDescriptorRange/Heap (subset), GetDescriptorHandleIncrementSize,
+  CreateRootSignature (trivial pass-through), CreateComputePipelineState,
+  GetDeviceRemovedReason, CreateCommandList.
+- `ID3D12CommandQueue`: ExecuteCommandLists.
+- `ID3D12GraphicsCommandList`: ClearState (subset), ResourceBarrier,
+  CopyBufferRegion, CopyTextureRegion, SetPipelineState,
+  SetGraphicsRootDescriptorTable (compute-relevant subset), Dispatch,
+  Close, RecordCommandList.
+- `ID3D12Fence`: Signal, WaitUntilCompleted/GetCompletedValue (semantics per
+  §5 gap G1).
+- Shaders: DXIL blob → `dxd_device_create_shader` (source_kind DXIL).
+
+**F1 — graphics spine:** graphics PSO (render-target formats, blend/raster/
+depth state), DrawInstanced/DrawIndexedInstanced, vertex/index buffers,
+IB/VB views, sampler heap, SRV/UAV/CBV descriptors, root signatures proper.
+
+**F2 — presentation & DXIL extras:** IDXGISwapChain (IOSurface on macOS,
+dmabuf/Wayland on Linux), waitable object/fence cross-signaling, bundles,
+32-bit residencies.
+
+## 5. ABI gaps to close (dxd.h v2 → v3)
+
+- **G1 fence/completion objects** — **design settled (ABI v3)**: the core
+  queue already owns a monotonic timeline fence (`dxd_device_submit` returns
+  the signal value; `dxd_device_queue_wait` blocks on it; mock tests cover
+  dispatch→submit→value end-to-end, `crates/dxd-core/tests/core.rs`). D3D12
+  fences map onto **(queue, value) pairs** — no new core machinery needed:
+  - `dxd_fence_create(device, initial_value) -> dxd_fence*` — records
+    (device, value=initial); refcounted, destroyed by the frontend.
+  - `dxd_fence_signal(device, list, fence, *out_value)` — submit semantics of
+    `dxd_device_submit` plus binding the returned timeline value to the fence
+    (D3D12 `queue->Signal(fence, v)` ≡ timeline value v).
+  - `dxd_fence_get_value(fence) -> uint64` — last timeline value ≤ queue
+    completion (D3D12 `GetCompletedValue`).
+  - `dxd_fence_wait(fence, timeout_ns) -> status` — block until queue
+    timeline ≥ fence value (D3D12 `WaitUntilCompleted`); `SetEventOnCompletion`
+    stays frontend-side (poll the value, set the OS event) so the ABI needs no
+    OS-event handles.
+  - Cross-queue waits use the existing `dxd_device_submit_after(wait_value)`.
+- **G2 descriptor heaps**: v2 exposes descriptor set layouts/sets; D3D12 wants
+  heap + GPU-visible handles (CBV/SRV/UAV) with handle increments. Either map
+  heaps onto sets or add heap ABI.
+- **G3 swapchain/present**: absent from v2; needed by F2.
+- **G4 allocators**: COM committed/placed resources need heap placement
+  control (dxd-core has buffers/textures; heap-placement ABI likely needed).
+
+Plan: close G1+G2 first (they gate F0), extend the C ABI with versioned
+additions (v3), keep the mock backend validating each new surface before any
+real backend implements it.
+
+## 6. Build and packaging
+
+- `frontend/` directory: CMake project, C++20, headers-only COM core +
+  per-interface translation units; links `libdxd` (dxd-ffi) as a plain
+  library.
+- PE DLLs: mingw-w64 cross toolchain — Linux x86_64/ARM64 and macOS
+  ARM64/ARM64EC (ARCHITECTURE §6); DLL overrides `d3d12=native`,
+  `dxgi=native` under Wine.
+- Native harness: link the frontend as a plain library for tests without Wine
+  (drives the mock backend, then real backends).
+
+## 7. Testing and evidence (per ROADMAP discipline)
+
+- Unit: frontend ↔ mock backend (record/replay determinism, QI/RefCount,
+  E_NOTIMPL discipline).
+- Conformance: Wine D3D test functions and vkd3d-proton test functions run
+  against the frontend (external suites, not vendored).
+- Hardware: F0 ends with a DXIL compute dispatch + readback on Linux NVIDIA
+  (extending the M1L path) and, when the AGX line unblocks, on macOS AGX.
+- No milestone claims game support without a recorded game run (ROADMAP M4.5
+  covers the gated Wine game validation).
+
+## 8. Increment status
+
+1. ✅ `frontend/` skeleton: CMake + Makefile + COM core (Object/Box/Typed/
+   Ref/protected_call/vtable_source) with host test (d459518).
+2. ✅ ABI v3 G1 fences: `dxd_fence_create/signal/get_value/wait/destroy` in
+   dxd-core + dxd-ffi + `include/dxd.h` (version bumped to 3); mock-validated
+   (core test `fence_signal_wait_and_completed_value`); C smoke test proves
+   dispatch→signal→wait→value end to end on the mock backend; C++ RAII
+   wrapper `frontend/include/dxd_fe/fence.h` (Signal/GetCompletedValue/
+   WaitUntilCompleted/TryGetValue — the ID3D12Fence shape minus vtables).
+   G2 (descriptor heaps) design still pending.
+3. ✅ F0 slice COM wiring (39e7510): **DirectX-Headers vendored** —
+   `third_party/directx-headers/` (Microsoft, MIT, main @ 364a2f44,
+   `include/directx` only) compiles on native macOS through
+   `frontend/shim/` (winshim.h + rpc/rpcndr/oaidl/ocidl/winapifamily
+   stand-ins, `COM_NO_WINDOWS_H`; DEFINE_GUID follows guiddef.h INITGUID
+   semantics so exactly one TU — `d3d12_com_iids.cpp` — defines the IIDs).
+   PE builds use the mingw toolchain's own windows.h.
+   - `tools/gen_d3d12_com.py` parses the vendored d3d12.h (non-Windows `#if`
+     branch, depth-aware SAL stripping, base-chain-merged methods) and emits
+     `frontend/generated/d3d12_com_gen.inc`: stub macros covering every
+     unimplemented slot (35+13+54+5+6+6 methods across the six interfaces).
+   - COM classes (`frontend/include/dxd_fe/d3d12_com.h`): Device /
+     CommandQueue / CommandList / CommandAllocator / Fence / PipelineState —
+     real vtables, refcounts, QI tables, E_NOTIMPL elsewhere.
+   - ABI v3.1: `Device::bind_fence` + `dxd_fence_bind` (the
+     `ID3D12CommandQueue::Signal` shape — attach a fence to a timeline value
+     without submitting).
+   - End-to-end on the mock backend (`frontend/test/test_d3d12_com.cpp`):
+     CreateCommandQueue/Fence/CommandAllocator/CommandList/
+     CreateComputePipelineState → SetPipelineState/Dispatch/Close →
+     ExecuteCommandLists → Signal → wait → `GetCompletedValue == 1`; QI /
+     refcount discipline; E_NOTIMPL for the unimplemented surface. ctest 3/3
+     + make test green; libdxd located via `find_library`
+     (`-DDXD_LIBDXD=` override).
+   - **On the real GPU** (`make test-agx`, Apple Silicon): the same COM F0
+     spine runs against `DXD_BACKEND_AGX` via `select_backend_kind()`
+     (`DXD_TEST_BACKEND=agx`, shared header `dxd_fe/backend_select.h`) —
+     copies execute as real GPU work (native session + region staging);
+     dispatch stays validation-only on both backends; the texture section
+     is mock-only (AGX textures pending).
+4. ✅ F0.5 bootstrap entry (e4ee2c2): `D3D12CreateDevice` defined natively
+   (`frontend/include/dxd_fe/d3d12_entry.h`; adapter enumeration stubbed,
+   `select_backend_kind()` picks the backend — mock, or the real GPU with
+   `DXD_TEST_BACKEND=agx`). ASAN caught a
+   refcount bug in the first cut (create_and_query already transfers exactly
+   one reference). `test_d3d12_entry` runs the full compute spine through the
+   bootstrapped device; ctest 4/4.
+5. ✅ F1a resources (f63df99): `Resource` COM class over dxd buffer/texture
+   handles (Map/Unmap via the new `dxd_buffer_map/unmap` ABI, GetDesc,
+   GetGPUVirtualAddress via `dxd_buffer/texture_get_gpu_address` — ABI v3.2,
+   7461ffc); `CreateCommittedResource/Placed/Reserved`; CommandList
+   `CopyBufferRegion` + `ResourceBarrier`. End-to-end: committed buffer pair →
+   Map/write → COPY-list copy+barrier → execute → fence wait → dst bit-exact.
+6. ✅ F1b descriptor heaps (a92ea5d): `DescriptorHeap` COM class over a
+   frontend-only mock handle space (dxd has no heap object yet — ABI v4
+   candidate): validated desc + synthesized opaque base, CPU/GPU starts share
+   one 64-bit space, heaps spaced 1 MiB apart; `CreateDescriptorHeap` +
+   `GetDescriptorHandleIncrementSize` (mock constants 0x20/0x10, documented).
+7. ✅ F1c root signatures + binding (e3c00e2): `RootSignature` over a
+   documented MOCK blob ('SXRD' v1: {root_index, base_register,
+   num_descriptors} triples — the real D3D12SerializeRootSignature parser is
+   future work); per-table + combined dxd layouts (RS-owned); heap descriptor
+   storage + mock global heap registry (GPU handles self-identifying);
+   `CreateShaderResourceView`/`CreateUnorderedAccessView`; RS-aware
+   `CreateComputePipelineState` (combined layout, PSO holds the RS ref);
+   `SetComputeRootDescriptorTable` (handle → registry → heap entries → dxd
+   descriptor set → bind; PSO ref tracked, sets die with the list).
+   End-to-end: buffer → SRV → RS → PSO(RS) → bind → Dispatch → execute →
+   fence wait. Next (F1d): real root-signature blob parsing, graphics spine
+   (DrawInstanced + swapchain) once a real backend lands.

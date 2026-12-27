@@ -1,0 +1,127 @@
+//! dxdirect Linux D3D12 vendor execution layer.
+//!
+//! Architecture (ARCHITECTURE.md): dxdirect runs Direct3D 12 at native
+//! speed on macOS AND Linux. On Linux the D3D path has no Vulkan
+//! runtime, no vkd3d-proton, no DXVK — each vendor is driven through its
+//! kernel interface:
+//!
+//!   AMD    -> /dev/kfd (KFD ioctls) + HSA packets + ACO compiler
+//!   Intel  -> /dev/dri/renderD* (DRM/GEM/execbuffer) + brw CS compiler
+//!   NVIDIA -> RM/UVM — execution bridged to the PROVEN M1L runtime;
+//!             knowledge encoded in nvidia::m1l (bit-exact 3x on itx)
+//!
+//! Above the vendor layer sits the dxdirect execution discipline that
+//! the Mac line proved wins (0.108-0.6 us/dispatch, 57-99.8% below the
+//! translation stacks): pre-encoded command streams, batched submits,
+//! zero per-dispatch API processing. Each vendor module here is only
+//! "how to talk to that kernel" — the discipline is vendor-agnostic.
+//!
+//! STATUS (owner directive 2026-12-27: "implement the code; verify on
+//! borrowed hardware"): kernel-interface structs and ioctl numbers are
+//! encoded from the vendored uapi headers (crates/dxd-linux/uapi/). NO device
+//! verification has run — no AMD/Intel hardware on hand. Every
+//! unverified constant/protocol carries an XREF marker; the per-vendor
+//! first-run verification plan lives in crates/dxd-linux/README.md.
+//!
+//! The core-facing glue (implementing dxd-core's Backend trait on top of
+//! these vendor devices) is the documented next layer once hardware
+//! verification lands.
+
+pub mod amd;
+pub mod intel;
+pub mod nvidia;
+pub mod vendor;
+
+use vendor::{Result, VendorError};
+pub use vendor::VendorKind;
+
+/// Which vendor a render/kfd node belongs to (PCI vendor id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedVendor {
+    Amd,
+    Intel,
+    Nvidia,
+}
+
+/// Enumerate GPU render nodes and their vendors via sysfs PCI ids.
+///
+/// Scans /sys/class/drm/card*/device for vendor ids:
+///   0x1002 AMD, 0x8086 Intel, 0x10de NVIDIA.
+pub fn detect() -> Vec<(String, DetectedVendor)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else { return out };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        // renderD* nodes are the compute-safe ones (no modesetting).
+        if !name.starts_with("renderD") {
+            continue;
+        }
+        let vendor_path = ent.path().join("device/vendor");
+        let Ok(vstr) = std::fs::read_to_string(vendor_path) else { continue };
+        let vid = u32::from_str_radix(vstr.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+        let v = match vid {
+            0x1002 => DetectedVendor::Amd,
+            0x8086 => DetectedVendor::Intel,
+            0x10de => DetectedVendor::Nvidia,
+            _ => continue,
+        };
+        out.push((format!("/dev/{}", name), v));
+    }
+    out
+}
+
+/// Open the vendor device for a detected node.
+///
+/// AMD needs both the KFD fd and the DRM render-node fd (ACQUIRE_VM
+/// binds them); this opens KFD on gpu_id 0 for the first detected AMD
+/// node (multi-GPU enumeration is a follow-up).
+pub fn open(node: &str, v: DetectedVendor) -> Result<Box<dyn vendor::VendorDevice>> {
+    match v {
+        DetectedVendor::Amd => {
+            let drm_fd = open_render_fd(node)?;
+            let dev = amd::AmdKfd::open(0, drm_fd);
+            // After ACQUIRE_VM the KFD process context holds its own
+            // reference to the VM; the DRM fd can be closed (standard
+            // KFD usage).
+            // SAFETY: drm_fd is ours and unused after the ACQUIRE_VM
+            // inside AmdKfd::open.
+            unsafe { libc::close(drm_fd) };
+            Ok(Box::new(dev?))
+        }
+        DetectedVendor::Intel => Ok(Box::new(intel::IntelDrmDev::open(node)?)),
+        DetectedVendor::Nvidia => Ok(Box::new(nvidia::NvidiaM1l::open(node)?)),
+    }
+}
+
+fn open_render_fd(node: &str) -> Result<std::os::unix::io::RawFd> {
+    // SAFETY: plain libc open; fd returned to the caller (dup'd above).
+    let fd = unsafe {
+        libc::open(
+            std::ffi::CString::new(node).unwrap().as_ptr(),
+            libc::O_RDWR | libc::O_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(VendorError::Io("render node open", std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
+    }
+    Ok(fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_runs_without_panic() {
+        // Whatever GPUs exist (or none, in CI), detection must not panic.
+        let _ = detect();
+    }
+
+    #[test]
+    fn vendor_kind_names() {
+        assert_eq!(VendorKind::Amd.name(), "amd");
+        assert_eq!(VendorKind::Intel.name(), "intel");
+        assert_eq!(VendorKind::Nvidia.name(), "nvidia");
+    }
+}

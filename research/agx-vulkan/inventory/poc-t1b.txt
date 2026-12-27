@@ -1,0 +1,9 @@
+[POC] P1 bootstrap device: AGXG18GDevice (name=Apple M6)
+[POC] P1 _acceleratorPort=16131 _deviceRef=0x76fc80c710
+[POC] P1 classes: famDevice=ok famQueue=ok descInternal=ok
+[POC] P2 descriptor: 0x103221c60 class=MTLCommandQueueDescriptorInternal
+[POC] P2 descriptor _maxCommandBufferCount=64 _qosLevel=2 _devicePartition=0
+[POC] P2 queue created via -[AGXG18GFamilyCommandQueue initWithDevice:descriptor:]
+[POC] P2 private queue: 0x103224200 class=AGXG18GFamilyCommandQueue
+[POC] P3 command buffer: 0x103224700 class=AGXG18GFamilyCommandBuffer
+[POC] P4 texture: 0x103233190 class=AGXG18GFamilyTexture

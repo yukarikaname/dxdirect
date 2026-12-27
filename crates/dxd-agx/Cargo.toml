@@ -1,0 +1,139 @@
+[package]
+name = "dxd-agx"
+description = "Rust foundation for the dxdirect direct IOKit AGX backend: service discovery, device open, kext version"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dxd_agx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agx-probe"
+path = "src/bin/agx_probe.rs"
+
+[dependencies]
+dxd-core = { path = "../dxd-core" }
+
+[features]
+# Compile the macOS AGX examples (hardware probes / benchmarks). Off by
+# default so Linux/CI builds skip them: they need macOS and real AGX hardware.
+agx-examples = []
+# native_blit_host additionally embeds a LOCAL Apple-proprietary capture
+# (backends/agx/refs/g18g-metallib/blit_uber_buf_to_buf.bin — not
+# distributed, see THIRD_PARTY.md). Only machines holding that capture
+# can enable this feature.
+agx-research-captures = []
+
+[[example]]
+name = "dispatch_stress"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "host_copy_bench"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_batch_author"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_batch_replay"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_bind_family"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_bind_matrix"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_blit_host"
+required-features = ["agx-examples", "agx-research-captures"]
+
+[[example]]
+name = "native_copy_kernel"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_copy_pipeline"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_copy_race"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_copy_threads"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_fill_kernel"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_insert_bindable"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_insert_multi"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_insert_persist"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_insert_pretable"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_insert_unlock"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_notify_probe"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_own_resource"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_reactivate"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_table_bind"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_table_late"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_table_path"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_variant_dead"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "native_window_diag"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "size_matrix"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "thread_ceiling"
+required-features = ["agx-examples"]
+
+[[example]]
+name = "window1_diag"
+required-features = ["agx-examples"]

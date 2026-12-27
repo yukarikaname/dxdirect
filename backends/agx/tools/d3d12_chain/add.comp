@@ -1,0 +1,8 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer A { float a[]; };
+layout(set = 0, binding = 1, std430) buffer B { float b[]; };
+layout(set = 0, binding = 2, std430) buffer O { float o[]; };
+void main() {
+    o[gl_GlobalInvocationID.x] = a[gl_GlobalInvocationID.x] + b[gl_GlobalInvocationID.x];
+}

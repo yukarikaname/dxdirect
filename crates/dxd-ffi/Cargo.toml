@@ -1,0 +1,16 @@
+[package]
+name = "dxd-ffi"
+description = "C ABI for the dxdirect native core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dxd"
+crate-type = ["cdylib", "rlib", "staticlib"]
+
+[dependencies]
+dxd-core = { path = "../dxd-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dxd-agx = { path = "../dxd-agx" }
