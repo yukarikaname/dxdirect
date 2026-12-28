@@ -35,17 +35,59 @@ const DRM_TYPE: u64 = b'd' as u64; // DRM_IOCTL_BASE
 
 const DRM_COMMAND_BASE: u64 = 0x40;
 const DRM_I915_GEM_CREATE_NR: u64 = 0x1b;
+const DRM_I915_GEM_MMAP_GTT_NR: u64 = 0x24;
+const DRM_I915_GEM_CREATE_EXT_NR: u64 = 0x3c;
 const DRM_I915_GEM_EXECBUFFER2_NR: u64 = 0x29;
+/// Generic DRM_IOCTL_GEM_CLOSE (drm.h: DRM_IOW(0x09, drm_gem_close)).
+const DRM_GEM_CLOSE_NR: u64 = 0x09;
 
 const IOCMD_GEM_CREATE: u64 = ioc(IOC_READ | IOC_WRITE, DRM_TYPE, DRM_COMMAND_BASE + DRM_I915_GEM_CREATE_NR, 16);
+const IOCMD_GEM_CREATE_EXT: u64 = ioc(IOC_READ | IOC_WRITE, DRM_TYPE, DRM_COMMAND_BASE + DRM_I915_GEM_CREATE_EXT_NR, 24);
 const IOCMD_GEM_EXECBUFFER2: u64 = ioc(IOC_READ | IOC_WRITE, DRM_TYPE, DRM_COMMAND_BASE + DRM_I915_GEM_EXECBUFFER2_NR, 64);
+/// GEM_MMAP_OFFSET shares the GEM_MMAP_GTT number (0x24) with the wider
+/// `drm_i915_gem_mmap_offset` struct (32 B).
+const IOCMD_GEM_MMAP_OFFSET: u64 = ioc(IOC_READ | IOC_WRITE, DRM_TYPE, DRM_COMMAND_BASE + DRM_I915_GEM_MMAP_GTT_NR, 32);
+const IOCMD_GEM_CLOSE: u64 = ioc(IOC_WRITE, DRM_TYPE, DRM_GEM_CLOSE_NR, 8);
 const IOCMD_SYNCOBJ_CREATE: u64 = ioc(IOC_READ | IOC_WRITE, DRM_TYPE, 0xBF, 8);
 const IOCMD_SYNCOBJ_DESTROY: u64 = ioc(IOC_READ | IOC_WRITE, DRM_TYPE, 0xC0, 8);
 const IOCMD_SYNCOBJ_WAIT: u64 = ioc(IOC_READ | IOC_WRITE, DRM_TYPE, 0xC3, 32);
 
+/// `I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS` — the object will be CPU
+/// accessed (mmap'd); required for device-memory placements on small-BAR
+/// configurations.
+const I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS: u32 = 1 << 0;
+/// `I915_MMAP_OFFSET_WB` — write-back CPU caching for the mapping.
+const I915_MMAP_OFFSET_WB: u64 = 2;
+
 #[repr(C)]
 struct GemCreate {
     size: u64,
+    handle: u32,
+    pad: u32,
+}
+
+/// `drm_i915_gem_create_ext` (24 B).
+#[repr(C)]
+struct GemCreateExt {
+    size: u64,
+    handle: u32,
+    flags: u32,
+    extensions: u64,
+}
+
+/// `drm_i915_gem_mmap_offset` (32 B).
+#[repr(C)]
+struct GemMmapOffset {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+    flags: u64,
+    extensions: u64,
+}
+
+/// `drm_gem_close` (8 B).
+#[repr(C)]
+struct GemClose {
     handle: u32,
     pad: u32,
 }
@@ -162,17 +204,97 @@ impl IntelDrm {
         Ok(args.handle)
     }
 
-    /// Map a GEM object into the process address space (mmap offset from
-    /// the GEM name / GEM_CREATE_EXT — XREF at first run for the exact
-    /// mmap protocol on the target kernel).
-    pub fn gem_mmap(&self, handle: u32, size: u64) -> Result<*mut u8> {
-        // SAFETY: mmap of the DRM fd with the object's offset; the offset
-        // protocol (i915_gem_create_ext / GEM_NAME mmaps) is fixed at
-        // first run — this returns Unsupported until then.
-        let _ = (handle, size);
-        Err(VendorError::Unsupported(
-            "GEM mmap protocol — XREF i915_gem_create_ext/xe at first hardware run",
-        ))
+    /// GEM_CREATE_EXT with `NEEDS_CPU_ACCESS`: allocate a GPU object that
+    /// will be CPU-mapped (the dxdirect upload/download path). Returns the
+    /// kernel-rounded size.
+    pub fn gem_create_ext_cpu(&mut self, size: u64) -> Result<(u32, u64)> {
+        let mut args = GemCreateExt {
+            size: page_align_up(size),
+            handle: 0,
+            flags: I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS,
+            extensions: 0,
+        };
+        // SAFETY: ioctl with valid struct pointer; fd owned by self.
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd,
+                IOCMD_GEM_CREATE_EXT as _,
+                &mut args as *mut GemCreateExt as *mut libc::c_void,
+            )
+        };
+        if rc != 0 {
+            return Err(VendorError::Hardware("GEM_CREATE_EXT", errno()));
+        }
+        if args.handle == 0 {
+            return Err(VendorError::Hardware("GEM_CREATE_EXT", 0));
+        }
+        Ok((args.handle, args.size))
+    }
+
+    /// Map a GEM object into the process address space: ask
+    /// GEM_MMAP_OFFSET for the object's fake offset (write-back caching),
+    /// then mmap the DRM fd at that offset.
+    pub fn gem_mmap(&mut self, handle: u32, size: u64) -> Result<*mut u8> {
+        let mut args = GemMmapOffset {
+            handle,
+            pad: 0,
+            offset: 0,
+            flags: I915_MMAP_OFFSET_WB,
+            extensions: 0,
+        };
+        // SAFETY: ioctl with valid struct pointer; fd owned by self.
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd,
+                IOCMD_GEM_MMAP_OFFSET as _,
+                &mut args as *mut GemMmapOffset as *mut libc::c_void,
+            )
+        };
+        if rc != 0 {
+            return Err(VendorError::Hardware("GEM_MMAP_OFFSET", errno()));
+        }
+        let size = page_align_up(size);
+        // SAFETY: mmap of the DRM fd at the object's fake offset.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                self.fd,
+                args.offset as libc::off_t,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(VendorError::Hardware("GEM_MMAP", errno()));
+        }
+        Ok(addr as *mut u8)
+    }
+
+    /// Unmap a mapping created by [`Self::gem_mmap`].
+    pub fn gem_unmap(&self, addr: *mut u8, size: u64) -> Result<()> {
+        // SAFETY: unmapping a range this process mapped via gem_mmap.
+        if unsafe { libc::munmap(addr as *mut libc::c_void, page_align_up(size) as usize) } != 0 {
+            return Err(VendorError::Hardware("GEM_MUNMAP", errno()));
+        }
+        Ok(())
+    }
+
+    /// GEM_CLOSE: release a GEM handle.
+    pub fn gem_close(&mut self, handle: u32) -> Result<()> {
+        let args = GemClose { handle, pad: 0 };
+        // SAFETY: ioctl with valid struct pointer; fd owned by self.
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd,
+                IOCMD_GEM_CLOSE as _,
+                &args as *const GemClose as *mut libc::c_void,
+            )
+        };
+        if rc != 0 {
+            return Err(VendorError::Hardware("GEM_CLOSE", errno()));
+        }
+        Ok(())
     }
 
     /// SYNCOBJ_CREATE (timeline-capable where the kernel supports it).

@@ -48,35 +48,86 @@ impl VendorDevice for IntelDrmDev {
     }
 
     fn alloc_gpu(&mut self, size: u64) -> Result<GpuMem> {
-        let handle = self.drm.gem_create(size)?;
+        // GEM_CREATE_EXT with NEEDS_CPU_ACCESS: the object is CPU-mapped
+        // for upload/download (the dxdirect execution model).
+        let (handle, alloc_size) = self.drm.gem_create_ext_cpu(size)?;
         // GPU VA model on Intel: objects live in the GTT/PPGTT — the
         // "GPU VA" for execbuffer relocations is the object handle +
-        // offset model; cpu_ptr stays None until gem_mmap is wired
-        // (XREF at first run).
-        Ok(GpuMem { handle: handle as u64, gpu_va: 0, size, cpu_ptr: None })
+        // offset model; gpu_va stays 0.
+        Ok(GpuMem {
+            handle: handle as u64,
+            gpu_va: 0,
+            size: alloc_size,
+            cpu_ptr: None,
+        })
     }
 
     fn free_gpu(&mut self, mem: &GpuMem) -> Result<()> {
-        // DRM_IOCTL_I915_GEM_CLOSE (nr 0x0a under DRM_COMMAND_BASE) —
-        // trivial; left to the first-run wiring pass alongside mmap.
-        let _ = mem;
-        Err(VendorError::Unsupported("GEM_CLOSE — first-run wiring"))
+        if let Some(ptr) = mem.cpu_ptr {
+            self.drm.gem_unmap(ptr, mem.size)?;
+        }
+        let handle = u32::try_from(mem.handle)
+            .map_err(|_| VendorError::Internal("GEM handle out of range"))?;
+        self.drm.gem_close(handle)
     }
 
-    fn map_cpu(&mut self, _mem: &mut GpuMem) -> Result<()> {
-        Err(VendorError::Unsupported("GEM mmap — XREF i915_gem_create_ext/xe at first run"))
+    fn map_cpu(&mut self, mem: &mut GpuMem) -> Result<()> {
+        if mem.cpu_ptr.is_some() {
+            return Ok(());
+        }
+        let handle = u32::try_from(mem.handle)
+            .map_err(|_| VendorError::Internal("GEM handle out of range"))?;
+        mem.cpu_ptr = Some(self.drm.gem_mmap(handle, mem.size)?);
+        Ok(())
     }
 
-    fn unmap_cpu(&mut self, _mem: &mut GpuMem) -> Result<()> {
-        Err(VendorError::Unsupported("GEM munmap — first run"))
+    fn unmap_cpu(&mut self, mem: &mut GpuMem) -> Result<()> {
+        if let Some(ptr) = mem.cpu_ptr {
+            self.drm.gem_unmap(ptr, mem.size)?;
+            mem.cpu_ptr = None;
+        }
+        Ok(())
     }
 
-    fn upload(&mut self, _mem: &mut GpuMem, _data: &[u8]) -> Result<()> {
-        Err(VendorError::Unsupported("upload — pending GEM mmap"))
+    fn upload(&mut self, mem: &mut GpuMem, data: &[u8]) -> Result<()> {
+        let already = mem.cpu_ptr.is_some();
+        if !already {
+            self.map_cpu(mem)?;
+        }
+        let p = mem.cpu_ptr.expect("mapped above");
+        if data.len() > mem.size as usize {
+            if !already {
+                self.unmap_cpu(mem)?;
+            }
+            return Err(VendorError::InvalidArgument("upload larger than allocation"));
+        }
+        // SAFETY: the mapping covers mem.size >= data.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len()) };
+        if !already {
+            self.unmap_cpu(mem)?;
+        }
+        Ok(())
     }
 
-    fn download(&mut self, _mem: &GpuMem, _dst: &mut [u8]) -> Result<()> {
-        Err(VendorError::Unsupported("download — pending GEM mmap"))
+    fn download(&mut self, mem: &GpuMem, dst: &mut [u8]) -> Result<()> {
+        let mut local = *mem;
+        let already = local.cpu_ptr.is_some();
+        if !already {
+            self.map_cpu(&mut local)?;
+        }
+        let p = local.cpu_ptr.expect("mapped above");
+        if dst.len() > mem.size as usize {
+            if !already {
+                self.unmap_cpu(&mut local)?;
+            }
+            return Err(VendorError::InvalidArgument("download larger than allocation"));
+        }
+        // SAFETY: the mapping covers mem.size >= dst.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(p, dst.as_mut_ptr(), dst.len()) };
+        if !already {
+            self.unmap_cpu(&mut local)?;
+        }
+        Ok(())
     }
 
     fn load_program(&mut self, prog: &CompiledProgram) -> Result<u64> {
@@ -92,7 +143,7 @@ impl VendorDevice for IntelDrmDev {
         // The ioctls are encoded in drm.rs; the batch builder is the
         // documented first-run task.
         Err(VendorError::Unsupported(
-            "execbuffer compute batch — drm.rs ioctls encoded; batch builder pending first-run (XREF-CB)",
+            "execbuffer compute batch — GEM/execbuffer/syncobj ioctls wired; MI batch builder pending first-run (XREF-CB)",
         ))
     }
 
