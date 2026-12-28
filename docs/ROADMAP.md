@@ -143,13 +143,19 @@ Done (all CPU-side, reproducible via `podman exec -u 1000:1000 ndx12-ubuntu pyth
      relaxed to inode+path+RX
    - rm_arena.py carries its own ABI_SHA (missed by the first re-pin pass)
 
+Landed in dxd-linux (F1h): native RM session (`nvidia/rm.rs`) — card
+identity, client/device/subdevice, `NV01_MEMORY_SYSTEM`, `NVOS33`/`NVOS34`
+per-mapping-descriptor CPU maps — wired into `NvidiaM1l` for
+alloc/map/upload/download/free; hardware smoke test passed on the RTX 5060
+host (driver 620.85.02).
+
 Remaining for M1L execution (next increment):
 
-- dxd-linux compute path: `NvidiaM1l` (`crates/dxd-linux/src/nvidia/mod.rs`)
-  still returns `Unsupported` for alloc/map/load/submit/wait. Either port the
-  proven RM/UVM allocation + channel + QMD + submit sequence into Rust (the
-  recorded ioctl order and `m1l.rs` constants are the starting point) or bridge
-  to the deployed runtime, then wire a NAK `ProgramCompiler` for
+- dxd-linux compute path: UVM layer (`/dev/nvidia-uvm` initialize,
+  register GPU/VASpace, external range + map external allocation) for real
+  GPU VAs, then channel/GPFIFO allocation, compute class 0xCEC0 allocation,
+  QMD 384 B submission and completion wait; `load_program`/`submit_compute`/
+  `wait` still return `Unsupported`. Then wire a NAK `ProgramCompiler` for
   `LinuxBackend` so a compute `Dispatch` reaches the GPU.
 - Graphics: vendor 3D class / graphics packet lowering for `Draw` /
   `DrawIndexed` (currently validated no-ops) toward the first D3D12 triangle.

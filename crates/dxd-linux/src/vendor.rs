@@ -45,6 +45,8 @@ pub enum VendorError {
     Timeout,
     /// Internal invariant / layout assumption broken.
     Internal(&'static str),
+    /// The caller passed invalid arguments (no kernel call made).
+    InvalidArgument(&'static str),
 }
 
 impl std::fmt::Display for VendorError {
@@ -55,6 +57,7 @@ impl std::fmt::Display for VendorError {
             VendorError::Hardware(w, e) => write!(f, "{w}: kernel error {e}"),
             VendorError::Timeout => write!(f, "timeout"),
             VendorError::Internal(w) => write!(f, "internal: {w}"),
+            VendorError::InvalidArgument(w) => write!(f, "invalid argument: {w}"),
         }
     }
 }

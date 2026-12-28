@@ -287,3 +287,33 @@ real backend implements it.
       dispatch compile/load/submit/wait + program caching, stream-level
       validation and atomicity, graphics pipeline state + RT format/count
       and indexed-draw checks).
+12. ✅ F1h native NVIDIA RM session + system-memory path
+    (`crates/dxd-linux/src/nvidia/rm.rs`, `nvidia/mod.rs`):
+    - `RmSession` speaks the open-kernel-module ioctl protocol directly
+      through a `RmOps` trait (`LinuxRmOps` = libc open/ioctl/mmap):
+      `NV_ESC_CARD_INFO` with PCI vendor/device + char-major 195/minor
+      verification, `NV_ESC_REGISTER_FD`, client/device (optional multiple
+      VASpaces)/subdevice allocation, `NV01_MEMORY_SYSTEM` with
+      page-rounded size and PCI location attributes, `NVOS33`/`NVOS34`
+      CPU map/unmap with identity-checked replies, `NV_ESC_RM_FREE`, and
+      a poisoned state after any post-start failure (all further calls
+      refuse, `Drop` drains).
+    - CPU mappings follow the proven per-mapping descriptor protocol: a
+      fresh `/dev/nvidiactl` descriptor is opened for each map, passed in
+      the `NVOS33` wrapper and used for the fixed `MAP_SHARED|MAP_FIXED`
+      mmap; `NVOS34` acknowledges RM's returned `pLinearAddress` and closes
+      that descriptor. `reserve` uses `MAP_FIXED_NOREPLACE` PROT_NONE
+      slots inside a per-device 1 GiB VA region.
+    - `NvidiaM1l` owns the session: discovers the card by `/sys/class/drm`
+      render-node BDF (or `/dev/nvidiaN` minor) and matches it against
+      `/dev/nvidia0..31`; `alloc_gpu`/`map_cpu`/`unmap_cpu`/`upload`/
+      `download`/`free_gpu`/`Drop` work over RM system memory. GPU VA is
+      still 0 and `load_program`/`submit_compute`/`wait` remain
+      `Unsupported` (next increment: UVM GPU VA + channel/QMD submit).
+    - Tests: `tests/rm.rs` (7) + `tests/nvidia_m1l.rs` (6) over the
+      shared offline mock (`tests/common/mod.rs`) covering ioctl wire
+      offsets, identity failures, poisoning, persistent memory across
+      remap and RM-reported unmap addresses; `tests/nvidia_hw.rs`
+      (`--ignored`) is the hardware smoke test — passed on the RTX 5060
+      host (driver 620.85.02): alloc 8192 B, map, upload, unmap, remap,
+      contents persisted, free.

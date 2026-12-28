@@ -74,6 +74,7 @@ impl From<VendorError> for Error {
             }
             VendorError::Timeout => Error::Backend("vendor wait timed out".to_string()),
             VendorError::Internal(what) => Error::Backend(format!("internal: {what}")),
+            VendorError::InvalidArgument(what) => Error::InvalidArgument(what),
         }
     }
 }
