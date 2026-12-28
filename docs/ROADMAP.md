@@ -290,6 +290,17 @@ pure Rust**:
    this is the encode side the native submission path needs; wiring the
    descriptor graph into G18G queue publication (and the G18 graphics-scratch
    deltas) is the next increment toward triangle pixels.
+
+   M1 LANDED (2026-12-28): dxdirect's own native path renders the triangle.
+   `crates/dxd-agx/src/{cap.rs,render_session.rs}` parse the G18G capture
+   (`refs/tri_m6.cap`) and replay it through dxdirect's IOKit bindings —
+   setup calls with VA learning, 26 resource-region restores, trap-aux
+   descriptors, TRAP0 submit, expected-output poll. The ignored test
+   `dxdirect_renders_the_g18g_triangle` PASSES on this M6/G18G (BGRA red
+   `00 00 ff ff`, 0.16 s, compute path green after — no wedge). First
+   dxdirect-native graphics execution on macOS. Remaining Mac work: M2 full
+   pipeline (VS/PS, MRT, depth/stencil, textures), M3 Vulkan ICD, then the
+   measured head-to-head.
 2. [M1L] test host: distrobox deps installed; Native-DX12-Linux CPU checks green
    (12/12); pinned deps built for `rtx`; next: lift the 4090 gate to the RTX
    5060 (SM120), compute readback.
