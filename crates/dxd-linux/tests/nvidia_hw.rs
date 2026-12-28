@@ -5,13 +5,16 @@
 //!
 //!   cargo test -p dxd-linux --test nvidia_hw -- --ignored --nocapture
 //!
-//! No test submits GPU engine work (no GPPut/doorbell publication), so
-//! they cannot hang the card. They exercise the identity / system-memory /
-//! UVM GPU-VA / channel bring-up path only.
+//! No test touches a shader/graphics engine: the bring-up tests publish
+//! nothing, and the submission smoke publishes a host-only semaphore
+//! release (MEMBAR + L2 invalidate + 32-bit RELEASE), so they cannot
+//! corrupt GPU state. They exercise the identity / system-memory / UVM
+//! GPU-VA / channel / submission-spine path only.
 
-use dxd_linux::nvidia::channel;
 use dxd_linux::nvidia::NvidiaM1l;
+use dxd_linux::nvidia::channel;
 use dxd_linux::vendor::VendorDevice;
+use std::time::Duration;
 
 fn open_nvidia() -> NvidiaM1l {
     let node = dxd_linux::detect()
@@ -43,14 +46,16 @@ fn rm_session_alloc_map_roundtrip() {
         std::ptr::copy_nonoverlapping(pattern.as_ptr(), ptr, pattern.len());
     }
     let mut back = vec![0u8; 8192];
-    dev.download(&mem, &mut back).expect("download while mapped");
+    dev.download(&mem, &mut back)
+        .expect("download while mapped");
     assert_eq!(back, pattern);
 
     dev.unmap_cpu(&mut mem).expect("unmap_cpu");
     assert!(mem.cpu_ptr.is_none());
 
     let mut back2 = vec![0u8; 8192];
-    dev.download(&mem, &mut back2).expect("download via temp map");
+    dev.download(&mem, &mut back2)
+        .expect("download via temp map");
     assert_eq!(back2, pattern, "contents persist across remap");
 
     dev.free_gpu(&mem).expect("free_gpu");
@@ -75,7 +80,10 @@ fn uvm_gpu_va_external_allocation_roundtrip() {
     );
     assert_ne!(a.gpu_va, 0, "UVM must return a non-zero GPU VA");
     assert_ne!(b.gpu_va, 0, "UVM must return a non-zero GPU VA");
-    assert!(b.gpu_va >= a.gpu_va + a.size, "GPU VA slots must not overlap");
+    assert!(
+        b.gpu_va >= a.gpu_va + a.size,
+        "GPU VA slots must not overlap"
+    );
 
     let payload: Vec<u8> = (0..8192u32).map(|i| (i % 239) as u8).collect();
     dev.upload(&mut a, &payload).expect("upload a");
@@ -123,7 +131,10 @@ fn channel_bringup_smoke() {
         "region: base={:#x} length={} token={:#x}",
         binding.region_base, binding.region_length, binding.token
     );
-    assert_ne!(binding.token, 0, "RM must return a non-zero work submit token");
+    assert_ne!(
+        binding.token, 0,
+        "RM must return a non-zero work submit token"
+    );
     assert!(binding.region_length >= 2 * 1024 * 1024);
     assert_eq!(binding.region_length % (2 * 1024 * 1024), 0);
 
@@ -138,4 +149,42 @@ fn channel_bringup_smoke() {
 
     dev.tear_down_channel().expect("channel tear-down");
     println!("channel bring-up/teardown: OK");
+}
+
+#[test]
+#[ignore = "requires /dev/nvidiactl + /dev/nvidiaN + /dev/nvidia-uvm on a Linux host"]
+fn semaphore_release_submission_smoke() {
+    let mut dev = open_nvidia();
+    println!("device: {} card: {:?}", dev.device_name(), dev.card());
+
+    let binding = dev.bring_up_channel().expect("channel bring-up");
+    // Host-only pushbuffer: MEMBAR barrier, L2->sysmem invalidate, then a
+    // 32-bit semaphore RELEASE with WFI. The GPU writes the sentinel into
+    // the arena completion slot when the flight retires; no shader engine
+    // is touched.
+    const SIGNAL: u32 = 0xc0ffee02;
+    dev.publish_semaphore_release(SIGNAL)
+        .expect("semaphore release publication");
+    println!(
+        "published: ring={:#x} put=1 doorbell={:#x} token={:#x}",
+        binding.ring_gpu_va, binding.doorbell, binding.token
+    );
+
+    // Sparse-poll completion (the reference profile uses a 1 s budget).
+    dev.wait_completion(Duration::from_secs(1))
+        .expect("semaphore completion");
+
+    // Diagnostics only: GSP-RM updates GPGet/GPPut lazily, so neither is
+    // asserted here — the semaphore slot is the completion signal.
+    // SAFETY: the arena mapping covers the USERD for the channel lifetime.
+    let userd: &[u32; 2] = unsafe {
+        &*((binding.arena_cpu_base as *const u8).add(512 + 0x88) as *const [u32; 2])
+    };
+    println!(
+        "completed: GPGet={} GPPut={} (lazy USERD update)",
+        userd[0], userd[1]
+    );
+
+    dev.tear_down_channel().expect("channel tear-down");
+    println!("semaphore release submission/completion: OK");
 }

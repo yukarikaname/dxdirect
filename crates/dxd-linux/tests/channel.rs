@@ -142,8 +142,8 @@ fn tear_down_channel_releases_in_reverse_order() {
     );
     assert_eq!(
         state.closed,
-        vec![12, UVM_MM_FD, UVM_FD, DEV_FD, CTL_FD],
-        "usermode mapping fd closes with the unmap"
+        vec![13, 12, UVM_MM_FD, UVM_FD, DEV_FD, CTL_FD],
+        "arena then usermode mapping fds close with their unmaps"
     );
     assert_eq!(binding.token, 0x5150);
 }

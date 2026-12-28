@@ -172,13 +172,23 @@ poisoning discipline. Hardware smoke passed on the RTX 5060 host: region
 62,914,560 B (identical to the reference probe), token 0x40000010, USERD
 empty, clean teardown — no engine work published.
 
+Landed in dxd-linux (F1k): native submission spine (`nvidia/push.rs`,
+`nvidia/mod.rs`) — DMA_INCR framing + host method fields pinned to the
+620 field tables; host-only semaphore-release pushbuffer (MEMBAR + L2
+invalidate + 32-bit RELEASE/WFI); `publish_semaphore_release` (pushbuffer
++ ring entry + monotonic GPPut + doorbell with the submit token, in the
+proven order) and `wait_completion` (sparse 1 ms poll, wedge on timeout).
+Hardware proof on the RTX 5060 host: the GPU retired the flight within
+1 s — `GPGet=0 GPPut=1`, confirming the lazy GSP-RM USERD update and the
+semaphore slot as the completion signal.
+
 Remaining for M1L execution (next increment):
 
-- dxd-linux compute path: QMD 384 B pushbuffer submission (ring entry +
-  GPFIFO entry + doorbell publication + semaphore completion wait) on top
-  of the F1j channel; `load_program`/`submit_compute`/`wait` still return
-  `Unsupported`. Then wire a NAK `ProgramCompiler` for `LinuxBackend` so a
-  compute `Dispatch` reaches the GPU.
+- dxd-linux compute path: QMD 384 B + NVC9C0 compute prefix (SET_OBJECT
+  0xCEC0, 4 GiB-aligned shader windows, SEND_PCAS_A/B) on top of the F1k
+  spine; `load_program`/`submit_compute`/`wait` still return `Unsupported`.
+  Then wire a NAK `ProgramCompiler` for `LinuxBackend` so a compute
+  `Dispatch` reaches the GPU.
 - Graphics: vendor 3D class / graphics packet lowering for `Draw` /
   `DrawIndexed` (currently validated no-ops) toward the first D3D12 triangle.
 

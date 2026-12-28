@@ -60,8 +60,9 @@ pub struct MockState {
     /// Offset RM adds to the requested base in the NVOS33 reply address
     /// (driver 620 may report its own pLinearAddress).
     pub map_reply_address_delta: i64,
-    /// Last linear address RM reported in an NVOS33 reply.
-    pub last_rm_address: u64,
+    /// Linear addresses RM has reported in NVOS33 replies and NVOS34 has
+    /// not yet acknowledged (several mappings can be live at once).
+    pub live_rm_addresses: Vec<u64>,
     /// Semantic event trace (alloc/free/UVM call order).
     pub events: Vec<String>,
     /// RM control calls: (h_object, cmd, parameter block).
@@ -387,7 +388,7 @@ impl RmOps for MockOps {
                 data[24..32].copy_from_slice(&echo.to_le_bytes());
                 let rm_address = (base as i64 + state.map_reply_address_delta) as u64;
                 data[32..40].copy_from_slice(&rm_address.to_le_bytes());
-                state.last_rm_address = rm_address;
+                state.live_rm_addresses.push(rm_address);
                 put_u32(data, 40, NV_OK);
             }
             IOCTL_RM_UNMAP_MEMORY => {
@@ -401,7 +402,8 @@ impl RmOps for MockOps {
                     address,
                     u32_at(data, 28),
                 ));
-                if address == state.last_rm_address {
+                if let Some(index) = state.live_rm_addresses.iter().position(|&a| a == address) {
+                    state.live_rm_addresses.remove(index);
                     put_u32(data, 24, NV_OK);
                 } else {
                     // Emulate RM rejecting an unacknowledged linear address.

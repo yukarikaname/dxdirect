@@ -10,6 +10,7 @@
 
 pub mod channel;
 pub mod m1l;
+pub mod push;
 pub mod rm;
 pub mod uvm;
 
@@ -35,11 +36,18 @@ const H_CONTEXT: u32 = 0x17;
 const H_CHANNEL: u32 = 0x18;
 const H_COMPUTE: u32 = 0x19;
 
-/// USERD placement inside the arena allocation: the ring sits at offset 0
-/// (8-entry GPFIFO = 64 bytes) and the 512-byte USERD at offset 512.
+/// Arena placement: the ring sits at offset 0 (8-entry GPFIFO = 64
+/// bytes), the 512-byte USERD at 512, the pushbuffer at 2048 and the
+/// completion semaphore slot at 3072.
 const ARENA_RING_OFFSET: u64 = 0;
 const ARENA_USERD_OFFSET: u64 = 512;
+const ARENA_PUSH_OFFSET: u64 = 2048;
+const ARENA_COMPLETION_OFFSET: u64 = 3072;
 const ARENA_SIZE: u64 = 4096;
+
+/// Completion wait polling cadence: sparse (1 ms), never a busy poll of
+/// the UVM-mapped signal slot.
+const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Context-region alignment: the proven profile rounds the reported
 /// `totalBufferSize` up to a multiple of 2 MiB.
@@ -98,8 +106,11 @@ pub struct ChannelBinding {
     pub usermode_rm_address: u64,
     /// Doorbell address (`usermode_base + NVC361_NOTIFY_CHANNEL_PENDING`).
     pub doorbell: u64,
-    /// RM memory handle of the arena allocation (ring + USERD).
+    /// RM memory handle of the arena allocation (ring + USERD + push +
+    /// completion slot).
     pub arena_handle: u32,
+    /// Fixed CPU base of the persistent arena mapping.
+    pub arena_cpu_base: u64,
     /// GPU virtual address of the arena allocation.
     pub arena_gpu_va: u64,
     /// GPU virtual address of the first GPFIFO ring entry.
@@ -125,6 +136,15 @@ pub struct NvidiaM1l {
     gpu_va_limit: u64,
     /// The live channel, when [`Self::bring_up_channel`] succeeded.
     channel: Option<ChannelBinding>,
+    /// Signal value of the in-flight semaphore release, while it has not
+    /// completed (or been observed completed).
+    in_flight: Option<u32>,
+    /// Number of published flights; the USERD `GPPut` counter (entry
+    /// units) advances with each publication.
+    put_count: u32,
+    /// Set when a completion wait timed out: the GPU may still be
+    /// running, so no further submission is allowed on this channel.
+    wedged: bool,
 }
 
 impl NvidiaM1l {
@@ -197,6 +217,9 @@ impl NvidiaM1l {
             next_gpu_va,
             gpu_va_limit,
             channel: None,
+            in_flight: None,
+            put_count: 0,
+            wedged: false,
         }
     }
 
@@ -414,6 +437,10 @@ impl NvidiaM1l {
                 "channel bring-up requires UVM GPU virtual addresses",
             ));
         }
+        // A fresh channel starts with a fresh USERD and submission state.
+        self.in_flight = None;
+        self.put_count = 0;
+        self.wedged = false;
         let client = self.session.client_handle();
         let mut scratch = ChannelScratch::default();
 
@@ -474,6 +501,20 @@ impl NvidiaM1l {
         // GpuMem is Copy: the scratch keeps a copy for rollback while
         // the local stays owned for the ring config and the binding.
         scratch.arena = Some(arena);
+
+        // The arena stays CPU-mapped for the channel's lifetime: the
+        // submission spine writes the pushbuffer, ring entry and GPPut
+        // through this mapping and observes the completion slot through
+        // it (the reference's own reader path, never a separate one).
+        let arena_h = u32::try_from(arena.handle)
+            .map_err(|_| VendorError::Internal("arena handle out of range"))?;
+        let arena_cpu_base = match self.map_handle(arena_h, ARENA_SIZE, None) {
+            Ok(base) => base,
+            Err(e) => {
+                self.abort_channel_bringup(scratch);
+                return Err(e);
+            }
+        };
 
         // 4. Channel under the TSG.
         let ring = channel::ChannelRingConfig {
@@ -555,6 +596,7 @@ impl NvidiaM1l {
             doorbell: usermode_base + channel::NOTIFY_CHANNEL_PENDING_OFFSET,
             arena_handle: u32::try_from(arena.handle)
                 .map_err(|_| VendorError::Internal("arena handle out of range"))?,
+            arena_cpu_base,
             arena_gpu_va: arena.gpu_va,
             ring_gpu_va: ring.gp_fifo_offset,
             region_base,
@@ -565,6 +607,123 @@ impl NvidiaM1l {
         Ok(binding)
     }
 
+    /// Publish the F1k submission smoke workload on the live channel: a
+    /// host-only semaphore-release pushbuffer (MEMBAR barrier, L2->sysmem
+    /// invalidate, 32-bit semaphore `RELEASE` with WFI) at the arena push
+    /// slot, a GPFIFO ring entry pointing at it, `GPPut` (entry units,
+    /// monotonic) and finally the doorbell write with the work submit
+    /// token.
+    ///
+    /// Publication order follows the proven profile: pushbuffer bytes and
+    /// ring entry in memory first, fence, `GPPut`, fence, doorbell. The
+    /// GPU writes `signal` into the arena completion slot when the flight
+    /// retires; observe it with [`Self::wait_completion`]. No shader
+    /// engine is touched, so this cannot corrupt GPU state.
+    pub fn publish_semaphore_release(&mut self, signal: u32) -> Result<()> {
+        let binding = *self
+            .channel
+            .as_ref()
+            .ok_or(VendorError::Internal("no channel to submit on"))?;
+        if self.wedged {
+            return Err(VendorError::Internal(
+                "channel is wedged after a completion timeout",
+            ));
+        }
+        if self.in_flight.is_some() {
+            return Err(VendorError::Internal("a submission is already in flight"));
+        }
+        if signal == 0 {
+            return Err(VendorError::InvalidArgument(
+                "completion signal must be non-zero",
+            ));
+        }
+        let push_gpu_va = binding
+            .arena_gpu_va
+            .checked_add(ARENA_PUSH_OFFSET)
+            .ok_or(VendorError::Internal(
+                "GPU virtual address space overflow",
+            ))?;
+        let completion_gpu_va = binding
+            .arena_gpu_va
+            .checked_add(ARENA_COMPLETION_OFFSET)
+            .ok_or(VendorError::Internal(
+                "GPU virtual address space overflow",
+            ))?;
+        let pushbuffer = push::semaphore_release_pushbuffer(completion_gpu_va, signal);
+        let entry = push::gpfifo_entry(push_gpu_va, pushbuffer.len() as u64)
+            .ok_or(VendorError::Internal(
+                "pushbuffer does not fit a GPFIFO entry",
+            ))?;
+        self.put_count = self.put_count.wrapping_add(1);
+        let put = self.put_count;
+
+        // SAFETY: the arena and usermode mappings cover their spans for
+        // the lifetime of the channel; the slots written here are
+        // disjoint and owned by this submission spine.
+        unsafe {
+            let arena = binding.arena_cpu_base as *mut u8;
+            std::ptr::copy_nonoverlapping(
+                pushbuffer.as_ptr(),
+                arena.add(ARENA_PUSH_OFFSET as usize),
+                pushbuffer.len(),
+            );
+            std::ptr::write_volatile(
+                arena.add(ARENA_COMPLETION_OFFSET as usize) as *mut u32,
+                0,
+            );
+            std::ptr::copy_nonoverlapping(
+                entry.as_ptr(),
+                arena.add(ARENA_RING_OFFSET as usize),
+                entry.len(),
+            );
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            std::ptr::write_volatile(
+                arena.add(ARENA_USERD_OFFSET as usize + channel::USERD_GP_PUT_OFFSET) as *mut u32,
+                put,
+            );
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            std::ptr::write_volatile(binding.doorbell as *mut u32, binding.token);
+        }
+        self.in_flight = Some(signal);
+        Ok(())
+    }
+
+    /// Wait for the in-flight semaphore release to signal. Polls the
+    /// completion slot sparsely (1 ms) — never a busy poll of the
+    /// UVM-mapped slot. A timeout wedges the channel: the GPU may still
+    /// be running, so no further submission is allowed until the device
+    /// is torn down and re-opened.
+    pub fn wait_completion(&mut self, timeout: Duration) -> Result<()> {
+        let binding = *self
+            .channel
+            .as_ref()
+            .ok_or(VendorError::Internal("no channel to wait on"))?;
+        let signal = self
+            .in_flight
+            .ok_or(VendorError::Internal("no submission in flight"))?;
+        let start = std::time::Instant::now();
+        // SAFETY: the arena mapping covers the completion slot for the
+        // lifetime of the channel.
+        let slot = unsafe {
+            (binding.arena_cpu_base as *const u8).add(ARENA_COMPLETION_OFFSET as usize) as *const u32
+        };
+        loop {
+            // SAFETY: a single 32-bit volatile read of the slot.
+            let value = unsafe { std::ptr::read_volatile(slot) };
+            if value == signal {
+                self.in_flight = None;
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                self.wedged = true;
+                return Err(VendorError::Internal(
+                    "completion timeout — channel wedged; do not submit again",
+                ));
+            }
+            std::thread::sleep(COMPLETION_POLL_INTERVAL);
+        }
+    }
+
     /// Tear the live channel down in reverse acquisition order: schedule
     /// disable, UVM channel unregister, arena free, USERMODE unmap, then
     /// the RM objects (compute, channel, context, TSG, usermode).
@@ -573,6 +732,7 @@ impl NvidiaM1l {
             .channel
             .take()
             .ok_or(VendorError::Internal("no channel to tear down"))?;
+        self.in_flight = None;
         let client = self.session.client_handle();
         self.session
             .gpfifo_schedule(binding.h_channel, false)

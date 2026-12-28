@@ -389,3 +389,33 @@ real backend implements it.
       — identical to the reference probe), token 0x40000010, USERD empty,
       clean teardown. No GPU work is published, so the test cannot hang
       the card.
+15. ✅ F1k native NVIDIA submission spine
+    (`crates/dxd-linux/src/nvidia/push.rs`, `nvidia/mod.rs`):
+    - `push.rs` pins the DMA_INCR framing (`OPCODE 0x1 << 29 | COUNT <<
+      16 | SUBCHANNEL << 13 | METHOD / 4`; host methods on subchannel 0,
+      compute on 1), the host method addresses/fields (`MEM_OP_A..D`,
+      `SEM_ADDR_LO/HI`, `SEM_PAYLOAD_LO/HI`, `SEM_EXECUTE`) and the GPFIFO
+      ring entry encoding (`GP_ENTRY0/1_*`: address bits 2..31 at shift 2
+      in the low word, bits 32..39 plus `byte_length / 4` in the high
+      word) — all pinned to the driver 620.85.02 field tables.
+    - `semaphore_release_pushbuffer` builds the 13-pair host-only flight
+      (MEMBAR barrier, L2->sysmem invalidate, 32-bit semaphore `RELEASE`
+      with WFI) — the F1k smoke workload exercises ring + doorbell +
+      pushbuffer fetch + method execution + completion without touching a
+      shader engine.
+    - `NvidiaM1l::publish_semaphore_release` writes the pushbuffer, the
+      zeroed completion slot and the ring entry, fences, advances the
+      USERD `GPPut` counter (entry units, monotonic), fences, then writes
+      the doorbell with the work submit token — the proven publication
+      order. `wait_completion` sparse-polls the completion slot (1 ms,
+      never a busy poll); a timeout wedges the channel (no further
+      submission until re-open). The arena is CPU-mapped persistently for
+      the channel's lifetime (ring/USERD/push/completion in one mapping).
+    - Tests: `tests/publish.rs` (5) over the mock covering the golden
+      pushbuffer/ring-entry bytes, GPPut roll, completion observation,
+      wedge-on-timeout and remap persistence; `tests/nvidia_hw.rs`
+      (`--ignored`) adds `semaphore_release_submission_smoke` — passed on
+      the RTX 5060 host (driver 620.85.02): the GPU retired the flight
+      within the 1 s budget (`GPGet=0 GPPut=1` — the lazy GSP-RM USERD
+      update the M1L forensics documented, confirming the semaphore slot
+      as the completion signal).

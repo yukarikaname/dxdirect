@@ -117,9 +117,12 @@ NVIDIA: the M1L runtime already proved the compute path on the RTX 5060
 test host. The RM session (`nvidia/rm.rs`, F1h), UVM GPU VA layer
 (`nvidia/uvm.rs`, F1i) and channel/GPFIFO bring-up (`nvidia/channel.rs`,
 F1j — USERMODE/TSG/context/channel/compute chain, context region, token,
-schedule enable; hardware-verified on the RTX 5060) are ported. Queued
-next: QMD 384 B pushbuffer submission + completion wait, then the NAK
-`ProgramCompiler` so `LinuxBackend` compute dispatches reach the GPU.
+schedule enable; hardware-verified on the RTX 5060), the submission spine
+(`nvidia/push.rs`, F1k — DMA_INCR framing, host-only semaphore-release
+flight, GPPut/doorbell publication, sparse-poll completion; hardware-proven
+on the RTX 5060) are ported. Queued next: QMD 384 B + NVC9C0 compute
+prefix, then the NAK `ProgramCompiler` so `LinuxBackend` compute
+dispatches reach the GPU.
 
 ## Relationship to the reference tree
 
