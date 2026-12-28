@@ -4241,3 +4241,41 @@ and the GPU produces the pixels. The render descriptor encoder
 (`render/`, 5ca5ed3) supplies the descriptor content for dxdirect-authored
 renders; the remaining work toward a game is the full pipeline (M2) and a
 Vulkan ICD (M3) on top of this proven native submit path.
+
+## 192B command-block parameter semantics DECODED (2026-12-29)
+
+The per-dispatch parameter of the batched compute stream is fully decoded
+from `refs/m6_batch.cap` (64 dispatches) + `refs/applegpu-m6-add.cap`
+(1 dispatch), offline (no GPU risk).
+
+**Finding.** Split the command stream (the `0x11 05`-headed 32 KiB region)
+into 64 x 192-byte blocks. Exactly TWO byte positions vary across all 64
+blocks: bytes +0x02 and +0x03. Read as a u32 at +0x02 (bytes 4-5 are a
+constant 0x000e), the per-dispatch parameter is:
+
+    param(i) = 0x000e1ba0 + 32 * i        (i = 0..63)
+
+i.e. u16 base 0x1ba0 advancing +32 per dispatch (0x1ba0, 0x1bc0, 0x1be0,
+0x1c00, ... 0x2380). Verified for all 64 blocks (rule holds exactly).
+
+**The block is a fixed template.** The single-dispatch add stream's block
+is byte-identical to the batch's block 0 except for the +0x02..0x06
+parameter (zero differing bytes elsewhere). The two captures have different
+buffer VAs (add 0x10b5f8000.., batch 0x104e...), yet the parameter base
+0xe1ba0 is the SAME — so the base is a fixed command-grammar value, not a
+buffer VA. Buffer bindings ride in the trap-aux descriptor blocks, which
+the session sets up during resource creation.
+
+**Consequence for authoring.** dxdirect can author its own N-dispatch
+stream without replaying captured bytes: take the 192-byte template and
+set bytes[2:6] = 0xe1ba0 + 32*i per dispatch. The template is the G18G
+compute instruction encoding (the 11/09 command-word grammar); the only
+per-dispatch degree of freedom is the +32-stride parameter. Authoring a
+DIFFERENT kernel (not add) still needs the full grammar RE ("author whole
+kernels" frontier); authoring the add workload at an arbitrary N is now
+mechanical.
+
+This unblocks the measured head-to-head: dxdirect authors the multi-dispatch
+stream itself (template + rule + its own descriptor bindings), runs it
+through the native TRAP0 path, and the same workload goes through the
+translation stack and native Metal for the >=50%/parity comparison.
