@@ -36,14 +36,20 @@ bottom half. The bound:
   cost) = vkd3d per-dispatch overhead. Vulkan headers: /tmp/vkinc on
   itx (from the Mac's Vulkan-Headers clone); host gcc + libvulkan.
 
-## Status (2026-12-27)
-- itx stack: wine-11.23 ✓, Proton vkd3d DLLs ✓, dxc 1.10 ✓ (linux),
-  mingw-w64 13 ✓ (container), RTX 5060 + Vulkan 1.4 loader ✓ (host).
-- d3d12_bench.exe BUILDS and vkd3d-proton initializes fully on it
-  (device caps: "DX Ultimate supported!"; RTX 5060 found). Buffer
-  creation fixed (SampleDesc.Count=1 required by vkd3d validation).
-- REMAINING: the correctness gate (one dispatch, O[0] must be 2.0)
-  read 0.0 — fix candidate applied (descriptor-range APPEND -> 0 for
-  the first range; richer diagnostics printing O[0..7]); itx went
-  unreachable (ssh banner timeout) before the retest. Resume: rebuild,
-  rerun, then modes 1-4, then the native Vulkan baseline subtraction.
+## Status (2026-12-28)
+- itx stack: wine-11.23 ✓, vkd3d-proton built from source (3.2.0,
+  build f5210c14b390d2d) and deployed to the prefix ✓, dxc 1.10 ✓
+  (linux), mingw-w64 13 ✓ (container), RTX 5060 + Vulkan 1.4 ✓.
+- The earlier "dispatch writes are lost" symptom was a bench bug, not
+  vkd3d: `ID3D12GraphicsCommandList::SetDescriptorHeaps` was never
+  called, so the shader-visible UAV heap was not bound (and the typed
+  buffer UAV used `R32_TYPELESS` instead of `R32_FLOAT`). Both fixed
+  in `d3d12_bench.c` (also: mode 3 must not leave `list` recording when
+  creating sibling lists on the same allocator, and must hold list
+  references until GPU completion).
+- Correctness gate passes; D3D12->vkd3d->Vulkan on RTX 5060 (2000 x
+  64-thread dispatches): mode 1 54.114 us, mode 2 0.616 us/dispatch,
+  mode 3 33.593 us/dispatch, mode 4 1.724 us/dispatch.
+- Build on itx: regenerate `add_dxc.h` from `add.cso`, convert
+  `&__uuidof(ID3D12*)` to `IID_ID3D12*` for C++ (no `&` in C++),
+  compile with `x86_64-w64-mingw32-g++ -O2 d3d12_bench.cpp -ld3d12`.

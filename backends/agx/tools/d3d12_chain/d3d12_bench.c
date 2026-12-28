@@ -166,7 +166,7 @@ int main(void) {
         dheap->GetGPUDescriptorHandleForHeapStart();
     uav_handle = gh;
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {
-        .Format = DXGI_FORMAT_R32_TYPELESS,
+        .Format = DXGI_FORMAT_R32_FLOAT,
         .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
         .Buffer = {.FirstElement = 0, .NumElements = 64},
     };
@@ -240,6 +240,7 @@ int main(void) {
     // ---- correctness gate: one dispatch, O[0] must be 2.0 ----
     alloc->Reset();
     list->Reset(alloc, pso);
+    list->SetDescriptorHeaps(1, &dheap);
     list->SetComputeRootDescriptorTable(0, uav_handle);
     list->Dispatch(1, 1, 1);
     list->Close();
@@ -293,6 +294,7 @@ int main(void) {
     for (int i = 0; i < NDISP; i++) {
         alloc->Reset();
         list->Reset(alloc, pso);
+        list->SetDescriptorHeaps(1, &dheap);
         list->SetComputeRootDescriptorTable(0, uav_handle);
         list->Dispatch(1, 1, 1);
         list->Close();
@@ -306,6 +308,7 @@ int main(void) {
     t0 = now_us();
     alloc->Reset();
     list->Reset(alloc, pso);
+    list->SetDescriptorHeaps(1, &dheap);
     list->SetComputeRootDescriptorTable(0, uav_handle);
     for (int i = 0; i < NDISP; i++) list->Dispatch(1, 1, 1);
     list->Close();
@@ -320,19 +323,21 @@ int main(void) {
     // back-to-back, one fence wait (vk mode 3's counterpart) ----
     t0 = now_us();
     alloc->Reset();
-    list->Reset(alloc, pso);
+    static ID3D12GraphicsCommandList *lists[NLISTS];
     for (int i = 0; i < NLISTS; i++) {
         ID3D12GraphicsCommandList *l2;
         CHK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc,
             pso, &__uuidof(ID3D12GraphicsCommandList), (void**)&l2));
+        l2->SetDescriptorHeaps(1, &dheap);
         l2->SetComputeRootDescriptorTable(0, uav_handle);
         l2->Dispatch(1, 1, 1);
         l2->Close();
+        lists[i] = l2;
         ID3D12CommandList *ls = l2;
         queue->ExecuteCommandLists(1, &ls);
-        l2->Release();
     }
     sync_gpu();
+    for (int i = 0; i < NLISTS; i++) lists[i]->Release();
     double m3 = (now_us() - t0) / NLISTS;
 
     // ---- mode 4: record-only CPU (no execute) ----
@@ -340,6 +345,7 @@ int main(void) {
     for (int r = 0; r < NDISP / PER_CB; r++) {
         alloc->Reset();
         list->Reset(alloc, pso);
+        list->SetDescriptorHeaps(1, &dheap);
         list->SetComputeRootDescriptorTable(0, uav_handle);
         for (int i = 0; i < PER_CB; i++) list->Dispatch(1, 1, 1);
         list->Close();
