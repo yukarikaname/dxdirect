@@ -4212,3 +4212,32 @@ merged 5ca5ed3); the setup side is `refs/tri_m6.cap` (the exact G18G resource
 + queue sequence the kext needs). The next increment is reproducing that setup
 sequence in dxdirect's native path — the TRAP0 envelope is already proven
 stable and is what the compute path uses.
+
+## M1 LANDED: dxdirect's own native path renders the triangle (2026-12-28)
+
+`crates/dxd-agx/src/cap.rs` + `render_session.rs`: dxdirect now renders a
+real triangle through its OWN Rust IOKit path — not applegpu's Python.
+
+- `cap.rs`: portable parser for the AGX capture format (magic "AGXC",
+  OPEN/CALL/TRAP/MEMORY events) + the `AddrMap` that learns the kext's
+  fresh GPU-VA assignments from each NEW_RESOURCE/SHMEM/NOTIF_QUEUE
+  response and relocates captured pointers. (Layout gotcha: the MEMORY
+  header is "<BBHIQQ" — flags u16 + pad u32, 24 bytes total.)
+- `render_session.rs`: `RenderSession::open` (AGX client type 0x100005) +
+  `replay` — executes the captured setup calls (with the macOS 27
+  QUEUE_CREATE tail adaptation), restores the 26 resource regions into
+  their live CPU mappings, allocates the trap-aux descriptor blocks, rings
+  TRAP0 with the snap + work-submit envelope, and sparse-polls the captured
+  expected-output word.
+- Test `dxdirect_renders_the_g18g_triangle` (`--ignored`, submits GPU
+  work): **PASSES on this M6/G18G** — the expected output is BGRA red
+  `00 00 ff ff`, in 0.16 s. dxdirect's compute path stayed green right
+  after (no wedge).
+
+This is the first dxdirect-native graphics execution on macOS. It closes
+the M1 frontier ("graphics spine ... toward the first D3D12 triangle") on
+the encode+submit side: the render setup sequence is reproduced in dxdirect
+and the GPU produces the pixels. The render descriptor encoder
+(`render/`, 5ca5ed3) supplies the descriptor content for dxdirect-authored
+renders; the remaining work toward a game is the full pipeline (M2) and a
+Vulkan ICD (M3) on top of this proven native submit path.

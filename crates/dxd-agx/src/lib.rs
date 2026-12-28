@@ -768,3 +768,12 @@ pub mod native_batch;
 /// (adapted from the MIT-licensed asahi Linux M5 graphics backend; see
 /// `render/mod.rs` and THIRD_PARTY.md).
 pub mod render;
+
+/// AGX IOKit capture-format parser + address remap — pure Rust,
+/// host-independent (see `cap.rs`).
+pub mod cap;
+
+/// Native render replay: executes a parsed G18G capture's setup sequence +
+/// TRAP0 submit through dxdirect's own IOKit path (the M1 triangle proof).
+#[cfg(target_os = "macos")]
+pub mod render_session;
