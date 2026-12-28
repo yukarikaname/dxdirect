@@ -658,3 +658,153 @@ fn fence_signal_wait_and_completed_value() {
     dev.wait_fence(&mut future).unwrap();
     assert_eq!(dev.fence_value(&mut future).unwrap(), 3);
 }
+
+#[test]
+fn graphics_render_target_clear_and_indexed_draw() {
+    let (dev, backend) = device();
+    let vb = dev
+        .create_buffer(BufferDesc::new(36, BufferUsage::host()).unwrap())
+        .unwrap();
+    let ib = dev
+        .create_buffer(BufferDesc::new(8, BufferUsage::host()).unwrap())
+        .unwrap();
+    let host = dev
+        .create_buffer(BufferDesc::new(64, BufferUsage::host()).unwrap())
+        .unwrap();
+    let color_rt = dev
+        .create_texture(
+            TextureDesc::new(4, 4, TextureFormat::R8G8B8A8Unorm, TextureUsage::color()).unwrap(),
+        )
+        .unwrap();
+    let float_rt = dev
+        .create_texture(
+            TextureDesc::new(
+                2,
+                1,
+                TextureFormat::R32G32B32A32Float,
+                TextureUsage::color(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let depth_rt = dev
+        .create_texture(
+            TextureDesc::new(2, 2, TextureFormat::D32Float, TextureUsage::color()).unwrap(),
+        )
+        .unwrap();
+    let storage_tex = dev
+        .create_texture(
+            TextureDesc::new(2, 2, TextureFormat::R8G8B8A8Unorm, TextureUsage::storage()).unwrap(),
+        )
+        .unwrap();
+    let vs = dev
+        .create_shader(ShaderStage::Vertex, ShaderSource::Dxbc(&[1, 2, 3]))
+        .unwrap();
+    let ps = dev
+        .create_shader(ShaderStage::Pixel, ShaderSource::Dxbc(&[4, 5, 6]))
+        .unwrap();
+    let layout = empty_layout(&dev);
+    let pso = dev
+        .create_pipeline(PipelineDesc {
+            kind: PipelineKind::Graphics {
+                vertex: vs,
+                pixel: Some(ps),
+            },
+            layout,
+        })
+        .unwrap();
+
+    let value = dev
+        .submit_with(|list| {
+            list.set_pipeline(pso);
+            list.bind_render_targets(&[color_rt, float_rt, depth_rt]);
+            list.clear_render_target_view(color_rt, [0.25, 0.5, 0.75, 1.0]);
+            list.clear_render_target_view(float_rt, [1.5, -2.0, 0.0, 0.5]);
+            list.clear_render_target_view(depth_rt, [0.5, 0.0, 0.0, 0.0]);
+            list.set_primitive_topology(4)?;
+            list.bind_vertex_buffer(0, Some(vb), 0, 12)?;
+            list.bind_index_buffer(Some(ib), 0, dxd_core::IndexFormat::U16);
+            list.draw_indexed(3, 1, 0, 0, 0)?;
+            list.draw(3, 1, 0, 0)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(value, 1);
+
+    let rgba = backend.texture_bytes(color_rt).unwrap();
+    assert_eq!(rgba.len(), 64);
+    assert!(rgba.chunks_exact(4).all(|px| px == [64, 128, 191, 255]));
+
+    let floats = backend.texture_bytes(float_rt).unwrap();
+    let expected_floats: Vec<u8> = [1.5f32, -2.0, 0.0, 0.5, 1.5, -2.0, 0.0, 0.5]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    assert_eq!(floats, expected_floats);
+
+    let depth = backend.texture_bytes(depth_rt).unwrap();
+    let expected_depth: Vec<u8> = (0..4).flat_map(|_| 0.5f32.to_le_bytes()).collect();
+    assert_eq!(depth, expected_depth);
+
+    // A cleared render target round-trips through the staging copy path.
+    dev.submit_with(|list| {
+        list.copy_texture_to_buffer(color_rt, host, 0);
+        Ok(())
+    })
+    .unwrap();
+    let mut out = [0u8; 64];
+    backend.read_buffer(host, 0, &mut out).unwrap();
+    assert!(out.chunks_exact(4).all(|px| px == [64, 128, 191, 255]));
+
+    // Draw-indexed requires a bound index buffer in this stream.
+    assert_eq!(
+        dev.submit_with(|list| {
+            list.set_pipeline(pso);
+            list.draw_indexed(3, 1, 0, 0, 0)
+        }),
+        Err(Error::InvalidArgument(
+            "draw indexed requires a bound index buffer"
+        ))
+    );
+    // Binding/clearing a non-render-target texture is rejected at submit.
+    assert_eq!(
+        dev.submit_with(|list| {
+            list.bind_render_targets(&[storage_tex]);
+            Ok(())
+        }),
+        Err(Error::InvalidArgument("texture lacks render_target usage"))
+    );
+    assert_eq!(
+        dev.submit_with(|list| {
+            list.clear_render_target_view(storage_tex, [1.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        }),
+        Err(Error::InvalidArgument("texture lacks render_target usage"))
+    );
+    // Vertex-buffer / topology validation happens at record time.
+    let mut list = CommandList::new();
+    assert_eq!(
+        list.bind_vertex_buffer(0, Some(vb), 0, 0),
+        Err(Error::InvalidArgument(
+            "vertex buffer stride must be non-zero"
+        ))
+    );
+    assert_eq!(
+        list.bind_vertex_buffer(32, Some(vb), 0, 12),
+        Err(Error::InvalidArgument("vertex buffer slot out of range"))
+    );
+    assert_eq!(
+        list.set_primitive_topology(0),
+        Err(Error::InvalidArgument("primitive topology is zero"))
+    );
+    // Reset discards recorded commands and pipeline state.
+    list.set_pipeline(pso);
+    list.set_primitive_topology(4).unwrap();
+    assert_eq!(list.commands().len(), 1);
+    list.reset();
+    assert!(list.commands().is_empty());
+    assert_eq!(
+        list.draw(3, 1, 0, 0),
+        Err(Error::InvalidArgument("draw without a bound pipeline"))
+    );
+}

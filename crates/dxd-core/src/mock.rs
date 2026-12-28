@@ -15,7 +15,7 @@ use crate::backend::{
     PipelineDesc, PipelineId, PipelineKind, ShaderId, ShaderSource, ShaderStage, Submission,
     TextureDesc, TextureId,
 };
-use crate::command::Command;
+use crate::command::{Command, render_target_clear_bytes};
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +154,7 @@ fn range(buffer: &MockBuffer, offset: u64, size: u64) -> Result<(usize, usize)> 
 struct StreamContext {
     pipeline: Option<PipelineId>,
     set: Option<DescriptorSetId>,
+    index_buffer: bool,
 }
 
 fn validate_copy_state(
@@ -305,38 +306,138 @@ fn validate_command(
             if *vertex_count == 0 || *instance_count == 0 {
                 return Err(Error::InvalidArgument("draw count is zero"));
             }
-            let (_, layout) = state
-                .pipelines
-                .get(pipeline)
-                .ok_or(Error::InvalidArgument("draw pipeline missing"))?;
-            match state.pipelines.get(pipeline).map(|(k, _)| k) {
-                Some(PipelineKind::Graphics { .. }) => {}
-                Some(_) => {
+            validate_graphics_draw(state, *pipeline, ctx)?;
+            Ok(())
+        }
+        Command::BindRenderTargets { targets } => {
+            for target in targets {
+                let tex = state
+                    .textures
+                    .get(target)
+                    .ok_or(Error::InvalidArgument("render target texture missing"))?;
+                if !tex.desc.usage.render_target {
                     return Err(Error::InvalidArgument(
-                        "draw requires a graphics pipeline",
-                    ))
-                }
-                None => {
-                    return Err(Error::InvalidArgument("draw pipeline missing"));
-                }
-            }
-            // A descriptor set bound earlier in this stream must match the
-            // drawing pipeline's layout.
-            if let Some(set) = ctx.set {
-                let bound = state
-                    .sets
-                    .get(&set)
-                    .ok_or(Error::InvalidArgument("descriptor set missing"))?;
-                if bound.layout != *layout {
-                    return Err(Error::InvalidArgument(
-                        "descriptor set layout does not match the drawing pipeline",
+                        "texture lacks render_target usage",
                     ));
                 }
             }
             Ok(())
         }
+        Command::ClearRenderTargetView { target, .. } => {
+            let tex = state
+                .textures
+                .get(target)
+                .ok_or(Error::InvalidArgument("clear target texture missing"))?;
+            if !tex.desc.usage.render_target {
+                return Err(Error::InvalidArgument(
+                    "texture lacks render_target usage",
+                ));
+            }
+            Ok(())
+        }
+        Command::BindVertexBuffer {
+            slot,
+            buffer,
+            offset,
+            stride,
+        } => {
+            if *slot > 31 {
+                return Err(Error::InvalidArgument(
+                    "vertex buffer slot out of range",
+                ));
+            }
+            if let Some(buffer) = buffer {
+                let buf = state
+                    .buffers
+                    .get(buffer)
+                    .ok_or(Error::InvalidArgument("vertex buffer missing"))?;
+                if *stride == 0 {
+                    return Err(Error::InvalidArgument(
+                        "vertex buffer stride is zero",
+                    ));
+                }
+                if *offset >= buf.data.len() as u64 {
+                    return Err(Error::InvalidArgument(
+                        "vertex buffer offset out of range",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Command::BindIndexBuffer {
+            buffer, offset, ..
+        } => {
+            if let Some(buffer) = buffer {
+                let buf = state
+                    .buffers
+                    .get(buffer)
+                    .ok_or(Error::InvalidArgument("index buffer missing"))?;
+                if *offset >= buf.data.len() as u64 {
+                    return Err(Error::InvalidArgument(
+                        "index buffer offset out of range",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Command::DrawIndexed {
+            pipeline,
+            index_count,
+            instance_count,
+            ..
+        } => {
+            if *index_count == 0 || *instance_count == 0 {
+                return Err(Error::InvalidArgument("draw count is zero"));
+            }
+            if !ctx.index_buffer {
+                return Err(Error::InvalidArgument(
+                    "draw indexed requires a bound index buffer",
+                ));
+            }
+            validate_graphics_draw(state, *pipeline, ctx)?;
+            Ok(())
+        }
+        Command::SetPrimitiveTopology { topology } => {
+            if *topology == 0 {
+                return Err(Error::InvalidArgument("primitive topology is zero"));
+            }
+            Ok(())
+        }
         Command::Barrier(_) => Ok(()),
     }
+}
+
+/// Shared draw validation: graphics pipeline exists, and any bound descriptor
+/// set matches the drawing pipeline's layout.
+fn validate_graphics_draw(
+    state: &MockState,
+    pipeline: PipelineId,
+    ctx: &StreamContext,
+) -> Result<()> {
+    let (kind, layout) = state
+        .pipelines
+        .get(&pipeline)
+        .ok_or(Error::InvalidArgument("draw pipeline missing"))?;
+    match kind {
+        PipelineKind::Graphics { .. } => {}
+        _ => {
+            return Err(Error::InvalidArgument(
+                "draw requires a graphics pipeline",
+            ));
+        }
+    }
+    if let Some(set) = ctx.set {
+        let bound = state
+            .sets
+            .get(&set)
+            .ok_or(Error::InvalidArgument("descriptor set missing"))?;
+        if bound.layout != *layout {
+            return Err(Error::InvalidArgument(
+                "descriptor set layout does not match the drawing pipeline",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Backend for MockBackend {
@@ -671,11 +772,16 @@ impl Backend for MockBackend {
         let mut ctx = StreamContext::default();
         for command in submission.commands {
             match command {
-                Command::Draw { pipeline, .. } | Command::Dispatch { pipeline, .. } => {
+                Command::Draw { pipeline, .. }
+                | Command::Dispatch { pipeline, .. }
+                | Command::DrawIndexed { pipeline, .. } => {
                     ctx.pipeline = Some(*pipeline);
                 }
                 Command::BindDescriptorSet { set } => {
                     ctx.set = Some(*set);
+                }
+                Command::BindIndexBuffer { buffer, .. } => {
+                    ctx.index_buffer = buffer.is_some();
                 }
                 _ => {}
             }
@@ -754,6 +860,12 @@ impl Backend for MockBackend {
                     let bytes = s.data.clone();
                     let d = state.textures.get_mut(dst).expect("validated");
                     d.data.copy_from_slice(&bytes);
+                }
+                Command::ClearRenderTargetView { target, color } => {
+                    let desc = state.textures.get(target).expect("validated").desc;
+                    let bytes = render_target_clear_bytes(&desc, *color);
+                    let t = state.textures.get_mut(target).expect("validated");
+                    t.data.copy_from_slice(&bytes);
                 }
                 _ => {}
             }

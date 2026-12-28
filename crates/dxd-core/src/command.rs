@@ -1,12 +1,18 @@
 //! Validated command recording.
 
-use crate::backend::{BufferId, DescriptorSetId, PipelineId, TextureId};
+use crate::backend::{BufferId, DescriptorSetId, PipelineId, TextureFormat, TextureId, TextureDesc};
 use crate::{Error, Result};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Barrier {
     /// Wait for all earlier GPU work to finish before later work starts.
     All,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IndexFormat {
+    U16,
+    U32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +68,42 @@ pub enum Command {
         instance_count: u32,
         first_vertex: u32,
         first_instance: u32,
+    },
+    /// Bind render targets for subsequent draws (empty unbinds all).
+    BindRenderTargets {
+        targets: Vec<TextureId>,
+    },
+    /// Clear a render-target texture to an RGBA color (components are
+    /// IEEE-754 f32 bit patterns; target must have render_target usage).
+    ClearRenderTargetView {
+        target: TextureId,
+        color: [u32; 4],
+    },
+    /// Bind (`Some`) or unbind (`None`) a vertex buffer at input slot `slot`.
+    BindVertexBuffer {
+        slot: u32,
+        buffer: Option<BufferId>,
+        offset: u64,
+        stride: u32,
+    },
+    /// Bind (`Some`) or unbind (`None`) the index buffer.
+    BindIndexBuffer {
+        buffer: Option<BufferId>,
+        offset: u64,
+        format: IndexFormat,
+    },
+    /// Indexed draw using the bound index buffer and vertex buffers.
+    DrawIndexed {
+        pipeline: PipelineId,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    },
+    /// Input-assembler primitive topology (D3D_PRIMITIVE_TOPOLOGY value).
+    SetPrimitiveTopology {
+        topology: u32,
     },
     Barrier(Barrier),
 }
@@ -212,13 +254,154 @@ impl CommandList {
         Ok(())
     }
 
+    pub fn bind_render_targets(&mut self, targets: &[TextureId]) {
+        self.commands.push(Command::BindRenderTargets {
+            targets: targets.to_vec(),
+        });
+    }
+
+    pub fn clear_render_target_view(&mut self, target: TextureId, color: [f32; 4]) {
+        self.commands.push(Command::ClearRenderTargetView {
+            target,
+            color: [
+                color[0].to_bits(),
+                color[1].to_bits(),
+                color[2].to_bits(),
+                color[3].to_bits(),
+            ],
+        });
+    }
+
+    pub fn bind_vertex_buffer(
+        &mut self,
+        slot: u32,
+        buffer: Option<BufferId>,
+        offset: u64,
+        stride: u32,
+    ) -> Result<()> {
+        if slot > 31 {
+            return Err(Error::InvalidArgument("vertex buffer slot out of range"));
+        }
+        if buffer.is_some() && stride == 0 {
+            return Err(Error::InvalidArgument(
+                "vertex buffer stride must be non-zero",
+            ));
+        }
+        self.commands.push(Command::BindVertexBuffer {
+            slot,
+            buffer,
+            offset,
+            stride,
+        });
+        Ok(())
+    }
+
+    pub fn bind_index_buffer(
+        &mut self,
+        buffer: Option<BufferId>,
+        offset: u64,
+        format: IndexFormat,
+    ) {
+        self.commands.push(Command::BindIndexBuffer {
+            buffer,
+            offset,
+            format,
+        });
+    }
+
+    pub fn draw_indexed(
+        &mut self,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) -> Result<()> {
+        let pipeline = self
+            .pipeline
+            .ok_or(Error::InvalidArgument("draw without a bound pipeline"))?;
+        if index_count == 0 || instance_count == 0 {
+            return Err(Error::InvalidArgument(
+                "draw index and instance counts must be non-zero",
+            ));
+        }
+        self.commands.push(Command::DrawIndexed {
+            pipeline,
+            index_count,
+            instance_count,
+            first_index,
+            base_vertex,
+            first_instance,
+        });
+        Ok(())
+    }
+
+    pub fn set_primitive_topology(&mut self, topology: u32) -> Result<()> {
+        if topology == 0 {
+            return Err(Error::InvalidArgument("primitive topology is zero"));
+        }
+        self.commands
+            .push(Command::SetPrimitiveTopology { topology });
+        Ok(())
+    }
+
     pub fn barrier(&mut self, barrier: Barrier) {
         self.commands.push(Command::Barrier(barrier));
+    }
+
+    /// Discard all recorded commands and pipeline state (the
+    /// ID3D12GraphicsCommandList::Reset shape).
+    pub fn reset(&mut self) {
+        self.commands.clear();
+        self.pipeline = None;
     }
 
     /// Close the list and return its command stream.
     pub fn finish(self) -> Result<Vec<Command>> {
         Ok(self.commands)
+    }
+}
+
+/// Materialize the bytes of a full-target clear for `desc`. RGBA components
+/// are IEEE-754 f32 bit patterns (`[r, g, b, a]`).
+pub fn render_target_clear_bytes(desc: &TextureDesc, color: [u32; 4]) -> Vec<u8> {
+    let texels = desc.width as usize * desc.height as usize;
+    let r = f32::from_bits(color[0]);
+    let g = f32::from_bits(color[1]);
+    let b = f32::from_bits(color[2]);
+    let a = f32::from_bits(color[3]);
+    match desc.format {
+        TextureFormat::R8G8B8A8Unorm => {
+            let to_u8 = |v: f32| -> u8 {
+                if v.is_nan() {
+                    0
+                } else {
+                    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+            };
+            let px = [to_u8(r), to_u8(g), to_u8(b), to_u8(a)];
+            let mut out = Vec::with_capacity(texels * 4);
+            for _ in 0..texels {
+                out.extend_from_slice(&px);
+            }
+            out
+        }
+        TextureFormat::R32G32B32A32Float => {
+            let mut out = Vec::with_capacity(texels * 16);
+            for _ in 0..texels {
+                for v in [r, g, b, a] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        }
+        TextureFormat::D32Float => {
+            let mut out = Vec::with_capacity(texels * 4);
+            for _ in 0..texels {
+                out.extend_from_slice(&r.to_le_bytes());
+            }
+            out
+        }
     }
 }
 

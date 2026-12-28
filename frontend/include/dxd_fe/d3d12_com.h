@@ -2,8 +2,13 @@
  *
  * F0 compute spine: CreateComputePipelineState → CreateCommandAllocator/List
  * → SetPipelineState/Dispatch/Close → ExecuteCommandLists → Signal →
- * WaitUntilCompleted. Unimplemented surface returns E_NOTIMPL through
- * generated stubs (frontend/generated/d3d12_com_gen.inc, produced by
+ * WaitUntilCompleted.
+ * F1 graphics spine: CreateGraphicsPipelineState, RTV/DSV descriptors,
+ * OMSetRenderTargets, ClearRenderTargetView, vertex/index buffer views,
+ * primitive topology, DrawInstanced/DrawIndexedInstanced, viewport/scissor,
+ * graphics root signature + descriptor table, Reset. Unimplemented surface
+ * returns E_NOTIMPL through generated stubs
+ * (frontend/generated/d3d12_com_gen.inc, produced by
  * tools/gen_d3d12_com.py from the vendored Microsoft DirectX headers).
  *
  * Lifetime: child objects hold a non-owning dxd_device*; the device must
@@ -25,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
 #include <new>
 #include <unordered_map>
 #include <vector>
@@ -201,6 +207,69 @@ protected:
     DXD_STUBS_ID3D12DescriptorHeap
 };
 
+/* Resolve a 64-bit descriptor handle (CPU or GPU) to its heap entry. */
+inline const DescriptorHeap::Entry *lookup_descriptor(uint64_t ptr,
+                                                     uint32_t *out_index = nullptr,
+                                                     DescriptorHeap **out_heap = nullptr)
+{
+    const uint64_t base = ptr & ~static_cast<uint64_t>(0xFFFFFu);
+    auto it = descriptor_heap_registry().find(base);
+    if (it == descriptor_heap_registry().end() || it->second == nullptr) {
+        return nullptr;
+    }
+    DescriptorHeap *heap = it->second;
+    const uint64_t incr = heap->increment();
+    if (incr == 0 || (ptr - base) % incr != 0) {
+        return nullptr;
+    }
+    const uint32_t index = static_cast<uint32_t>((ptr - base) / incr);
+    if (out_index != nullptr) {
+        *out_index = index;
+    }
+    if (out_heap != nullptr) {
+        *out_heap = heap;
+    }
+    return heap->entry(index);
+}
+
+/* Frontend GPU-VA registry: D3D12 input-assembly views carry a GPU virtual
+ * address (BufferLocation), not a resource pointer, so resources register
+ * their dxd GPU address here when created and unregister on destruction. */
+struct GpuAddressEntry {
+    uint64_t handle;
+    bool is_buffer;
+    uint64_t size;
+};
+
+inline std::map<uint64_t, GpuAddressEntry> &gpu_address_registry()
+{
+    static std::map<uint64_t, GpuAddressEntry> registry;
+    return registry;
+}
+
+/* Resolve a GPU virtual address inside a registered buffer to its dxd buffer
+ * handle and byte offset (D3D12 view BufferLocation may include an offset). */
+inline bool resolve_gpu_buffer_address(uint64_t location, uint64_t &handle, uint64_t &offset)
+{
+    auto &registry = gpu_address_registry();
+    auto it = registry.upper_bound(location);
+    if (it == registry.begin()) {
+        return false;
+    }
+    --it;
+    const GpuAddressEntry &entry = it->second;
+    if (!entry.is_buffer) {
+        return false;
+    }
+    const uint64_t delta = location - it->first;
+    if (delta >= entry.size) {
+        return false;
+    }
+    handle = entry.handle;
+    offset = delta;
+    return true;
+}
+
 /* ---- Resource (F1a: buffer or texture over the dxd resource handles) ---- */
 
 class Resource final : public ID3D12Resource {
@@ -210,9 +279,30 @@ public:
     Resource(dxd_device *device, Kind kind, uint64_t handle, D3D12_RESOURCE_DESC desc)
         : device_(device), kind_(kind), handle_(handle), desc_(desc)
     {
+        const uint64_t va = gpu_va();
+        if (va != 0) {
+            const uint64_t size =
+                kind_ == kBuffer
+                    ? desc_.Width
+                    : desc_.Width * (desc_.Height ? desc_.Height : 1) *
+                          (desc_.Format == DXGI_FORMAT_R32G32B32A32_FLOAT
+                               ? 16
+                               : (desc_.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                                          desc_.Format == DXGI_FORMAT_D32_FLOAT
+                                      ? 4
+                                      : 0));
+            gpu_address_registry()[va] = GpuAddressEntry{handle_, kind_ == kBuffer, size};
+        }
     }
     ~Resource()
     {
+        const uint64_t va = gpu_va();
+        if (va != 0) {
+            auto it = gpu_address_registry().find(va);
+            if (it != gpu_address_registry().end() && it->second.handle == handle_) {
+                gpu_address_registry().erase(it);
+            }
+        }
         if (kind_ == kBuffer) {
             dxd_device_destroy_buffer(device_, handle_);
         } else {
@@ -225,6 +315,15 @@ public:
 public:
     uint64_t native() const { return handle_; }
     Kind kind() const { return kind_; }
+
+    uint64_t gpu_va() const
+    {
+        uint64_t va = 0;
+        const int32_t rc =
+            kind_ == kBuffer ? dxd_buffer_get_gpu_address(device_, handle_, &va)
+                             : dxd_texture_get_gpu_address(device_, handle_, &va);
+        return rc == DXD_OK ? va : 0;
+    }
 
     /* Mock semantics: one allocation per resource, so Map ignores the
      * subresource/read-range and maps the whole buffer. Textures have no
@@ -572,10 +671,12 @@ protected:
 
 class PipelineState final : public ID3D12PipelineState {
 public:
-    PipelineState(dxd_device *device, uint64_t layout, uint64_t shader, uint64_t pipeline,
-                  bool owns_layout, ID3D12RootSignature *root_signature)
-        : device_(device), layout_(layout), shader_(shader), pipeline_(pipeline),
-          owns_layout_(owns_layout), root_signature_(root_signature)
+    PipelineState(dxd_device *device, uint64_t layout, uint64_t vertex_shader,
+                  uint64_t pixel_shader, uint64_t pipeline, bool owns_layout,
+                  ID3D12RootSignature *root_signature)
+        : device_(device), layout_(layout), vertex_shader_(vertex_shader),
+          pixel_shader_(pixel_shader), pipeline_(pipeline), owns_layout_(owns_layout),
+          root_signature_(root_signature)
     {
         if (root_signature_ != nullptr) {
             root_signature_->AddRef();
@@ -587,7 +688,12 @@ public:
         if (owns_layout_) {
             dxd_device_destroy_descriptor_set_layout(device_, layout_);
         }
-        dxd_device_destroy_shader(device_, shader_);
+        if (vertex_shader_ != 0) {
+            dxd_device_destroy_shader(device_, vertex_shader_);
+        }
+        if (pixel_shader_ != 0) {
+            dxd_device_destroy_shader(device_, pixel_shader_);
+        }
         if (root_signature_ != nullptr) {
             root_signature_->Release();
         }
@@ -618,7 +724,8 @@ public:
 protected:
     dxd_device *device_;
     uint64_t layout_;
-    uint64_t shader_;
+    uint64_t vertex_shader_;
+    uint64_t pixel_shader_;
     uint64_t pipeline_;
     bool owns_layout_;
     ID3D12RootSignature *root_signature_;
@@ -636,12 +743,7 @@ public:
     }
     ~CommandList()
     {
-        for (uint64_t set : owned_sets_) {
-            dxd_device_destroy_descriptor_set(device_, set);
-        }
-        if (pso_ref_ != nullptr) {
-            pso_ref_->Release();
-        }
+        reset_state();
         dxd_cmdlist_destroy(list_);
     }
 
@@ -650,6 +752,51 @@ public:
 public:
     bool is_closed() const { return closed_; }
     dxd_command_list *native() const { return list_; }
+
+    /* Drops list-side GPU references and frontend state (shared by Reset and
+     * the destructor). Descriptor sets are created per root-table binding and
+     * owned by the list. */
+    void reset_state()
+    {
+        for (uint64_t set : owned_sets_) {
+            dxd_device_destroy_descriptor_set(device_, set);
+        }
+        owned_sets_.clear();
+        if (pso_ref_ != nullptr) {
+            pso_ref_->Release();
+            pso_ref_ = nullptr;
+        }
+        if (graphics_rs_ref_ != nullptr) {
+            graphics_rs_ref_->Release();
+            graphics_rs_ref_ = nullptr;
+        }
+        viewports_.clear();
+        scissor_rects_.clear();
+    }
+
+    RootSignature *pso_root_signature() const
+    {
+        if (pso_ref_ == nullptr) {
+            return nullptr;
+        }
+        auto *pso = static_cast<PipelineState *>(pso_ref_);
+        return pso->root_signature_impl();
+    }
+
+    RootSignature *graphics_root_signature() const
+    {
+        if (graphics_rs_ref_ != nullptr) {
+            ID3D12RootSignature *typed = nullptr;
+            if (FAILED(graphics_rs_ref_->QueryInterface(
+                    &IID_ID3D12RootSignature, reinterpret_cast<void **>(&typed)))) {
+                return nullptr;
+            }
+            auto *rs = static_cast<RootSignature *>(typed);
+            typed->Release();
+            return rs;
+        }
+        return pso_root_signature();
+    }
 
     void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState *pPipelineState) override
     {
@@ -683,40 +830,19 @@ public:
      * registry, collect the table's live descriptors into a dxd descriptor
      * set on the RS's per-table layout, and bind it. Malformed inputs are
      * ignored (the mock records nothing); D3D12 proper would fault the
-     * call. Sets live until this list is destroyed. */
-    void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT RootParameterIndex,
-                                                         D3D12_GPU_DESCRIPTOR_HANDLE BaseLocation)
-        override
+     * call. Sets live until this list is Reset or destroyed. */
+    void bind_root_descriptor_table(RootSignature *rs, UINT root_parameter_index,
+                                    D3D12_GPU_DESCRIPTOR_HANDLE base_location)
     {
-        if (pso_ref_ == nullptr) {
+        if (rs == nullptr || root_parameter_index >= rs->table_count()) {
             return;
         }
-        ID3D12RootSignature *typed_rs = nullptr;
-        if (FAILED(pso_ref_->QueryInterface(&IID_ID3D12RootSignature,
-                                            reinterpret_cast<void **>(&typed_rs)))) {
+        const RootSignature::Table &table = rs->tables()[root_parameter_index];
+        uint32_t start = 0;
+        DescriptorHeap *heap = nullptr;
+        if (lookup_descriptor(base_location.ptr, &start, &heap) == nullptr) {
             return;
         }
-        /* The PSO does not expose the RS through ID3D12PipelineState; reach
-         * it through the concrete type instead. */
-        auto *pso = static_cast<PipelineState *>(pso_ref_);
-        RootSignature *rs = pso->root_signature_impl();
-        typed_rs->Release();
-        if (rs == nullptr || RootParameterIndex >= rs->table_count()) {
-            return;
-        }
-        const RootSignature::Table &table = rs->tables()[RootParameterIndex];
-
-        const uint64_t base = BaseLocation.ptr & ~static_cast<uint64_t>(0xFFFFFu);
-        auto it = descriptor_heap_registry().find(base);
-        if (it == descriptor_heap_registry().end() || it->second == nullptr) {
-            return;
-        }
-        DescriptorHeap *heap = it->second;
-        const uint64_t incr = heap->increment();
-        if (incr == 0 || (BaseLocation.ptr - base) % incr != 0) {
-            return;
-        }
-        const uint32_t start = static_cast<uint32_t>((BaseLocation.ptr - base) / incr);
 
         std::vector<dxd_descriptor_binding> bindings;
         bindings.reserve(table.num_descriptors);
@@ -732,19 +858,224 @@ public:
             return;
         }
 
+        /* Pipelines are created against the root signature's combined layout,
+         * so every table's set is created against that same layout (the table's
+         * live bindings are a subset of its slots). */
         uint64_t set = 0;
-        if (dxd_device_create_descriptor_set(device_, rs->layout_for_table(RootParameterIndex),
-                                             bindings.data(), bindings.size(), &set) != DXD_OK) {
+        if (dxd_device_create_descriptor_set(device_, rs->combined_layout(), bindings.data(),
+                                             bindings.size(), &set) != DXD_OK) {
             return;
         }
         owned_sets_.push_back(set);
         dxd_cmdlist_bind_descriptor_set(list_, set);
     }
 
+    void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT RootParameterIndex,
+                                                         D3D12_GPU_DESCRIPTOR_HANDLE BaseLocation)
+        override
+    {
+        bind_root_descriptor_table(pso_root_signature(), RootParameterIndex, BaseLocation);
+    }
+
+    void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature *pRootSignature) override
+    {
+        if (graphics_rs_ref_ != nullptr) {
+            graphics_rs_ref_->Release();
+            graphics_rs_ref_ = nullptr;
+        }
+        if (pRootSignature != nullptr) {
+            pRootSignature->AddRef();
+            graphics_rs_ref_ = pRootSignature;
+        }
+    }
+
+    void STDMETHODCALLTYPE SetGraphicsRootDescriptorTable(
+        UINT RootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) override
+    {
+        bind_root_descriptor_table(graphics_root_signature(), RootParameterIndex, BaseDescriptor);
+    }
+
     HRESULT STDMETHODCALLTYPE Close() override
     {
         closed_ = true;
         return S_OK;
+    }
+
+    /* F1e reset: discard recorded commands and bindings; optionally start a
+     * new list with `p_initial_state` already bound (the D3D12 idiom). */
+    HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *p_allocator,
+                                    ID3D12PipelineState *p_initial_state) override
+    {
+        (void)p_allocator; /* allocator memory is backend-owned; no dxd handle */
+        if (p_allocator == nullptr) {
+            return E_INVALIDARG;
+        }
+        reset_state();
+        const int32_t rc = dxd_cmdlist_reset(list_);
+        if (rc != DXD_OK) {
+            return hresult_from_dxd(rc);
+        }
+        closed_ = false;
+        if (p_initial_state != nullptr) {
+            SetPipelineState(p_initial_state);
+        }
+        return S_OK;
+    }
+
+    /* Descriptor heaps resolve through the frontend heap registry, so the
+     * mock records nothing per heap; the call is accepted for API flow. */
+    void STDMETHODCALLTYPE SetDescriptorHeaps(UINT NumDescriptorHeaps,
+                                              ID3D12DescriptorHeap *const *ppDescriptorHeaps) override
+    {
+        (void)NumDescriptorHeaps;
+        (void)ppDescriptorHeaps;
+    }
+
+    /* F1e render-target binding: CPU descriptor handles -> heap entries ->
+     * texture handles. Depth-stencil binding is parsed but not yet submitted
+     * (no core depth command in this increment). */
+    void STDMETHODCALLTYPE OMSetRenderTargets(
+        UINT NumRenderTargetDescriptors, const D3D12_CPU_DESCRIPTOR_HANDLE *pRenderTargetDescriptors,
+        BOOL RTsSingleHandleToDescriptorRange,
+        const D3D12_CPU_DESCRIPTOR_HANDLE *pDepthStencilDescriptor) override
+    {
+        (void)pDepthStencilDescriptor;
+        std::vector<uint64_t> targets;
+        if (NumRenderTargetDescriptors > 0 && pRenderTargetDescriptors != nullptr) {
+            targets.reserve(NumRenderTargetDescriptors);
+            if (RTsSingleHandleToDescriptorRange) {
+                uint32_t start = 0;
+                DescriptorHeap *heap = nullptr;
+                if (lookup_descriptor(pRenderTargetDescriptors[0].ptr, &start, &heap) !=
+                    nullptr) {
+                    for (UINT i = 0; i < NumRenderTargetDescriptors; ++i) {
+                        const DescriptorHeap::Entry *entry = heap->entry(start + i);
+                        if (entry != nullptr && entry->in_use &&
+                            entry->kind == DXD_BINDING_TEXTURE) {
+                            targets.push_back(entry->resource);
+                        }
+                    }
+                }
+            } else {
+                for (UINT i = 0; i < NumRenderTargetDescriptors; ++i) {
+                    const DescriptorHeap::Entry *entry =
+                        lookup_descriptor(pRenderTargetDescriptors[i].ptr);
+                    if (entry != nullptr && entry->in_use && entry->kind == DXD_BINDING_TEXTURE) {
+                        targets.push_back(entry->resource);
+                    }
+                }
+            }
+        }
+        dxd_cmdlist_bind_render_targets(list_, targets.empty() ? nullptr : targets.data(),
+                                        targets.size());
+    }
+
+    /* Full-target clear subset; partial-rect lists clear the whole target. */
+    void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView,
+                                                 const FLOAT ColorRGBA[4], UINT NumRects,
+                                                 const D3D12_RECT *pRects) override
+    {
+        (void)NumRects;
+        (void)pRects;
+        if (ColorRGBA == nullptr) {
+            return;
+        }
+        const DescriptorHeap::Entry *entry = lookup_descriptor(RenderTargetView.ptr);
+        if (entry == nullptr || !entry->in_use || entry->kind != DXD_BINDING_TEXTURE) {
+            return;
+        }
+        const float color[4] = {ColorRGBA[0], ColorRGBA[1], ColorRGBA[2], ColorRGBA[3]};
+        dxd_cmdlist_clear_render_target(list_, entry->resource, color);
+    }
+
+    /* F1e input assembly: views carry GPU virtual addresses (BufferLocation);
+     * resolve them through the frontend GPU-VA registry. */
+    void STDMETHODCALLTYPE IASetVertexBuffers(UINT StartSlot, UINT NumViews,
+                                              const D3D12_VERTEX_BUFFER_VIEW *pViews) override
+    {
+        if (pViews == nullptr) {
+            return;
+        }
+        for (UINT i = 0; i < NumViews; ++i) {
+            const D3D12_VERTEX_BUFFER_VIEW &view = pViews[i];
+            const uint32_t slot = StartSlot + i;
+            if (view.BufferLocation == 0) {
+                dxd_cmdlist_bind_vertex_buffer(list_, slot, 0, 0, 0);
+                continue;
+            }
+            uint64_t handle = 0, offset = 0;
+            if (!resolve_gpu_buffer_address(view.BufferLocation, handle, offset)) {
+                continue;
+            }
+            dxd_cmdlist_bind_vertex_buffer(list_, slot, handle, offset, view.StrideInBytes);
+        }
+    }
+
+    void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) override
+    {
+        if (pView == nullptr) {
+            return;
+        }
+        if (pView->BufferLocation == 0) {
+            dxd_cmdlist_bind_index_buffer(list_, 0, 0, DXD_INDEX_FORMAT_U16);
+            return;
+        }
+        int32_t format = -1;
+        switch (pView->Format) {
+        case DXGI_FORMAT_R16_UINT:
+            format = DXD_INDEX_FORMAT_U16;
+            break;
+        case DXGI_FORMAT_R32_UINT:
+            format = DXD_INDEX_FORMAT_U32;
+            break;
+        default:
+            return; /* unsupported index format: ignore like other bad views */
+        }
+        uint64_t handle = 0, offset = 0;
+        if (!resolve_gpu_buffer_address(pView->BufferLocation, handle, offset)) {
+            return;
+        }
+        dxd_cmdlist_bind_index_buffer(list_, handle, offset, format);
+    }
+
+    void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology) override
+    {
+        dxd_cmdlist_set_primitive_topology(list_, static_cast<uint32_t>(PrimitiveTopology));
+    }
+
+    void STDMETHODCALLTYPE DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount,
+                                         UINT StartVertexLocation,
+                                         UINT StartInstanceLocation) override
+    {
+        dxd_cmdlist_draw(list_, VertexCountPerInstance, InstanceCount, StartVertexLocation,
+                         StartInstanceLocation);
+    }
+
+    void STDMETHODCALLTYPE DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount,
+                                                UINT StartIndexLocation, INT BaseVertexLocation,
+                                                UINT StartInstanceLocation) override
+    {
+        dxd_cmdlist_draw_indexed(list_, IndexCountPerInstance, InstanceCount, StartIndexLocation,
+                                 BaseVertexLocation, StartInstanceLocation);
+    }
+
+    void STDMETHODCALLTYPE RSSetViewports(UINT NumViewports,
+                                          const D3D12_VIEWPORT *pViewports) override
+    {
+        viewports_.clear();
+        if (NumViewports == 0 || pViewports == nullptr) {
+            return;
+        }
+        viewports_.assign(pViewports, pViewports + NumViewports);
+    }
+
+    void STDMETHODCALLTYPE RSSetScissorRects(UINT NumRects, const D3D12_RECT *pRects) override
+    {
+        scissor_rects_.clear();
+        if (NumRects == 0 || pRects == nullptr) {
+            return;
+        }
+        scissor_rects_.assign(pRects, pRects + NumRects);
     }
 
     /* Buffer-to-buffer copy. Non-buffer resources and null pointers are
@@ -947,7 +1278,10 @@ protected:
     dxd_command_list *list_;
     bool closed_ = false;
     ID3D12PipelineState *pso_ref_ = nullptr;
+    ID3D12RootSignature *graphics_rs_ref_ = nullptr;
     std::vector<uint64_t> owned_sets_;
+    std::vector<D3D12_VIEWPORT> viewports_;
+    std::vector<D3D12_RECT> scissor_rects_;
     static const IID kQis[];
     DXD_STUBS_ID3D12GraphicsCommandList
 };
@@ -1112,7 +1446,7 @@ public:
 
 protected:
     dxd_device *device_;
-    uint64_t next_heap_handle_base_ = 0x1000;
+    uint64_t next_heap_handle_base_ = 0x100000; /* 1 MiB-aligned handle space */
 
     HRESULT STDMETHODCALLTYPE CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC *,
                                                 REFIID riid, void **pp_queue) override
@@ -1161,6 +1495,22 @@ protected:
         return create_and_query(impl, riid, pp_list);
     }
 
+    /* Stage bytecode -> dxd shader handle. DXBC containers are detected by
+     * their fourcc; everything else is submitted as DXIL (SM6+). */
+    int32_t create_stage_shader(const void *bytecode, SIZE_T length, int32_t stage,
+                                uint64_t *out_shader)
+    {
+        if (bytecode == nullptr || length == 0) {
+            return DXD_ERR_INVALID_ARGUMENT;
+        }
+        int32_t source_kind = DXD_SHADER_DXIL;
+        if (length >= 4 && std::memcmp(bytecode, "DXBC", 4) == 0) {
+            source_kind = DXD_SHADER_DXBC;
+        }
+        return dxd_device_create_shader(device_, stage, source_kind, bytecode,
+                                        static_cast<size_t>(length), out_shader);
+    }
+
     HRESULT STDMETHODCALLTYPE CreateComputePipelineState(
         const D3D12_COMPUTE_PIPELINE_STATE_DESC *p_desc, REFIID riid,
         void **pp_pipeline_state) override
@@ -1169,9 +1519,8 @@ protected:
             return E_POINTER;
         }
         uint64_t shader = 0, layout = 0, pipeline = 0;
-        int32_t rc = dxd_device_create_shader(device_, DXD_STAGE_COMPUTE, DXD_SHADER_DXIL,
-                                              p_desc->CS.pShaderBytecode,
-                                              p_desc->CS.BytecodeLength, &shader);
+        int32_t rc = create_stage_shader(p_desc->CS.pShaderBytecode, p_desc->CS.BytecodeLength,
+                                         DXD_STAGE_COMPUTE, &shader);
         if (rc != DXD_OK) {
             return hresult_from_dxd(rc);
         }
@@ -1209,7 +1558,7 @@ protected:
             return hresult_from_dxd(rc);
         }
         auto *pso = new (std::nothrow)
-            PipelineState(device_, layout, shader, pipeline, owns_layout, rs);
+            PipelineState(device_, layout, shader, 0, pipeline, owns_layout, rs);
         if (pso == nullptr) {
             dxd_device_destroy_pipeline(device_, pipeline);
             if (owns_layout) {
@@ -1219,6 +1568,102 @@ protected:
             return E_OUTOFMEMORY;
         }
         return create_and_query(pso, riid, pp_pipeline_state);
+    }
+
+    /* F1e graphics PSO: vertex + optional pixel shader (empty pixel bytecode
+     * = vertex-only pipeline), root signature resolution mirrors compute,
+     * render-target/blend/raster/depth state is accepted but not yet lowered
+     * into the backend-neutral pipeline description. */
+    HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p_desc, REFIID riid,
+        void **pp_pipeline_state) override
+    {
+        if (p_desc == nullptr || pp_pipeline_state == nullptr) {
+            return E_POINTER;
+        }
+        uint64_t vs = 0, ps = 0, layout = 0, pipeline = 0;
+        int32_t rc = create_stage_shader(p_desc->VS.pShaderBytecode, p_desc->VS.BytecodeLength,
+                                         DXD_STAGE_VERTEX, &vs);
+        if (rc != DXD_OK) {
+            return hresult_from_dxd(rc);
+        }
+        if (p_desc->PS.pShaderBytecode != nullptr && p_desc->PS.BytecodeLength != 0) {
+            rc = create_stage_shader(p_desc->PS.pShaderBytecode, p_desc->PS.BytecodeLength,
+                                     DXD_STAGE_PIXEL, &ps);
+            if (rc != DXD_OK) {
+                dxd_device_destroy_shader(device_, vs);
+                return hresult_from_dxd(rc);
+            }
+        }
+
+        bool owns_layout = true;
+        ID3D12RootSignature *rs = p_desc->pRootSignature;
+        if (rs != nullptr) {
+            ID3D12RootSignature *typed = nullptr;
+            if (FAILED(rs->QueryInterface(&IID_ID3D12RootSignature,
+                                          reinterpret_cast<void **>(&typed)))) {
+                dxd_device_destroy_shader(device_, vs);
+                if (ps != 0) {
+                    dxd_device_destroy_shader(device_, ps);
+                }
+                return E_INVALIDARG;
+            }
+            auto *rs_impl = static_cast<RootSignature *>(typed);
+            layout = rs_impl->combined_layout();
+            typed->Release();
+            owns_layout = false;
+        } else {
+            rc = dxd_device_create_descriptor_set_layout(device_, nullptr, 0, &layout);
+            if (rc != DXD_OK) {
+                dxd_device_destroy_shader(device_, vs);
+                if (ps != 0) {
+                    dxd_device_destroy_shader(device_, ps);
+                }
+                return hresult_from_dxd(rc);
+            }
+        }
+
+        rc = dxd_device_create_graphics_pipeline(device_, layout, vs, ps, &pipeline);
+        if (rc != DXD_OK) {
+            if (owns_layout) {
+                dxd_device_destroy_descriptor_set_layout(device_, layout);
+            }
+            dxd_device_destroy_shader(device_, vs);
+            if (ps != 0) {
+                dxd_device_destroy_shader(device_, ps);
+            }
+            return hresult_from_dxd(rc);
+        }
+        auto *pso = new (std::nothrow)
+            PipelineState(device_, layout, vs, ps, pipeline, owns_layout, rs);
+        if (pso == nullptr) {
+            dxd_device_destroy_pipeline(device_, pipeline);
+            if (owns_layout) {
+                dxd_device_destroy_descriptor_set_layout(device_, layout);
+            }
+            dxd_device_destroy_shader(device_, vs);
+            if (ps != 0) {
+                dxd_device_destroy_shader(device_, ps);
+            }
+            return E_OUTOFMEMORY;
+        }
+        return create_and_query(pso, riid, pp_pipeline_state);
+    }
+
+    /* F1e views: heap entries carry resource handle + binding kind (the mock
+     * has no format metadata). RTV/DSV resolve like SRV/UAV descriptors. */
+    void STDMETHODCALLTYPE CreateRenderTargetView(
+        ID3D12Resource *p_resource, const D3D12_RENDER_TARGET_VIEW_DESC *,
+        D3D12_CPU_DESCRIPTOR_HANDLE dest) override
+    {
+        write_heap_descriptor(dest, p_resource, /*unordered_access=*/false);
+    }
+
+    void STDMETHODCALLTYPE CreateDepthStencilView(
+        ID3D12Resource *p_resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *,
+        D3D12_CPU_DESCRIPTOR_HANDLE dest) override
+    {
+        write_heap_descriptor(dest, p_resource, /*unordered_access=*/false);
     }
 
     /* Mock descriptor writes: resolve the destination handle through the

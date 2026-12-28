@@ -195,3 +195,45 @@ real backend implements it.
    End-to-end: buffer → SRV → RS → PSO(RS) → bind → Dispatch → execute →
    fence wait. Next (F1d): real root-signature blob parsing, graphics spine
    (DrawInstanced + swapchain) once a real backend lands.
+8. ✅ F1d root-signature blob parsing (008c2ea): real RTS0/RTS1 blobs parse
+   (serialized-version, parameter tables, descriptor ranges), alongside the
+   mock 'SXRD' format.
+9. ✅ F1e graphics spine + ABI v3.3 (additive, ABI version stays 3):
+   - dxd-core commands: `BindRenderTargets`, `ClearRenderTargetView`
+     (f32 bits kept as u32 so `Command` stays `Eq`), `BindVertexBuffer`,
+     `BindIndexBuffer` (+ `IndexFormat::{U16,U32}`), `DrawIndexed`,
+     `SetPrimitiveTopology`, `CommandList::reset`, and the shared
+     `render_target_clear_bytes` (RGBA8 clamp/round, RGBA32F, D32F).
+   - ABI v3.3: `dxd_cmdlist_bind_render_targets`, `_clear_render_target`,
+     `_bind_vertex_buffer`, `_bind_index_buffer`, `_set_primitive_topology`,
+     `_draw_indexed`, `_reset`.
+   - Validation in both mock and AGX: render targets need `render_target`
+     usage; vertex/index offsets and strides are range-checked; indexed draw
+     requires a bound index buffer and a graphics pipeline; bound descriptor
+     sets must use the PSO's combined layout. AGX materializes clears into
+     the BO mapping (so readback is exact); draws are validation-only.
+   - COM: `CreateGraphicsPipelineState` (VS + optional PS, DXBC/DXIL by
+     fourcc, RS combined layout or owned empty layout), `CreateRenderTargetView`
+     / `CreateDepthStencilView`, `SetGraphicsRootSignature` +
+     `SetGraphicsRootDescriptorTable` (shared binder now against the RS
+     combined layout), `OMSetRenderTargets` (incl. single-handle range),
+     `ClearRenderTargetView`, `IASetVertexBuffers` (GPU-VA registry with
+     offset + size bounds), `IASetIndexBuffer` (R16/R32_UINT),
+     `IASetPrimitiveTopology`, `DrawInstanced`, `DrawIndexedInstanced`,
+     `RSSetViewports`/`RSSetScissorRects` (stored), `SetDescriptorHeaps`,
+     `Reset` (drops list-owned sets/refs, resets the native list, applies the
+     initial PSO). Descriptor heap handle bases are now 1 MiB aligned so the
+     registry decode works for RTV/DSV as well as SRV/UAV.
+   - End-to-end test (`test_d3d12_com.cpp`, mock + AGX): 4x4 RGBA8 RT →
+     RTV heap → committed VB/IB + Map writes → graphics PSO with real RS →
+     viewport/scissor → OMSetRenderTargets → ClearRenderTargetView
+     (0.25, 0.5, 0.75, 1 → 64/128/191/255) → IA views/topology → graphics
+     root table → DrawIndexedInstanced + DrawInstanced → Close/execute/fence
+     wait → staging readback exact; Reset + red clear + DrawInstanced →
+     readback exact; indexed draw without an index buffer fails submission
+     without advancing the timeline. Rust core adds clear-bytes coverage for
+     RGBA8/RGBA32F/D32F, validation failures, and Reset.
+   Next real triangle: backend lowering — AGX render pipeline/VDM pass and
+   shader injection (see `backends/agx/NOTES-macos27-G18.md`), and a
+   `Backend` implementation over the Linux vendor layer (dxd-linux has
+   packet builders only; `NvidiaM1l` returns Unsupported).

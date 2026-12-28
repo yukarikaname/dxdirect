@@ -40,6 +40,88 @@ static const unsigned char kFakeCS[] = {0xd6, 0xa3, 0xf8, 0x5c, 0x01, 0x00, 0x00
         }                                                                           \
     } while (0)
 
+static HRESULT make_buffer_resource(ID3D12Device *device, UINT64 width,
+                                     ID3D12Resource **out)
+{
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = width;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.Format = DXGI_FORMAT_UNKNOWN;
+    bd.SampleDesc.Count = 1;
+    return device->CreateCommittedResource(nullptr, D3D12_HEAP_FLAG_NONE, &bd,
+                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                           &IID_ID3D12Resource, reinterpret_cast<void **>(out));
+}
+
+/* Copy the 4x4 render target into the staging buffer, submit, wait, and
+ * verify every texel equals `expected`. Returns 0 on success. */
+static int read_rt_check(ID3D12Device *device, ID3D12CommandQueue *queue,
+                         CommandQueue *queue_impl, ID3D12Fence *fence, ID3D12Resource *rt,
+                         ID3D12Resource *rb, const uint8_t expected[4], const char *what)
+{
+    ID3D12CommandAllocator *rb_alloc = nullptr;
+    CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY,
+                                            &IID_ID3D12CommandAllocator,
+                                            reinterpret_cast<void **>(&rb_alloc)));
+    CHECK_HR(rb_alloc->Reset());
+    ID3D12GraphicsCommandList *rb_list = nullptr;
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, rb_alloc, nullptr,
+                                       &IID_ID3D12GraphicsCommandList,
+                                       reinterpret_cast<void **>(&rb_list)));
+    D3D12_TEXTURE_COPY_LOCATION rt_loc{};
+    rt_loc.pResource = rt;
+    rt_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    rt_loc.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION buf_loc{};
+    buf_loc.pResource = rb;
+    buf_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    buf_loc.PlacedFootprint.Offset = 0;
+    buf_loc.PlacedFootprint.Footprint.Width = 4;
+    buf_loc.PlacedFootprint.Footprint.Height = 4;
+    buf_loc.PlacedFootprint.Footprint.Depth = 1;
+    buf_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rb_list->CopyTextureRegion(&buf_loc, 0, 0, 0, &rt_loc, nullptr);
+    CHECK_HR(rb_list->Close());
+    ID3D12CommandList *rb_cl = nullptr;
+    CHECK_HR(rb_list->QueryInterface(&IID_ID3D12CommandList,
+                                     reinterpret_cast<void **>(&rb_cl)));
+    queue->ExecuteCommandLists(1, &rb_cl);
+    if (queue_impl->last_hresult() != S_OK) {
+        std::fprintf(stderr, "FAIL %s: readback execute failed (0x%08lX)\n", what,
+                     static_cast<unsigned long>(queue_impl->last_hresult()));
+        return 1;
+    }
+    const uint64_t submitted_rb = queue_impl->last_value();
+    rb_cl->Release();
+    CHECK_HR(queue->Signal(fence, submitted_rb));
+    {
+        auto *f = static_cast<Fence *>(fence);
+        CHECK_HR(f->WaitUntilCompleted());
+    }
+    void *map = nullptr;
+    CHECK_HR(rb->Map(0, nullptr, &map));
+    const uint8_t *bytes = static_cast<const uint8_t *>(map);
+    int bad = 0;
+    for (int i = 0; i < 16; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            if (bytes[i * 4 + c] != expected[c]) {
+                if (bad == 0) {
+                    std::fprintf(stderr, "FAIL %s texel %d channel %d: got %u want %u\n", what,
+                                 i, c, bytes[i * 4 + c], expected[c]);
+                }
+                ++bad;
+            }
+        }
+    }
+    rb->Unmap(0, nullptr);
+    rb_list->Release();
+    rb_alloc->Release();
+    return bad == 0 ? 0 : 1;
+}
+
 int main()
 {
     /* ---- device (select_backend_kind: mock, or the real GPU with
@@ -591,6 +673,204 @@ int main()
     CHECK_HR(orphan_list->Close());
     orphan_list->Release();
 
+    /* ---- F1e: graphics spine — render target, clear, IA views, indexed draw,
+     * graphics root table, execute, readback, and Reset re-recording. Runs on
+     * both backends: the clear is materialized into the texture storage
+     * (host-side on AGX BO-backed textures, in the mock texture bytes). ---- */
+    {
+        static const unsigned char kFakeVS[] = {0x44, 0x58, 0x42, 0x43, 0x01,
+                                                0x00, 0x00, 0x00};
+        static const unsigned char kFakePS[] = {0x44, 0x58, 0x42, 0x43, 0x02,
+                                                0x00, 0x00, 0x00};
+
+        D3D12_RESOURCE_DESC tdesc{};
+        tdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        tdesc.Width = 4;
+        tdesc.Height = 4;
+        tdesc.DepthOrArraySize = 1;
+        tdesc.MipLevels = 1;
+        tdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        tdesc.SampleDesc.Count = 1;
+        tdesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ID3D12Resource *rt = nullptr;
+        CHECK_HR(device->CreateCommittedResource(
+            nullptr, D3D12_HEAP_FLAG_NONE, &tdesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+            &IID_ID3D12Resource, reinterpret_cast<void **>(&rt)));
+
+        D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc{};
+        rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtv_heap_desc.NumDescriptors = 4;
+        ID3D12DescriptorHeap *rtv_heap = nullptr;
+        CHECK_HR(device->CreateDescriptorHeap(&rtv_heap_desc, &IID_ID3D12DescriptorHeap,
+                                              reinterpret_cast<void **>(&rtv_heap)));
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv0 =
+            rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        device->CreateRenderTargetView(rt, nullptr, rtv0);
+
+        ID3D12Resource *vb = nullptr;
+        ID3D12Resource *ib = nullptr;
+        ID3D12Resource *rb = nullptr;
+        CHECK_HR(make_buffer_resource(device, 36, &vb));
+        CHECK_HR(make_buffer_resource(device, 8, &ib));
+        CHECK_HR(make_buffer_resource(device, 64, &rb));
+
+        const float verts[9] = {-0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.0f, 0.5f, 0.0f};
+        const uint16_t idx[4] = {0, 1, 2, 0};
+        void *m = nullptr;
+        CHECK_HR(vb->Map(0, nullptr, &m));
+        memcpy(m, verts, sizeof(verts));
+        vb->Unmap(0, nullptr);
+        CHECK_HR(ib->Map(0, nullptr, &m));
+        memcpy(m, idx, sizeof(idx));
+        ib->Unmap(0, nullptr);
+
+        /* Graphics PSO with the real root signature (empty layout path is
+         * exercised by the vertex-only PSO below). */
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC gdesc{};
+        gdesc.pRootSignature = root_sig;
+        gdesc.VS.pShaderBytecode = kFakeVS;
+        gdesc.VS.BytecodeLength = sizeof(kFakeVS);
+        gdesc.PS.pShaderBytecode = kFakePS;
+        gdesc.PS.BytecodeLength = sizeof(kFakePS);
+        gdesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        gdesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        gdesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        gdesc.SampleMask = UINT_MAX;
+        gdesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        gdesc.NumRenderTargets = 1;
+        gdesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        gdesc.SampleDesc.Count = 1;
+        ID3D12PipelineState *pso_gfx = nullptr;
+        CHECK_HR(device->CreateGraphicsPipelineState(
+            &gdesc, &IID_ID3D12PipelineState, reinterpret_cast<void **>(&pso_gfx)));
+        CHECK_TRUE(pso_gfx != nullptr);
+
+        /* Vertex-only graphics PSO (no pixel shader, no root signature). */
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC gdesc_vs = gdesc;
+        gdesc_vs.pRootSignature = nullptr;
+        gdesc_vs.PS = D3D12_SHADER_BYTECODE{};
+        ID3D12PipelineState *pso_gfx_vs = nullptr;
+        CHECK_HR(device->CreateGraphicsPipelineState(
+            &gdesc_vs, &IID_ID3D12PipelineState, reinterpret_cast<void **>(&pso_gfx_vs)));
+        CHECK_TRUE(pso_gfx_vs != nullptr);
+
+        ID3D12CommandAllocator *gfx_alloc = nullptr;
+        CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                &IID_ID3D12CommandAllocator,
+                                                reinterpret_cast<void **>(&gfx_alloc)));
+        CHECK_HR(gfx_alloc->Reset());
+        ID3D12GraphicsCommandList *gfx_list = nullptr;
+        CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gfx_alloc, nullptr,
+                                           &IID_ID3D12GraphicsCommandList,
+                                           reinterpret_cast<void **>(&gfx_list)));
+
+        gfx_list->SetDescriptorHeaps(1, &rtv_heap);
+        gfx_list->SetGraphicsRootSignature(root_sig);
+        D3D12_VIEWPORT vp{};
+        vp.Width = 4.0f;
+        vp.Height = 4.0f;
+        vp.MaxDepth = 1.0f;
+        gfx_list->RSSetViewports(1, &vp);
+        D3D12_RECT sc{0, 0, 4, 4};
+        gfx_list->RSSetScissorRects(1, &sc);
+        gfx_list->OMSetRenderTargets(1, &rtv0, 0, nullptr);
+        const FLOAT clear_rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        gfx_list->ClearRenderTargetView(rtv0, clear_rgba, 0, nullptr);
+        gfx_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_VERTEX_BUFFER_VIEW vbv{};
+        vbv.BufferLocation = vb->GetGPUVirtualAddress();
+        vbv.SizeInBytes = 36;
+        vbv.StrideInBytes = 12;
+        gfx_list->IASetVertexBuffers(0, 1, &vbv);
+        D3D12_INDEX_BUFFER_VIEW ibv{};
+        ibv.BufferLocation = ib->GetGPUVirtualAddress();
+        ibv.SizeInBytes = 6;
+        ibv.Format = DXGI_FORMAT_R16_UINT;
+        gfx_list->IASetIndexBuffer(&ibv);
+        gfx_list->SetGraphicsRootDescriptorTable(0, srv_gpu);
+        gfx_list->SetPipelineState(pso_gfx);
+        gfx_list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+        gfx_list->DrawInstanced(3, 1, 0, 0);
+        CHECK_HR(gfx_list->Close());
+
+        const uint64_t before_gfx = queue_impl->last_value();
+        ID3D12CommandList *gfx_cl = nullptr;
+        CHECK_HR(gfx_list->QueryInterface(&IID_ID3D12CommandList,
+                                          reinterpret_cast<void **>(&gfx_cl)));
+        queue->ExecuteCommandLists(1, &gfx_cl);
+        CHECK_TRUE(queue_impl->last_hresult() == S_OK);
+        const uint64_t submitted_gfx = queue_impl->last_value();
+        CHECK_TRUE(submitted_gfx > before_gfx);
+        gfx_cl->Release();
+        CHECK_HR(queue->Signal(fence, submitted_gfx));
+        {
+            auto *fence7 = static_cast<Fence *>(fence);
+            CHECK_HR(fence7->WaitUntilCompleted());
+        }
+        CHECK_TRUE(fence->GetCompletedValue() == submitted_gfx);
+
+        /* Read back the cleared render target through a staging copy. */
+        const uint8_t expected_clear[4] = {64, 128, 191, 255};
+        CHECK_TRUE(read_rt_check(device, queue, queue_impl, fence, rt, rb, expected_clear,
+                                 "gfx clear") == 0);
+
+        /* Reset the list, re-record with a different clear and DrawInstanced
+         * only (no index buffer needed), execute, and verify. */
+        CHECK_HR(gfx_list->Reset(gfx_alloc, nullptr));
+        gfx_list->SetPipelineState(pso_gfx);
+        gfx_list->OMSetRenderTargets(1, &rtv0, 0, nullptr);
+        const FLOAT clear_red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        gfx_list->ClearRenderTargetView(rtv0, clear_red, 0, nullptr);
+        gfx_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        gfx_list->IASetVertexBuffers(0, 1, &vbv);
+        gfx_list->DrawInstanced(3, 1, 0, 0);
+        CHECK_HR(gfx_list->Close());
+        CHECK_HR(gfx_list->QueryInterface(&IID_ID3D12CommandList,
+                                          reinterpret_cast<void **>(&gfx_cl)));
+        queue->ExecuteCommandLists(1, &gfx_cl);
+        CHECK_TRUE(queue_impl->last_hresult() == S_OK);
+        const uint64_t submitted_reset = queue_impl->last_value();
+        CHECK_TRUE(submitted_reset > submitted_gfx);
+        gfx_cl->Release();
+        CHECK_HR(queue->Signal(fence, submitted_reset));
+        {
+            auto *fence8 = static_cast<Fence *>(fence);
+            CHECK_HR(fence8->WaitUntilCompleted());
+        }
+        const uint8_t expected_red[4] = {255, 0, 0, 255};
+        CHECK_TRUE(read_rt_check(device, queue, queue_impl, fence, rt, rb, expected_red,
+                                 "gfx reset clear") == 0);
+
+        /* Validation at submit: indexed draw without an index buffer fails
+         * the submission (last_hresult is not S_OK, timeline unchanged). */
+        ID3D12GraphicsCommandList *bad_list = nullptr;
+        CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gfx_alloc, nullptr,
+                                           &IID_ID3D12GraphicsCommandList,
+                                           reinterpret_cast<void **>(&bad_list)));
+        bad_list->SetPipelineState(pso_gfx_vs);
+        bad_list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+        CHECK_HR(bad_list->Close());
+        ID3D12CommandList *bad_cl = nullptr;
+        CHECK_HR(bad_list->QueryInterface(&IID_ID3D12CommandList,
+                                          reinterpret_cast<void **>(&bad_cl)));
+        const uint64_t before_bad = queue_impl->last_value();
+        queue->ExecuteCommandLists(1, &bad_cl);
+        CHECK_TRUE(queue_impl->last_hresult() != S_OK);
+        CHECK_TRUE(queue_impl->last_value() == before_bad);
+        bad_cl->Release();
+        bad_list->Release();
+
+        gfx_list->Release();
+        gfx_alloc->Release();
+        pso_gfx_vs->Release();
+        pso_gfx->Release();
+        rt->Release();
+        vb->Release();
+        ib->Release();
+        rb->Release();
+        rtv_heap->Release();
+    }
+
     /* ---- refcount / QI discipline ---- */
     CHECK_TRUE(fence->AddRef() == 2); /* creator + test each hold one reference */
     fence->Release();
@@ -615,15 +895,6 @@ int main()
                E_INVALIDARG);
     CHECK_TRUE(rs_rejected == nullptr);
 
-    /* CreateGraphicsPipelineState is still a generated stub: E_NOTIMPL,
-     * no crash. */
-    ID3D12PipelineState *graphics_pso = nullptr;
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_desc{};
-    CHECK_TRUE(device->CreateGraphicsPipelineState(&graphics_desc, &IID_ID3D12PipelineState,
-                                                   reinterpret_cast<void **>(&graphics_pso)) ==
-               E_NOTIMPL);
-    CHECK_TRUE(graphics_pso == nullptr);
-
     /* ---- teardown (Release drops the last references) ---- */
     bind_list->Release();
     pso_rs->Release();
@@ -643,7 +914,7 @@ int main()
     queue->Release();
     device->Release();
 
-    std::printf("d3d12 COM F0 end-to-end (%s): OK (fence value %llu)\n",
+    std::printf("d3d12 COM F0-F1e end-to-end (%s): OK (fence value %llu)\n",
                 select_backend_kind() == DXD_BACKEND_AGX ? "agx-gpu" : "mock",
                 static_cast<unsigned long long>(submitted));
     return 0;

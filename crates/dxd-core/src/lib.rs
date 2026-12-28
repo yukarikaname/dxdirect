@@ -21,7 +21,7 @@ pub use backend::{
     FenceSignal, FenceWait, PipelineDesc, PipelineId, PipelineKind, ShaderId, ShaderSource,
     ShaderStage, Submission, TextureDesc, TextureFormat, TextureId, TextureUsage,
 };
-pub use command::{Barrier, Command, CommandList};
+pub use command::{Barrier, Command, CommandList, IndexFormat, render_target_clear_bytes};
 pub use device::{Device, Fence, Queue};
 pub use mock::MockBackend;
 

@@ -82,6 +82,11 @@ typedef enum dxd_binding_kind {
   DXD_BINDING_TEXTURE = 1,
 } dxd_binding_kind;
 
+typedef enum dxd_index_format {
+  DXD_INDEX_FORMAT_U16 = 0,
+  DXD_INDEX_FORMAT_U32 = 1,
+} dxd_index_format;
+
 /* One slot of a descriptor set layout (a D3D12 descriptor table / root
  * descriptor range, or a Vulkan descriptor binding). */
 typedef struct dxd_descriptor_slot {
@@ -187,6 +192,26 @@ int32_t dxd_cmdlist_bind_descriptor_set(dxd_command_list *list, uint64_t set);
 int32_t dxd_cmdlist_dispatch(dxd_command_list *list, uint32_t x, uint32_t y, uint32_t z);
 int32_t dxd_cmdlist_draw(dxd_command_list *list, uint32_t vertex_count, uint32_t instance_count,
                          uint32_t first_vertex, uint32_t first_instance);
+
+/* Graphics command stream (ABI v3.3): render targets, clears, input assembly,
+ * indexed draws, primitive topology and list reset. `targets` may be NULL
+ * when count is 0 (unbind all render targets). `color` points to four FLOAT
+ * components (RGBA). A `buffer` of 0 in the vertex/index bind functions
+ * unbinds the slot. */
+int32_t dxd_cmdlist_bind_render_targets(dxd_command_list *list, const uint64_t *targets,
+                                        size_t count);
+int32_t dxd_cmdlist_clear_render_target(dxd_command_list *list, uint64_t target,
+                                        const float color[4]);
+int32_t dxd_cmdlist_bind_vertex_buffer(dxd_command_list *list, uint32_t slot, uint64_t buffer,
+                                       uint64_t offset, uint32_t stride);
+int32_t dxd_cmdlist_bind_index_buffer(dxd_command_list *list, uint64_t buffer, uint64_t offset,
+                                      int32_t format);
+int32_t dxd_cmdlist_set_primitive_topology(dxd_command_list *list, uint32_t topology);
+int32_t dxd_cmdlist_draw_indexed(dxd_command_list *list, uint32_t index_count,
+                                 uint32_t instance_count, uint32_t first_index,
+                                 int32_t base_vertex, uint32_t first_instance);
+int32_t dxd_cmdlist_reset(dxd_command_list *list);
+
 int32_t dxd_cmdlist_barrier_all(dxd_command_list *list);
 
 /* Queue submission. The queue owns a monotonic timeline fence starting at 0.

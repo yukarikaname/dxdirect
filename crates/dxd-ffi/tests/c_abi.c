@@ -320,6 +320,88 @@ int main(void) {
     dxd_fence_destroy(NULL);
   }
 
+  /* Graphics command stream: render-target clear, input assembly, indexed
+   * draw, primitive topology, reset. */
+  {
+    uint64_t rt = 0, rb = 0;
+    const uint32_t rt_usage =
+        DXD_TEXTURE_USAGE_COPY_SRC | DXD_TEXTURE_USAGE_COPY_DST |
+        DXD_TEXTURE_USAGE_SHADER_READ | DXD_TEXTURE_USAGE_RENDER_TARGET;
+    CHECK(dxd_device_create_texture(device, 2, 2, DXD_FORMAT_R8G8B8A8_UNORM,
+                                    rt_usage, &rt) == DXD_OK);
+    CHECK(dxd_device_create_buffer(device, 16, host_usage, &rb) == DXD_OK);
+
+    dxd_command_list *glist = NULL;
+    CHECK(dxd_cmdlist_create(&glist) == DXD_OK);
+    CHECK(dxd_cmdlist_bind_render_targets(glist, &rt, 1) == DXD_OK);
+    const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    CHECK(dxd_cmdlist_clear_render_target(glist, rt, red) == DXD_OK);
+    CHECK(dxd_cmdlist_set_primitive_topology(glist, 4) == DXD_OK);
+    CHECK(dxd_cmdlist_bind_vertex_buffer(glist, 0, src, 0, 4) == DXD_OK);
+    CHECK(dxd_cmdlist_bind_index_buffer(glist, src, 0, DXD_INDEX_FORMAT_U16) ==
+          DXD_OK);
+    CHECK(dxd_cmdlist_set_pipeline(glist, gpipeline) == DXD_OK);
+    CHECK(dxd_cmdlist_draw_indexed(glist, 3, 1, 0, 0, 0) == DXD_OK);
+    CHECK(dxd_cmdlist_copy_texture_to_buffer(glist, rt, rb, 0) == DXD_OK);
+    uint64_t gvalue = 0;
+    CHECK(dxd_device_submit(device, glist, &gvalue) == DXD_OK);
+    CHECK(gvalue > 0);
+    uint8_t px[16] = {0};
+    CHECK(dxd_device_read_buffer(device, rb, 0, px, 16) == DXD_OK);
+    for (int i = 0; i < 4; ++i) {
+      CHECK(px[i * 4 + 0] == 255 && px[i * 4 + 1] == 0 &&
+            px[i * 4 + 2] == 0 && px[i * 4 + 3] == 255);
+    }
+
+    /* Reset discards the previous recording; clear green + DrawInstanced. */
+    CHECK(dxd_cmdlist_reset(glist) == DXD_OK);
+    CHECK(dxd_cmdlist_bind_render_targets(glist, &rt, 1) == DXD_OK);
+    const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    CHECK(dxd_cmdlist_clear_render_target(glist, rt, green) == DXD_OK);
+    CHECK(dxd_cmdlist_set_pipeline(glist, gpipeline) == DXD_OK);
+    CHECK(dxd_cmdlist_draw(glist, 3, 1, 0, 0) == DXD_OK);
+    CHECK(dxd_cmdlist_copy_texture_to_buffer(glist, rt, rb, 0) == DXD_OK);
+    CHECK(dxd_device_submit(device, glist, &gvalue) == DXD_OK);
+    CHECK(dxd_device_read_buffer(device, rb, 0, px, 16) == DXD_OK);
+    for (int i = 0; i < 4; ++i) {
+      CHECK(px[i * 4 + 0] == 0 && px[i * 4 + 1] == 255 &&
+            px[i * 4 + 2] == 0 && px[i * 4 + 3] == 255);
+    }
+
+    /* Argument validation. */
+    CHECK(dxd_cmdlist_bind_vertex_buffer(glist, 0, src, 0, 0) ==
+          DXD_ERR_INVALID_ARGUMENT);
+    CHECK(dxd_cmdlist_bind_vertex_buffer(glist, 32, src, 0, 4) ==
+          DXD_ERR_INVALID_ARGUMENT);
+    CHECK(dxd_cmdlist_set_primitive_topology(glist, 0) ==
+          DXD_ERR_INVALID_ARGUMENT);
+    CHECK(dxd_cmdlist_bind_render_targets(glist, NULL, 1) ==
+          DXD_ERR_INVALID_ARGUMENT);
+    CHECK(dxd_cmdlist_clear_render_target(glist, rt, NULL) ==
+          DXD_ERR_INVALID_ARGUMENT);
+    CHECK(dxd_cmdlist_bind_index_buffer(glist, src, 0, 99) ==
+          DXD_ERR_INVALID_ARGUMENT);
+
+    /* Submit-time validation: indexed draw without an index buffer. */
+    CHECK(dxd_cmdlist_reset(glist) == DXD_OK);
+    CHECK(dxd_cmdlist_set_pipeline(glist, gpipeline) == DXD_OK);
+    CHECK(dxd_cmdlist_draw_indexed(glist, 3, 1, 0, 0, 0) == DXD_OK);
+    CHECK(dxd_device_submit(device, glist, &gvalue) == DXD_ERR_INVALID_ARGUMENT);
+    CHECK(strstr(dxd_last_error(), "index buffer") != NULL);
+
+    /* A texture without render_target usage cannot be bound or cleared. */
+    CHECK(dxd_cmdlist_reset(glist) == DXD_OK);
+    CHECK(dxd_cmdlist_bind_render_targets(glist, &tex, 1) == DXD_OK);
+    CHECK(dxd_device_submit(device, glist, &gvalue) == DXD_ERR_INVALID_ARGUMENT);
+    CHECK(dxd_cmdlist_reset(glist) == DXD_OK);
+    CHECK(dxd_cmdlist_clear_render_target(glist, tex, red) == DXD_OK);
+    CHECK(dxd_device_submit(device, glist, &gvalue) == DXD_ERR_INVALID_ARGUMENT);
+
+    dxd_cmdlist_destroy(glist);
+    dxd_device_destroy_buffer(device, rb);
+    dxd_device_destroy_texture(device, rt);
+  }
+
   dxd_cmdlist_destroy(desclist);
   dxd_cmdlist_destroy(ok_list);
   dxd_device_destroy_buffer(device, src);

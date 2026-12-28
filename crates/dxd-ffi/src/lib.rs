@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use dxd_core::{
     Backend, BackendKind, BindingKind, BufferDesc, BufferUsage, CommandList, DescriptorBinding,
-    DescriptorSetLayout, DescriptorSlot, Device, Error, Fence, MockBackend, PipelineDesc,
-    PipelineKind, ShaderSource, ShaderStage, TextureDesc, TextureFormat, TextureUsage,
+    DescriptorSetLayout, DescriptorSlot, Device, Error, Fence, IndexFormat, MockBackend,
+    PipelineDesc, PipelineKind, ShaderSource, ShaderStage, TextureDesc, TextureFormat,
+    TextureUsage,
 };
 
 /// C mirror of `dxd_descriptor_slot` in include/dxd.h.
@@ -1031,6 +1032,149 @@ pub unsafe extern "C" fn dxd_cmdlist_draw(
             list.inner
                 .draw(vertex_count, instance_count, first_vertex, first_instance),
         )?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle; `targets` must point to
+/// `count` readable texture handles (may be null when count is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_bind_render_targets(
+    list: *mut DxdCommandList,
+    targets: *const u64,
+    count: usize,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        if targets.is_null() && count != 0 {
+            set_last_error("targets pointer is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        let mut decoded = Vec::with_capacity(count);
+        if count > 0 {
+            // SAFETY: caller guarantees count readable handles.
+            let raw = unsafe { slice::from_raw_parts(targets, count) };
+            for target in raw {
+                decoded.push(dxd_core::TextureId(*target));
+            }
+        }
+        list.inner.bind_render_targets(&decoded);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle; `color` must point to four
+/// readable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_clear_render_target(
+    list: *mut DxdCommandList,
+    target: u64,
+    color: *const f32,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        if color.is_null() {
+            set_last_error("color pointer is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        // SAFETY: caller guarantees four readable components.
+        let rgba = unsafe { [*color, *color.add(1), *color.add(2), *color.add(3)] };
+        list.inner
+            .clear_render_target_view(dxd_core::TextureId(target), rgba);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_bind_vertex_buffer(
+    list: *mut DxdCommandList,
+    slot: u32,
+    buffer: u64,
+    offset: u64,
+    stride: u32,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        let buffer = (buffer != 0).then_some(dxd_core::BufferId(buffer));
+        map_result(list.inner.bind_vertex_buffer(slot, buffer, offset, stride))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_bind_index_buffer(
+    list: *mut DxdCommandList,
+    buffer: u64,
+    offset: u64,
+    format: c_int,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        let format = match format {
+            0 => IndexFormat::U16,
+            1 => IndexFormat::U32,
+            _ => {
+                set_last_error("unknown index format");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+        };
+        let buffer = (buffer != 0).then_some(dxd_core::BufferId(buffer));
+        list.inner.bind_index_buffer(buffer, offset, format);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_set_primitive_topology(
+    list: *mut DxdCommandList,
+    topology: u32,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        map_result(list.inner.set_primitive_topology(topology))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_draw_indexed(
+    list: *mut DxdCommandList,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: c_int,
+    first_instance: u32,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        map_result(list.inner.draw_indexed(
+            index_count,
+            instance_count,
+            first_index,
+            base_vertex,
+            first_instance,
+        ))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_reset(list: *mut DxdCommandList) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        list.inner.reset();
         Ok(())
     })
 }

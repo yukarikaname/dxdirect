@@ -37,6 +37,8 @@ struct State {
     /// pending). Each entry: the real GPU BO + its usage flags for the
     /// copy-path validation.
     textures: HashMap<TextureId, (AgxBuffer, TextureUsage)>,
+    /// Texture descriptors (format/dimensions) for render-target clears.
+    texture_descs: HashMap<TextureId, TextureDesc>,
     shaders: HashMap<ShaderId, (ShaderStage, Vec<u8>)>,
     layouts: HashMap<DescriptorSetLayoutId, DescriptorSetLayout>,
     sets: HashMap<DescriptorSetId, (DescriptorSetLayoutId, Vec<DescriptorBinding>)>,
@@ -116,6 +118,7 @@ impl AgxBackend {
             state: Mutex::new(State {
                 buffers: HashMap::new(),
                 textures: HashMap::new(),
+                texture_descs: HashMap::new(),
                 shaders: HashMap::new(),
                 layouts: HashMap::new(),
                 sets: HashMap::new(),
@@ -830,17 +833,21 @@ impl Backend for AgxBackend {
         let bo = buffer::alloc(&self.device, size)
             .map_err(|e| Error::Backend(e.to_string()))?;
         let id = TextureId(self.alloc_id());
-        self.lock().textures.insert(id, (bo, desc.usage));
+        let mut state = self.lock();
+        state.textures.insert(id, (bo, desc.usage));
+        state.texture_descs.insert(id, *desc);
         Ok(id)
     }
 
     fn destroy_texture(&self, id: TextureId) -> Result<()> {
-        let bo = self
-            .lock()
+        let mut state = self.lock();
+        state.texture_descs.remove(&id);
+        let bo = state
             .textures
             .remove(&id)
             .map(|(bo, _)| bo)
             .ok_or(Error::InvalidArgument("unknown texture"))?;
+        drop(state);
         buffer::free(&self.device, bo.index).map_err(|e| Error::Backend(e.to_string()))
     }
 
@@ -1013,6 +1020,7 @@ impl Backend for AgxBackend {
                 }
             }
             // Validate commands (mirror the mock's rules) before applying.
+            let mut index_bound = false;
             for command in submission.commands {
                 match command {
                     Command::CopyBuffer {
@@ -1086,6 +1094,97 @@ impl Backend for AgxBackend {
                     Command::Dispatch { pipeline, .. } | Command::Draw { pipeline, .. } => {
                         if !state.pipelines.contains_key(pipeline) {
                             return Err(Error::InvalidArgument("pipeline missing"));
+                        }
+                    }
+                    Command::BindRenderTargets { targets } => {
+                        for target in targets {
+                            let (_, usage) = state
+                                .textures
+                                .get(target)
+                                .ok_or(Error::InvalidArgument("render target texture missing"))?;
+                            if !usage.render_target {
+                                return Err(Error::InvalidArgument(
+                                    "texture lacks render_target usage",
+                                ));
+                            }
+                        }
+                    }
+                    Command::ClearRenderTargetView { target, .. } => {
+                        let (_, usage) = state
+                            .textures
+                            .get(target)
+                            .ok_or(Error::InvalidArgument("clear target texture missing"))?;
+                        if !usage.render_target {
+                            return Err(Error::InvalidArgument(
+                                "texture lacks render_target usage",
+                            ));
+                        }
+                    }
+                    Command::BindVertexBuffer {
+                        slot,
+                        buffer,
+                        offset,
+                        stride,
+                    } => {
+                        if *slot > 31 {
+                            return Err(Error::InvalidArgument(
+                                "vertex buffer slot out of range",
+                            ));
+                        }
+                        if let Some(buffer) = buffer {
+                            let (bo, _) = state
+                                .buffers
+                                .get(buffer)
+                                .ok_or(Error::InvalidArgument("vertex buffer missing"))?;
+                            if *stride == 0 {
+                                return Err(Error::InvalidArgument(
+                                    "vertex buffer stride is zero",
+                                ));
+                            }
+                            if *offset >= bo.size {
+                                return Err(Error::InvalidArgument(
+                                    "vertex buffer offset out of range",
+                                ));
+                            }
+                        }
+                    }
+                    Command::BindIndexBuffer {
+                        buffer, offset, ..
+                    } => {
+                        if let Some(buffer) = buffer {
+                            let (bo, _) = state
+                                .buffers
+                                .get(buffer)
+                                .ok_or(Error::InvalidArgument("index buffer missing"))?;
+                            if *offset >= bo.size {
+                                return Err(Error::InvalidArgument(
+                                    "index buffer offset out of range",
+                                ));
+                            }
+                        }
+                        index_bound = buffer.is_some();
+                    }
+                    Command::DrawIndexed {
+                        pipeline,
+                        index_count,
+                        instance_count,
+                        ..
+                    } => {
+                        if *index_count == 0 || *instance_count == 0 {
+                            return Err(Error::InvalidArgument("draw count is zero"));
+                        }
+                        if !index_bound {
+                            return Err(Error::InvalidArgument(
+                                "draw indexed requires a bound index buffer",
+                            ));
+                        }
+                        if !state.pipelines.contains_key(pipeline) {
+                            return Err(Error::InvalidArgument("pipeline missing"));
+                        }
+                    }
+                    Command::SetPrimitiveTopology { topology } => {
+                        if *topology == 0 {
+                            return Err(Error::InvalidArgument("primitive topology is zero"));
                         }
                     }
                     Command::Barrier(_) => {}
@@ -1237,6 +1336,20 @@ impl Backend for AgxBackend {
                     let dst =
                         unsafe { std::slice::from_raw_parts_mut(dbo.cpu_ptr(), dbo.size as usize) };
                     self.gpu_or_host_copy(src, dst);
+                }
+                if let Command::ClearRenderTargetView { target, color } = command {
+                    let desc = *state
+                        .texture_descs
+                        .get(target)
+                        .expect("validated above (descriptor lives with the texture)");
+                    let bytes = dxd_core::render_target_clear_bytes(&desc, *color);
+                    let (tbo, _) = state.textures.get(target).expect("validated above");
+                    debug_assert_eq!(bytes.len() as u64, tbo.size);
+                    // SAFETY: live linear texture BO mapping; bytes.len() ==
+                    // tbo.size (validation pass checked the same descriptor).
+                    let dst =
+                        unsafe { std::slice::from_raw_parts_mut(tbo.cpu_ptr(), tbo.size as usize) };
+                    dst.copy_from_slice(&bytes);
                 }
             }
         }
