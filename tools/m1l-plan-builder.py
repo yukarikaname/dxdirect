@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""M1L step 4: build the bootstrap plan/admission from live itx host probes
+"""M1L step 4: build the bootstrap plan/admission from live test-host probes
 and run native_bootstrap.py --verify-only against the installed Blackwell tree.
 
-Runs on the itx HOST (needs /proc/driver/nvidia, /dev/nvidia*, /sys PCI),
-as yukari. The plan pins the installed runtime tree produced by
-m1l-runtime-blackwell.py:
+Runs on the test HOST under the runtime operator's account (needs
+/proc/driver/nvidia, /dev/nvidia*, /sys PCI). The plan pins the installed
+runtime tree produced by m1l-runtime-blackwell.py:
   $HOME/ndx12-m1l/build/project/runtime/{package,artifacts,headers}
 """
 import hashlib
@@ -134,7 +134,7 @@ if ev.exists():
 ev.mkdir()
 attestations = {
     'supervisor': 'Local experiment supervised interactively by the machine owner over ssh.',
-    'exclusive_gpu': 'itx GPU 01:00.0 has no display/X/Wayland client; nvidia driver idle.',
+    'exclusive_gpu': 'Linux test-host GPU 01:00.0 has no display/X/Wayland client; nvidia driver idle.',
     'kernel_access': 'Direct RM/UVM ioctls on /dev/nvidia* as the file owner; no kernel module changes.',
     'filesystem': 'All pinned inputs live under $HOME (owner uid 1000), no world-writable paths.',
     'owner_go': 'Owner directed this local RTX 5060 compute readback experiment (standing goal).',

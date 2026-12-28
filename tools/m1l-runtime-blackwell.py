@@ -274,7 +274,7 @@ patch('backends/nvidia/runtime/shader_info_check.py',
       "    require(len(images['qmd']) == (384 if TARGET=='blackwell' else 256), 'INFO_AFFINE_QMD_SIZE')")
 
 print('== 4b. native_words_binding dev_t relaxation (kernel 7.3) ==')
-# itx runs kernel 7.3.10 where statx st_dev no longer decodes to the classic
+# The test host runs kernel 7.3.10 where statx st_dev no longer decodes to the classic
 # major:minor that /proc/self/maps prints (os.stat('/dev/nvidiactl').st_dev
 # decodes as 0:9, expected 195:255). The stat-vs-maps device cross-check can
 # therefore never match on this host; keep the inode+path+RX-span checks,

@@ -556,8 +556,8 @@ ICD → SPIR-V/NIR → AGX command streams (Asahi's open driver documents format
 
 - cocoa-way rootless mode: each xdg-toplevel → native NSWindow (Metal
   renderer on Apple M6).
-- **Demo (2026-12-23/24)**: SuperTux 0.6.3 (Fedora 45 host "itx", RTX 5060) →
-  waypipe server → SSH reverse tunnel over 2.5GbE direct link (10.10.10.2) →
+- **Demo (2026-12-23/24)**: SuperTux 0.6.3 (Fedora 45 test host, RTX 5060) →
+  waypipe server → SSH reverse tunnel over a 2.5GbE direct link to the test host →
   waypipe-darwin client (zstd) → cocoa-way native window on the Mac mini.
   Telemetry: **65.9 commits/s, 11 307 frames submitted, live_toplevels=1**;
   guest CPU 773 % (llvmpipe software GL).
@@ -617,7 +617,7 @@ path, which flows toward the CLIENT, not the app. weston received a malformed
 registry.global event -> "invalid object 2" -> connection died -> gamescope still
 rejected (never saw the global).
 
-v2 (correct, compiles, builds on itx in 8.4s): all synthesis on the SERVER side,
+v2 (correct, compiles, builds on the test host in 8.4s): all synthesis on the SERVER side,
 injected into the FromChannel (client->app) stream only:
 - global advertisement: piggybacks the first relayed wl_registry.global event
   (syncobj-replay pattern), name 0xFFFFFFFF, version 2, gated !on_display_side

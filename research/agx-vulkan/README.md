@@ -26,7 +26,7 @@ merged into dxdirect as the frontend-lineage research record (see
 - **Private-stack RE toolchain** (`tools/`): runtime class/method/ivar
   dumps (IOGPU is dyld-cache-only), DYLD tracers (submission + init
   sequence + descriptor dumps), latency PoCs.
-- **Demo track**: SuperTux 0.6.3 (Fedora host "itx", RTX 5060) streamed
+- **Demo track**: SuperTux 0.6.3 (Fedora test host, RTX 5060) streamed
   via waypipe-darwin → cocoa-way native macOS windows over a 2.5GbE
   direct link (687k+ frames; software-rendered guest, CPU-capped).
 
@@ -72,7 +72,7 @@ DYLD_INSERT_LIBRARIES=tools/submit_tracer.dylib /tmp/agx_spike
 - No MoltenVK / KosmicKrisp as the target backend (Metal execution is
   the excluded category); direct-AGX binding is the research track.
 - Code and comments in English.
-- itx host access: `ssh yukari@10.10.10.2` (2.5GbE direct link; mDNS
+- test-host access: `ssh <test-host>` (2.5GbE direct link; mDNS
   flaky). Dev container: `distrobox enter dev` (waypipe source at
   /volumes/lenovo/developer/waypipe).
 

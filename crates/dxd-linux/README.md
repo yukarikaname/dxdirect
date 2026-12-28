@@ -7,7 +7,12 @@ Linux = NVIDIA RM/UVM + AMD + Intel through their kernel GPU interfaces,
 ## Layering
 
 ```
-dxd-core (Backend trait, queues, descriptors)   <- glue: next layer, after hardware verification
+dxd-core (Backend trait, queues, descriptors)
+dxd-ffi  (dxd_device_create: NvidiaRm / AmdDrm / IntelDrm on Linux)
+        |
+   backend.rs  (LinuxBackend: dxd-core Backend over VendorDevice,
+                resource tables, validated command streams, copies/
+                clears over vendor memory, compute dispatch path)
         |
    vendor.rs  (VendorDevice: alloc/map/upload/load/submit/wait)
         |
@@ -17,6 +22,37 @@ dxd-core (Backend trait, queues, descriptors)   <- glue: next layer, after hardw
    packets +      execbuffer +       PROVEN M1L runtime;
    ACO seam       brw CS seam        knowledge encoded in m1l.rs
 ```
+
+## Core-facing glue (`src/backend.rs`)
+
+`LinuxBackend` implements `dxd_core::Backend` on top of any
+`VendorDevice`, and `open_backend(kind)` selects the detected vendor node
+(`NvidiaRm` / `AmdDrm` / `IntelDrm`); dxd-ffi routes those backend kinds
+to it on Linux. Today it provides:
+
+- Buffers and linear textures over `alloc_gpu` / `free_gpu`; host-visible
+  buffers map CPU memory on demand (`map_cpu` on first touch, paired
+  `unmap_cpu` on destroy) for `write_buffer` / `read_buffer` /
+  `map_buffer`; GPU addresses come from `GpuMem::gpu_va`.
+- Shaders (DXBC/DXIL/SPIR-V bytes), descriptor layouts/sets, compute and
+  graphics pipelines (with the full `GraphicsPipelineState`), timeline
+  fences, and the same validation rules as the mock/AGX backends.
+- Command execution: buffer copies/fills, buffer<->texture and
+  texture->texture copies and RGBA render-target clears read/write the
+  vendor memory through its CPU mapping; compute `Dispatch` compiles the
+  shader through the `ProgramCompiler` seam, loads it with `load_program`,
+  submits `DispatchArgs` (grid, workgroup from the compiled program's
+  `local_size_*` metadata, kernargs = bound resources' GPU VAs by slot
+  order) and waits (`DISPATCH_TIMEOUT`, blocking vendor wait).
+- Graphics draws (`Draw` / `DrawIndexed`) are fully validated (pipeline
+  kind, descriptor layout, bound render-target count/formats, index
+  buffer, viewport/scissor, vertex/index buffer ranges) and remain no-ops
+  until the vendor graphics packet lowering lands.
+
+Not yet wired: a `ProgramCompiler` implementation for each vendor ISA chain
+(so compute dispatch currently returns `Unsupported` on hardware), a real
+`NvidiaM1l` `VendorDevice` (alloc/map/load/submit/wait via RM/UVM or the
+deployed M1L runtime), and vendor packets for copies/clears/draws.
 
 ## Status (owner directive 2026-12-27: implement code now, verify on
 borrowed hardware — no AMD/Intel cards on hand)
@@ -34,8 +70,8 @@ borrowed hardware — no AMD/Intel cards on hand)
   reference tree drives through Gallium; dxdirect consumes Mesa output
   directly — one less layer). XREF on struct sizes vs kernel version,
   GEM mmap protocol, batch command encodings, Xe driver path.
-- NVIDIA: execution bridged to the M1L runtime (bit-exact 3x on itx);
-  `nvidia/m1l.rs` encodes the proven knowledge: GB206 compute class
+- NVIDIA: execution bridged to the M1L runtime (bit-exact 3x on the
+  RTX 5060 test host); `nvidia/m1l.rs` encodes the proven knowledge: GB206 compute class
   0xCEC0 (B, not A/C), 4 GiB smem-window alignment, QMD 384 B
   (Qmd5_0), ABI drift 615->620 (2 structs), NV01_MEMORY_SYSTEM
   requirement, the completion-signal protocol AND its contamination
@@ -62,8 +98,11 @@ Intel (any Gen12+ with i915/xe):
    + MI dispatch commands + syncobj semaphore signal.
 4. SYNCOBJ_WAIT completion; bit-exact readback discipline.
 
-NVIDIA: already proven via M1L (itx); the native RM/UVM backend is a
-follow-up starting from m1l.rs constants.
+NVIDIA: the M1L runtime already proved the compute path on the RTX 5060
+test host. Next: either port its RM/UVM allocations/channel/QMD/submit
+into `NvidiaM1l` (starting from m1l.rs constants and the recorded ioctl
+sequence) or bridge to the deployed runtime, then wire the NAK
+`ProgramCompiler` so `LinuxBackend` compute dispatches reach the GPU.
 
 ## Relationship to the reference tree
 

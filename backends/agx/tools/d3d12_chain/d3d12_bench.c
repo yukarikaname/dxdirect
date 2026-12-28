@@ -14,7 +14,7 @@
 //   1. per-dispatch execute+wait   2. batched one list
 //   3. pipelined (sustained)       4. record-only CPU
 //
-// Cross-compile (in the ndx12-ubuntu distrobox on itx):
+// Cross-compile (in the ndx12-ubuntu distrobox on the test host):
 //   x86_64-w64-mingw32-gcc -O2 d3d12_bench.c -o d3d12_bench.exe -ld3d12
 // DXIL: dxc -T cs_6_0 -E main -Fo add.cso add.hlsl  (then embed add.cso)
 // Run (host wine + Proton's vkd3d-proton DLLs):

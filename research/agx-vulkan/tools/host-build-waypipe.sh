@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the patched waypipe in the dev container (wp_presentation synthesis).
-# Run: ssh itx 'distrobox enter dev -- bash /volumes/lenovo/developer/itx-build-waypipe.sh'
+# Run: ssh <test-host> 'distrobox enter dev -- bash /volumes/lenovo/developer/host-build-waypipe.sh'
 set -x
 export PATH="$HOME/.cargo/bin:$PATH"
 cd /volumes/lenovo/developer/waypipe || exit 1

@@ -429,6 +429,16 @@ pub unsafe extern "C" fn dxd_device_create(
                     return Err(DXD_ERR_BACKEND);
                 }
             },
+            #[cfg(target_os = "linux")]
+            BackendKind::NvidiaRm | BackendKind::AmdDrm | BackendKind::IntelDrm => {
+                match dxd_linux::open_backend(kind) {
+                    Ok(backend) => Arc::new(backend),
+                    Err(error) => {
+                        set_last_error(&format!("linux backend open failed: {error}"));
+                        return Err(error_code(&error));
+                    }
+                }
+            }
             #[allow(unreachable_patterns)]
             _ => {
                 let error = Error::Unsupported("backend not implemented yet");

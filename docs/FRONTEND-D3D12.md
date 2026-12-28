@@ -262,3 +262,28 @@ real backend implements it.
    pass and shader injection (see `backends/agx/NOTES-macos27-G18.md`), and a
    `Backend` implementation over the Linux vendor layer (dxd-linux has
    packet builders only; `NvidiaM1l` returns Unsupported).
+11. ✅ F1g Linux backend glue (`dxd-linux::backend::LinuxBackend`):
+    - `LinuxBackend` implements `dxd_core::Backend` over any
+      `VendorDevice`: buffers/textures via `alloc_gpu`/`free_gpu` with
+      on-demand `map_cpu` host mappings, `buffer_gpu_address`/
+      `texture_gpu_address` from the vendor GPU VA, shader/layout/set/
+      pipeline/fence tables, and the mock/AGX validation rules, including
+      full `GraphicsPipelineState` output-format checks on draws.
+    - `submit` validates the whole stream first (no partial effects), then
+      executes copies/fills/buffer<->texture/texture copies/render-target
+      clears over the vendor CPU mapping and runs compute `Dispatch`
+      through the `ProgramCompiler` seam -> `load_program` ->
+      `submit_compute` -> blocking `wait` (program cached per shader;
+      workgroup size from the compiled program's `local_size_*` metadata;
+      kernargs are the bound resources' GPU VAs in slot order). Draws are
+      validation-only no-ops until vendor graphics packets land.
+    - `open_backend(BackendKind)` picks the matching detected render node
+      and wraps the vendor device (`NvidiaRm`/`AmdDrm`/`IntelDrm`); dxd-ffi
+      `dxd_device_create` routes those kinds to it on Linux (other
+      platforms still report unsupported).
+    - Tests: `crates/dxd-linux/tests/backend.rs` drives the glue over an
+      in-memory `VendorDevice` + `ProgramCompiler` (host buffer round trip
+      + map/unmap pairing, copies/fills/texture clear/cross copies, compute
+      dispatch compile/load/submit/wait + program caching, stream-level
+      validation and atomicity, graphics pipeline state + RT format/count
+      and indexed-draw checks).

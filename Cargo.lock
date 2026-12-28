@@ -19,12 +19,14 @@ version = "0.0.1"
 dependencies = [
  "dxd-agx",
  "dxd-core",
+ "dxd-linux",
 ]
 
 [[package]]
 name = "dxd-linux"
 version = "0.0.1"
 dependencies = [
+ "dxd-core",
  "libc",
 ]
 

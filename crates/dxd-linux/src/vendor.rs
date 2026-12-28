@@ -84,6 +84,12 @@ impl Clone for GpuMem {
 }
 impl Copy for GpuMem {}
 
+// SAFETY: `cpu_ptr` is just an address into a vendor mapping; moving a
+// GpuMem across threads only moves the address, never dereferences it.
+// Owners synchronise access to the mapping (LinuxBackend keeps every
+// allocation behind its state mutex).
+unsafe impl Send for GpuMem {}
+
 /// A compiled compute program (vendor ISA blob + entry metadata).
 ///
 /// The compiler chains live in each vendor's `compiler` module:

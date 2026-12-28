@@ -8,7 +8,7 @@
 //!   AMD    -> /dev/kfd (KFD ioctls) + HSA packets + ACO compiler
 //!   Intel  -> /dev/dri/renderD* (DRM/GEM/execbuffer) + brw CS compiler
 //!   NVIDIA -> RM/UVM — execution bridged to the PROVEN M1L runtime;
-//!             knowledge encoded in nvidia::m1l (bit-exact 3x on itx)
+//!             knowledge encoded in nvidia::m1l (bit-exact 3x on the RTX 5060 test host)
 //!
 //! Above the vendor layer sits the dxdirect execution discipline that
 //! the Mac line proved wins (0.108-0.6 us/dispatch, 57-99.8% below the
@@ -23,16 +23,22 @@
 //! unverified constant/protocol carries an XREF marker; the per-vendor
 //! first-run verification plan lives in crates/dxd-linux/README.md.
 //!
-//! The core-facing glue (implementing dxd-core's Backend trait on top of
-//! these vendor devices) is the documented next layer once hardware
-//! verification lands.
+//! The core-facing glue is `backend::LinuxBackend`: a dxd-core `Backend`
+//! over any `VendorDevice` (resource tables, validated command streams,
+//! CPU-side copies/fills/clears over vendor memory, and the compute
+//! dispatch path compile -> load_program -> submit_compute -> wait).
+//! `open_backend` opens the detected vendor node for a BackendKind; the
+//! vendor ISA/graphics packet work remains the first-run task.
 
 pub mod amd;
+pub mod backend;
 pub mod intel;
 pub mod nvidia;
 pub mod vendor;
 
+use dxd_core::BackendKind;
 use vendor::{Result, VendorError};
+pub use backend::{LinuxBackend, ProgramCompiler};
 pub use vendor::VendorKind;
 
 /// Which vendor a render/kfd node belongs to (PCI vendor id).
@@ -124,4 +130,30 @@ mod tests {
         assert_eq!(VendorKind::Intel.name(), "intel");
         assert_eq!(VendorKind::Nvidia.name(), "nvidia");
     }
+}
+/// Open the dxd-core-facing Linux backend for a vendor `BackendKind`.
+///
+/// Picks the first render node whose PCI vendor id matches the requested
+/// vendor and wraps the vendor device in [`LinuxBackend`] (no shader
+/// compiler is wired yet; attach one with [`LinuxBackend::with_compiler`]
+/// when the vendor ISA chain is available).
+pub fn open_backend(kind: BackendKind) -> dxd_core::Result<LinuxBackend> {
+    let (want, name) = match kind {
+        BackendKind::NvidiaRm => (DetectedVendor::Nvidia, "NVIDIA"),
+        BackendKind::AmdDrm => (DetectedVendor::Amd, "AMD"),
+        BackendKind::IntelDrm => (DetectedVendor::Intel, "Intel"),
+        _ => {
+            return Err(dxd_core::Error::InvalidArgument(
+                "not a Linux vendor backend kind",
+            ));
+        }
+    };
+    let (node, vendor) = detect()
+        .into_iter()
+        .find(|(_, detected)| *detected == want)
+        .ok_or_else(|| {
+            dxd_core::Error::Backend(format!("no {name} GPU render node detected"))
+        })?;
+    let device = open(&node, vendor)?;
+    Ok(LinuxBackend::new(device))
 }

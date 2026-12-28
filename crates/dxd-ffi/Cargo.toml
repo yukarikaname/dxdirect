@@ -14,3 +14,6 @@ dxd-core = { path = "../dxd-core" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dxd-agx = { path = "../dxd-agx" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dxd-linux = { path = "../dxd-linux" }

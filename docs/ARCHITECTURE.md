@@ -161,7 +161,7 @@ first triangle only (from `agx-g16`).
 | Backend | Submission | Shader compiler (Mesa source reference) | First target |
 |---|---|---|---|
 | macOS AGX | IOKit direct (`backends/agx`, `research/agx-vulkan` knowledge) | asahi AGX (NIR → AGX) | M1 pixel proof, M2 D3D12+Vulkan triangle |
-| Linux NVIDIA | RM/UVM ioctls, GPFIFO/QMD | NAK | M1L compute readback on RTX 5060 (itx) |
+| Linux NVIDIA | RM/UVM ioctls, GPFIFO/QMD | NAK | M1L compute readback on RTX 5060 (Linux test host) |
 | Linux AMD | DRM render node; AMDGPU submission (radeonsi as stepping stone) | ACO | M6 |
 | Linux Intel | DRM render node; Iris as stepping stone | BRW | M6 |
 

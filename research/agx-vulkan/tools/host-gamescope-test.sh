@@ -8,8 +8,8 @@
 # Verify: gamescope boots (no wp_presentation rejection) and the RTX 5060
 # shows up in nvidia-smi (gamescope's internal Vulkan uses the NVIDIA ICD).
 #
-# Run on the itx HOST (not the container):
-#   ssh itx 'bash /volumes/lenovo/developer/itx-gamescope-test.sh'
+# Run on the test HOST (not the container):
+#   ssh <test-host> 'bash /volumes/lenovo/developer/host-gamescope-test.sh'
 set -x
 export XDG_RUNTIME_DIR=/run/user/1000
 WP=/volumes/lenovo/developer/waypipe/target/release/waypipe

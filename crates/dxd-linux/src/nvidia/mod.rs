@@ -1,7 +1,7 @@
 //! NVIDIA vendor module.
 //!
-//! Execution today bridges to the PROVEN M1L runtime (bit-exact 3x on
-//! itx; see m1l.rs for the encoded knowledge). A dxdirect-native RM/UVM
+//! Execution today bridges to the PROVEN M1L runtime (bit-exact 3x on the
+//! RTX 5060 test host; see m1l.rs for the encoded knowledge). A dxdirect-native RM/UVM
 //! backend is the follow-up: the constants, ABI-drift record, QMD sizes,
 //! compute classes and completion-protocol warnings in m1l.rs are its
 //! starting point.
@@ -19,7 +19,7 @@ pub struct NvidiaM1l {
 
 impl NvidiaM1l {
     /// Open the NVIDIA path. `device_name` comes from PCI enumeration
-    /// (vendor 0x10de); the M1L bridge target is the itx runtime.
+    /// (vendor 0x10de); the M1L bridge target is the deployed M1L runtime.
     pub fn open(device_name: &str) -> Result<Self> {
         Ok(Self { device_name: device_name.to_string() })
     }

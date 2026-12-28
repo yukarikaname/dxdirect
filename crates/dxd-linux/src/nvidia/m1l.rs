@@ -1,4 +1,4 @@
-//! NVIDIA vendor knowledge encoded from the M1L work (itx, RTX 5060 /
+//! NVIDIA vendor knowledge encoded from the M1L work (RTX 5060 test host /
 //! GB206, driver 620.85.02, December 2026).
 //!
 //! M1L proved the full direct path on real hardware: DXIL -> SPIR-V ->
@@ -8,7 +8,7 @@
 //! starts from proven facts, not rediscovery.
 //!
 //! Source of truth for the runtime mechanics: the M1L-lifted tree on
-//! itx (~/dxdirect-ref/native-dx12-linux, commits 845ab9f -> 594d0ba
+//! the test host (~/dxdirect-ref/native-dx12-linux, commits 845ab9f -> 594d0ba
 //! -> c0c7ed0) and backends/agx/NOTES-macos27-G18.md in this repo.
 
 /// GB206 (RTX 5060) PCI identity.
@@ -69,12 +69,12 @@ pub mod completion_protocol {
     pub const M1L_AFFINE_SIGNAL_VALUE: u32 = 0xc0ffee01;
 }
 
-/// The proven execution seam: the M1L-lifted NDX12 runtime on itx
-/// (~/ndx12-m1l on itx; tree at ~/dxdirect-ref/native-dx12-linux).
+/// The proven execution seam: the M1L-lifted NDX12 runtime on the test host
+/// (~/ndx12-m1l; tree at ~/dxdirect-ref/native-dx12-linux).
 /// A dxdirect-native NVIDIA backend replaces this with direct RM ioctls
 /// using the constants above; until then, execution bridges to the
 /// runtime (one-shot factory, bit-exact proven 3x).
-pub const PROVEN_RUNTIME: &str = "ndx12-m1l (itx) — bit-exact affine-u32 readback x3";
+pub const PROVEN_RUNTIME: &str = "ndx12-m1l (RTX 5060 test host) — bit-exact affine-u32 readback x3";
 
 #[cfg(test)]
 mod tests {

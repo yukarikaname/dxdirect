@@ -3872,11 +3872,11 @@ measured surface.
    write 0x100 apart, not 0x10, so the slot->address map is per-
    capture, not a global formula).
 
-## D3D12 CHAIN MEASUREMENT — setup done on itx, gate debugging (2026-12-27)
+## D3D12 CHAIN MEASUREMENT — setup done on the test host, gate debugging (2026-12-27)
 
 The end-to-end dx12->metal comparison (the objective's last gap) is
 being measured as a two-half bound (backends/agx/tools/d3d12_chain/):
-  top half  D3D12 -> vkd3d-proton -> Vulkan  (itx: Fedora 45, RTX 5060,
+  top half  D3D12 -> vkd3d-proton -> Vulkan  (test host: Fedora 45, RTX 5060,
             wine-11.23 + Proton's vkd3d-proton DLLs — vkd3d-proton is
             OS-independent, so this bounds the macOS chain's top half)
   bottom half Vulkan -> KosmicKrisp -> Metal 4 (Mac, measured:
@@ -3886,19 +3886,19 @@ Why not a full macOS Wine stack: wine-stable cask DISABLED (Gatekeeper,
 uncertainty on a freeze-sensitive machine. The proxy is honest and
 stateable as a bound.
 
-itx progress: full stack assembled (wine prefix + Proton's d3d12/d3d12core
+Test-host progress: full stack assembled (wine prefix + Proton's d3d12/d3d12core
 DLLs + dxc 1.10 linux + mingw-w64 13 cross-toolchain); d3d12_bench.exe
 (4-mode D3D12 compute bench, same shape as vk_dispatch_bench) BUILDS;
 vkd3d-proton initializes fully ("DX Ultimate supported!", RTX 5060
 found). Fixed en route: SampleDesc.Count=1 (vkd3d validates; the
 zero-init {0,0} gave E_INVALIDARG). Current: correctness gate reads
 O[0]=0.0 after one dispatch — fix candidate in (first descriptor range
-APPEND->0; diagnostics now dump O[0..7]); itx ssh went unreachable
+APPEND->0; diagnostics now dump O[0..7]); test-host ssh went unreachable
 (banner timeout) before retest. Resume plan in the tools README.
 
-## M1L FULL REPRODUCTION on itx (2026-12-27, post-reboot, driver 620.85.02)
+## M1L FULL REPRODUCTION on the test host (2026-12-27, post-reboot, driver 620.85.02)
 
-The M1L native path re-ran green on the freshly-rebooted itx RTX 5060 and
+The M1L native path re-ran green on the freshly-rebooted test-host RTX 5060 and
 the output is BIT-EXACT vs the CPU reference model:
 
 - factory: FACTORY_OK, rc=0, 191 events, phase ACTIVE
@@ -3909,7 +3909,7 @@ the output is BIT-EXACT vs the CPU reference model:
   independently post-run: True
 - input.bin[256:768] == workload values: True; poison region (0xd15ea5e5)
   untouched: True (guard discipline intact)
-- evidence: itx ~/ndx12-m1l/plan/not-executed/packet/ (output.bin,
+- evidence: test host ~/ndx12-m1l/plan/not-executed/packet/ (output.bin,
   protocol.json, teardown.json, bootstrap-events.json, 191 events)
 
 ### The re-pin chain (durable knowledge — every runtime patch walks this)
@@ -3928,7 +3928,7 @@ the output is BIT-EXACT vs the CPU reference model:
    — it regenerates plan+admission from the current tree + live probes and
    ends with --verify-only (CPU_BOOTSTRAP_PLAN_VERIFIED).
 5. The health module requires /dev/kmsg (root-only). M1L LOCAL PATCH
-   (applied on itx, 4 sites): degrade gracefully — start() catches
+   (applied on the test host, 4 sites): degrade gracefully — start() catches
    PermissionError → fd=None/_fd=None/phase ACTIVE/return; _same() and
    _drain() return early when _fd is None; close() skips os.close(None).
    Re-pin after patching (step 1).
@@ -3950,16 +3950,16 @@ needs an instrumented run: wall-time around doorbell→completion (or a
 GPU-side timestamp from the QMD completion monitor). Not extractable
 from existing evidence.
 
-### NDX12 benchmark v0.1.9 on itx — extracted, not runnable as-is
+### NDX12 benchmark v0.1.9 on the test host — extracted, not runnable as-is
 Rootless extraction SOLVED (the .run is bash+python with OFFSET=6043
 DECIMAL — members: ndx12-install.py@6043 (59371 B), ndx12_start.py@65415
 (33587 B), ndx12-native-benchmark-v21-*.tar.gz@99002 (544308347 B); all
-three sha256 verified). Extracted to itx ~/ndx12x/. Blockers to RUNNING
+three sha256 verified). Extracted to test host ~/ndx12x/. Blockers to RUNNING
 it: (a) its drivers/ bundles only 620.70.06/620.70.10/620.73.04 runtimes
-— itx runs 620.85.02, OUTSIDE the bundle's declared range
+— the test host runs 620.85.02, OUTSIDE the bundle's declared range
 (615.78.08-620.70.06); (b) the starter hardcodes /opt/ndx12 + /etc/ndx12
 trust (root install); (c) Qt GUI (offscreen might work). Our M1L path is
-the driver-compatible execution path on itx today.
+the driver-compatible execution path on the test host today.
 
 ## M1L TIMED RUN — first wall-clock numbers + the methodology gap (2026-12-27)
 
@@ -4059,10 +4059,10 @@ address — GPU VA vs offset), and whether the ring counters or the
 signal word is the tighter transition marker.
 
 ### NDX12 benchmark side (unchanged)
-Extracted rootless on itx (~/ndx12x, all hashes verified) but blocked:
-bundle driver runtimes end at 620.73.04 vs itx 620.85.02, plus the
+Extracted rootless on the test host (~/ndx12x, all hashes verified) but blocked:
+bundle driver runtimes end at 620.73.04 vs test host 620.85.02, plus the
 root-install path and Qt GUI. Our M1L is the driver-compatible execution
-path on itx today.
+path on the test host today.
 
 ## M1L per-kernel timing v5-v7: the signal slot found, and the observer-effect wall (2026-12-27)
 
@@ -4104,13 +4104,13 @@ doorbell→completion-observed = 173 µs (ceremony-dominated).
    base/size/address — the completion module's own access path; the
    argument semantics for the arena slot are unmapped).
 2. GPU-side timestamps (their benchmark's methodology — needs their app
-   running on itx; blocked by the bundle driver range ≤620.73.04 vs
-   itx 620.85.02).
+   running on the test host; blocked by the bundle driver range ≤620.73.04 vs
+   test host 620.85.02).
 3. A non-cached mapping of the slot page (needs the arena's fd/offset —
    not exposed in the document).
 
-### Harness knowledge banked (all reproducible on itx)
-- m1l-loop5/6/7.py + libm1lpoll.so + poll.c (~/ on itx): observer-safe
+### Harness knowledge banked (all reproducible on the test host)
+- m1l-loop5/6/7.py + libm1lpoll.so + poll.c (~/ on the test host): observer-safe
   wrapping, per-run diagnostics, the C poller.
 - One factory per process (BOOTSTRAP_LOADER_PRELOAD: admit requires
   pristine sys.modules).
@@ -4162,8 +4162,8 @@ CPU-view coherence/propagation of the GPU write, not in the observer.
   visibility lag of the signal word = 14 ms (documented artifact of
   the CPU view, NOT the kernel time).
 - NDX12: 2.43 us GPU-side stage duration (5060 Ti community data);
-  their benchmark blocked on itx by bundle driver range (<=620.73.04
-  vs itx 620.85.02).
+  their benchmark blocked on the test host by bundle driver range (<=620.73.04
+  vs test host 620.85.02).
 - A methodology-aligned per-kernel number for M1L would require GPU-side
-  timestamps or NDX12's benchmark running on itx — both blocked; the
+  timestamps or NDX12's benchmark running on the test host — both blocked; the
   bound + bit-exactness stand as the honest deliverable.

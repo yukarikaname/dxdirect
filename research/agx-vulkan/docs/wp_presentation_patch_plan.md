@@ -59,7 +59,7 @@ Status: scoped 2026-12-24 from source recon of waypipe 0.11.3
 1. Build patched waypipe in the distrobox container (baseline build
    unblocked: bindgen-cli install + cargo build with
    lz4,zstd,dmabuf,gbmfallback; see icd/fixbuild.sh).
-2. Run the patched server on itx hosting gamescope:
+2. Run the patched server on the test host hosting gamescope:
    `waypipe server -- gamescope -W 800 -H 600 -- supertux2` (or a
    lighter GL app first, e.g. glmark2-es2-wayland).
 3. Check: gamescope backend starts (no wp_presentation error), the
@@ -106,7 +106,7 @@ Three options, in order of preference:
   tracking). Self-contained in the already-building waypipe tree;
   less correct (fake timestamps), but fastest to a gamescope boot.
 - **(c) Verification shortcut, no patch at all**: run the client side
-  as weston-headless ON itx (weston implements wp_presentation) and
+  as weston-headless ON the test host (weston implements wp_presentation) and
   verify the gamescope+RTX chain via nvidia-smi (gamescope's internal
   Vulkan uses the NVIDIA ICD - already proven enumerable inside the
   waypipe app env). No Mac window needed for the GPU proof; the
@@ -118,7 +118,7 @@ Build gotcha fixed in `icd/fixbuild.sh`: the wrap-* crates spawn
 `bindgen` from PATH; distrobox non-interactive shells lack
 ~/.cargo/bin (export it in the build script).
 
-## Option (c) — DEAD (2026-12-24, tested on itx)
+## Option (c) — DEAD (2026-12-24, tested on the test host)
 
 Tested: weston 15.0.2 headless as the real client-side compositor in
 the waypipe chain, gamescope (640x480) hosting supertux2 on the server
@@ -128,7 +128,7 @@ cause: **weston does not implement wp_presentation at all**
 (`strings /usr/bin/weston | grep -ci presentation` → 0). The earlier
 assumption "weston carries presentation-time" was wrong - it is
 wlroots-based compositors that do, and weston is not wlroots-based.
-No compositor available on itx (weston 15.0.2, kwin) advertises the
+No compositor available on the test host (weston 15.0.2, kwin) advertises the
 global, so no relay shortcut exists.
 
 Harness note (fixed for the next test): same-machine waypipe

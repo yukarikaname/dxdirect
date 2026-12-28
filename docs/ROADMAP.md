@@ -29,10 +29,10 @@ First direct-GPU evidence on Apple Silicon:
 4. Success criterion: HLSL-authored (DXIL) shader reaches an IOSurface, verified by
    readback, with no Metal and no Vulkan calls in the process.
 
-## M1L — Linux NVIDIA compute smoke test on itx (RTX 5060)
+## M1L — Linux NVIDIA compute smoke test on the RTX 5060 test host
 
 Prove the dxil-spirv → SPIR-V → NIR → NAK → RM/UVM pipeline on our own hardware. Compile
-inside a **distrobox** on itx (Ubuntu 26.04 container), not on the Fedora host.
+inside a **distrobox** on the test host (Ubuntu 26.04 container), not on the Fedora host.
 
 Status (2026-12-25):
 
@@ -43,21 +43,21 @@ Status (2026-12-25):
 2. ✅ Pinned deps fetched (669 MB cache, receipt PASS) and **built** for the `rtx`
    target in ~124 s (targeted ninja/cmake: NAK/nil libs + dxil-spirv against system
    llvm-21; `deps.json` written, `BUILD_EXIT=0`). intel/amd deferred to M6.
-3. Hardware vs pins: itx GPU is **GB206 RTX 5060 = PCI 10de:2d05, SM120 (compute
+3. Hardware vs pins: the test host GPU is **GB206 RTX 5060 = PCI 10de:2d05, SM120 (compute
    cap 12.0), driver 620.85.02 (open kernel module)**; upstream is pinned to
    **RTX 4090 = 10de:2684, SM89 (Ada), driver 615.78.08**. The pinned Mesa NAK
    **already supports Blackwell** (`sm120_instr_latencies`, `BLACKWELL_COMPUTE_A
    = 0xCDC0`, `BLACKWELL_A = 0xCD97`, Blackwell QMD paths) — the lift is gates +
    retarget, not new compiler capability.
 
-Gate inventory for the local lift (all in the itx checkout `~/dxdirect-ref/native-dx12-linux`):
+Gate inventory for the local lift (all in the test-host checkout `~/dxdirect-ref/native-dx12-linux`):
 
 - `backends/nvidia/runtime/native_bootstrap.py`: `host['model'].endswith('GeForce
   RTX 4090')`, `host['card']['device'] == 0x2684`, driver string must appear in
   `/proc/driver/nvidia/version`, and `abi.json`'s `probe.headers` provenance must
   equal `nvidia-open-gpu-kernel-modules <driver> export (hashes in SOURCE_LEDGER.md)`
   — so **abi.json must be regenerated from 620.85.02 headers** (probe:
-  `tools/abi/nvidia_probe.c`; headers not on the itx host yet — fetch the matching
+  `tools/abi/nvidia_probe.c`; headers not on the test host yet — fetch the matching
   NVIDIA tag or extract from Fedora's nvidia-open source).
 - `backends/nvidia/runtime/linux_backend.py`: `CARD_GPU_PROFILE` vendor/device check.
 - `backends/nvidia/compiler/affine/nvidia_batch_compile.c` (+ `parallel_sort/base`):
@@ -75,7 +75,7 @@ Run + evidence plan: smallest `affine-u32` workload → GPU readback vs CPU refe
 Known risk: RM/UVM ABI drift 615→620 and Blackwell QMD differences (the abi
 regeneration + probe comparison surfaces both).
 
-### M1L lift progress (2026-12-25, itx checkout commit 845ab9f, tool: `tools/m1l-lift.py`)
+### M1L lift progress (2026-12-25, test-host checkout commit 845ab9f, tool: `tools/m1l-lift.py`)
 
 Done (all CPU-side, reproducible via `podman exec -u 1000:1000 ndx12-ubuntu python3 ~/m1l-lift.py`):
 
@@ -98,7 +98,7 @@ Done (all CPU-side, reproducible via `podman exec -u 1000:1000 ndx12-ubuntu pyth
 5. ⚠️ **Blackwell QMD = 384 B vs Ada 256 B** (`nak_qmd_size_B` via `Qmd5_0`) — the
    upstream fixed 256 B buffer would have silently failed; adaptive buffer caught it.
 
-6. ✅ **Full pinned pipeline green** (itx commit 6a04236, tool:
+6. ✅ **Full pinned pipeline green** (test-host commit 6a04236, tool:
    `tools/m1l-build-pipeline.py`): `build.py --targets rtx` →
    `{"status": "OFFLINE_BUILD_CPU_VERIFIED", "gpu": "NOT_RUN"}` on the lifted
    tree. Required re-pinning `sources.lock.json` + `tools/runtime/templates.json`
@@ -107,7 +107,7 @@ Done (all CPU-side, reproducible via `podman exec -u 1000:1000 ndx12-ubuntu pyth
    installed `ABI_SHA` binding breaks). SM89 artifacts rebuild **byte-identical
    to the upstream pins** — the rebuilt toolchain is deterministic.
 
-7. ✅ **Blackwell runtime wiring CPU-verified** (itx commit 594d0ba, tool:
+7. ✅ **Blackwell runtime wiring CPU-verified** (test-host commit 594d0ba, tool:
    `tools/m1l-runtime-blackwell.py` + `tools/qmd-blackwell-table.py`): full
    `build.py --targets rtx` → `OFFLINE_BUILD_CPU_VERIFIED` with the Blackwell
    path live — Qmd5_0 seed validation (major=5, QMD_TYPE=GRID_CTA, group 0x1f,
@@ -120,7 +120,7 @@ Done (all CPU-side, reproducible via `podman exec -u 1000:1000 ndx12-ubuntu pyth
    receipt serialization; `inspect_affine` has a second hidden 256 B check;
    repin_json makes package-level stale artifact hashes self-heal at install.
 
-8. ✅✅ **M1L GPU READBACK PROOF** (itx commit c0c7ed0): the full native path
+8. ✅✅ **M1L GPU READBACK PROOF** (test-host commit c0c7ed0): the full native path
    executed on the real RTX 5060 and the output is **bit-exact vs the CPU
    reference** — 128/128 words match `affine_reference.expected()`; official
    `native_bootstrap.py --execute` reached phase CLOSED / owners 0 with the
@@ -145,18 +145,14 @@ Done (all CPU-side, reproducible via `podman exec -u 1000:1000 ndx12-ubuntu pyth
 
 Remaining for M1L execution (next increment):
 
-- Regenerate `@ARTIFACTS@/nvidia/affine/{shader.bin,qmd,info.bin,json}` from the SM120
-  compile and re-pin those `runtime_inputs.json` entries (installer layout:
-  `@ARTIFACTS@`/`@HEADERS@` are siblings of the package root).
-- Blackwell QMD runtime support: `@HEADERS@` ships Ada class headers
-  (`clc9c0.h`, `clc9c0qmd.h`); the Python QMD builders (`qmd_images`/`qmd_bits` +
-  `qmd_fields.json`) encode the 256 B Ada layout — needs a `clcdc0`/`Qmd5_0` field
-  table and a runtime branch keyed on `cls_compute`.
-- Plan builder (live host probes: `/proc/driver/nvidia/{version,gpus/…/information}`,
-  PCI sysfs, device-node major/minor) + admission + owner-GO evidence, then
-  `native_bootstrap.py --verify-only` → `--execute` detached with stdio to files.
-- Chipset id for GB206 is provisional (`0x1a6`, QMD-uuid informational only; feeds no
-  compile/QMD semantics — verified: only `cls_compute` + smem fields are consumed).
+- dxd-linux compute path: `NvidiaM1l` (`crates/dxd-linux/src/nvidia/mod.rs`)
+  still returns `Unsupported` for alloc/map/load/submit/wait. Either port the
+  proven RM/UVM allocation + channel + QMD + submit sequence into Rust (the
+  recorded ioctl order and `m1l.rs` constants are the starting point) or bridge
+  to the deployed runtime, then wire a NAK `ProgramCompiler` for
+  `LinuxBackend` so a compute `Dispatch` reaches the GPU.
+- Graphics: vendor 3D class / graphics packet lowering for `Draw` /
+  `DrawIndexed` (currently validated no-ops) toward the first D3D12 triangle.
 
 ## M2 — First D3D12 triangles (+ macOS Vulkan triangle) on direct GPU
 
@@ -243,7 +239,7 @@ pure Rust**:
    creation; parent/cookie semantics open), author whole kernels (full G18G
    instruction encoding), then the graphics spine (VDM/render passes) and the
    legacy TRAP4 render stall.
-2. [M1L] itx: distrobox deps installed; Native-DX12-Linux CPU checks green
+2. [M1L] test host: distrobox deps installed; Native-DX12-Linux CPU checks green
    (12/12); pinned deps built for `rtx`; next: lift the 4090 gate to the RTX
    5060 (SM120), compute readback.
 3. [Core] Descriptor/binding model + textures + graphics command stream
@@ -261,7 +257,7 @@ pure Rust**:
 Owner directive: the Linux D3D12 backend must support NVIDIA, AMD and Intel
 (not NVIDIA-only indefinitely). Reality check recorded up front:
 
-- **Hardware**: itx has ONLY the RTX 5060 (lspci: one VGA, GB206; no AMD/Intel
+- **Hardware**: the test host has ONLY the RTX 5060 (lspci: one VGA, GB206; no AMD/Intel
   iGPU). The Mac is Apple silicon. We have NO AMD/Intel GPU on hand — device
   validation for those vendors needs borrowed/remote hardware or trusting
   reference data. Stated plainly, not hidden.
@@ -277,7 +273,7 @@ Owner directive: the Linux D3D12 backend must support NVIDIA, AMD and Intel
   NDX12's scaffolds as starting points, not as proven code.
 - **Plan** (same lift pattern M1L proved on NVIDIA: gates + retarget + ABI
   re-pin + exec-harness):
-  1. NVIDIA first (in progress): M1L timed harness on itx → head-to-head vs
+  1. NVIDIA first (in progress): M1L timed harness on the test host → head-to-head vs
      NDX12 benchmark v0.1.9 on the same RTX 5060.
   2. AMD: KFD (amdgpu compute queues via /dev/kfd — a clean userspace HSA
      interface, unlike NVIDIA's RM ioctl maze) + ACO (NIR→AMDGPU ISA).
