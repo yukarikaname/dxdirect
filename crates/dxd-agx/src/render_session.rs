@@ -26,9 +26,8 @@
 //! macOS-only (IOKit). The capture parser ([`crate::cap`]) is portable.
 
 use crate::cap::{
-    self, AddrMap, CapCall, CapEvent, CapMemory, CapTrap, CAP_MEMORY_EXPECTED,
-    CAP_MEMORY_RESOURCE, CAP_MEMORY_TRAP_AUX, SEL_NEW_RESOURCE, SEL_NOTIF_QUEUE, SEL_SHMEM,
-    SEL_QUEUE_CREATE,
+    self, AddrMap, CAP_MEMORY_EXPECTED, CAP_MEMORY_RESOURCE, CAP_MEMORY_TRAP_AUX, CapCall,
+    CapEvent, CapMemory, CapTrap, SEL_NEW_RESOURCE, SEL_NOTIF_QUEUE, SEL_QUEUE_CREATE, SEL_SHMEM,
 };
 use crate::ffi;
 use std::ffi::c_void;
@@ -167,7 +166,11 @@ impl RenderSession {
                 } else {
                     std::ptr::null_mut()
                 },
-                if out_sz > 0 { &mut out_sz } else { std::ptr::null_mut() },
+                if out_sz > 0 {
+                    &mut out_sz
+                } else {
+                    std::ptr::null_mut()
+                },
             )
         };
         if rc != call.rc {
@@ -183,7 +186,8 @@ impl RenderSession {
                     self.addr_map.learn_shmem_maps(&call.cap_struct, live, None);
                 }
                 SEL_NOTIF_QUEUE => {
-                    self.addr_map.learn_shmem_maps(&call.cap_struct, live, Some(0x4000));
+                    self.addr_map
+                        .learn_shmem_maps(&call.cap_struct, live, Some(0x4000));
                 }
                 _ => {}
             }
@@ -231,9 +235,8 @@ impl RenderSession {
                     // SAFETY: `target` is the live mapping of the captured
                     // expected-output word; `mem.data.len()` bytes are
                     // CPU-readable there.
-                    let actual = unsafe {
-                        std::slice::from_raw_parts(target as *const u8, mem.data.len())
-                    };
+                    let actual =
+                        unsafe { std::slice::from_raw_parts(target as *const u8, mem.data.len()) };
                     if actual == mem.data.as_slice() {
                         self.rendered = true;
                         self.observed = actual.to_vec();

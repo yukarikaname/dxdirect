@@ -189,7 +189,11 @@ pub fn parse(data: &[u8]) -> Result<Vec<CapEvent>, CapError> {
                 let client_type = r.u32()?;
                 let rc = r.i32()?;
                 let conn = r.u32()?;
-                events.push(CapEvent::Open(CapOpen { client_type, rc, conn }));
+                events.push(CapEvent::Open(CapOpen {
+                    client_type,
+                    rc,
+                    conn,
+                }));
             }
             CAP_CALL => {
                 r.read(3)?; // pad
@@ -249,7 +253,11 @@ pub fn parse(data: &[u8]) -> Result<Vec<CapEvent>, CapError> {
                 let address = r.u64()?;
                 let size = r.u64()? as usize;
                 let data = r.bytes(size)?;
-                events.push(CapEvent::Memory(CapMemory { kind, address, data }));
+                events.push(CapEvent::Memory(CapMemory {
+                    kind,
+                    address,
+                    data,
+                }));
             }
             other => return Err(CapError::BadType(other)),
         }
@@ -292,7 +300,11 @@ impl AddrMap {
             return false;
         }
         let learned = self.add(old, new);
-        if !self.ranges.iter().any(|&(o, n, s)| o == old && n == new && s == size) {
+        if !self
+            .ranges
+            .iter()
+            .any(|&(o, n, s)| o == old && n == new && s == size)
+        {
             self.ranges.push((old, new, size));
             return true;
         }
@@ -416,7 +428,10 @@ mod tests {
         buf[8..16].copy_from_slice(&0u64.to_le_bytes());
         let patched = m.patch_u64_buf(&mut buf);
         assert_eq!(patched, vec![(0, 0x1111_0000, 0x2222_0000)]);
-        assert_eq!(u64::from_le_bytes(buf[0..8].try_into().unwrap()), 0x2222_0000);
+        assert_eq!(
+            u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            0x2222_0000
+        );
     }
 
     #[test]
