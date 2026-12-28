@@ -10,6 +10,7 @@
 
 pub mod m1l;
 pub mod rm;
+pub mod uvm;
 
 use super::vendor::{
     CompiledProgram, DispatchArgs, GpuMem, Result, Submission, VendorDevice, VendorError, VendorKind,
@@ -20,10 +21,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Caller-chosen RM handles for the identity chain (the client handle is
-/// assigned by RM; device/subdevice/memory handles are caller picks).
+/// assigned by RM; device/subdevice/vaspace/memory handles are caller picks).
 const H_DEVICE: u32 = 0x10;
 const H_SUBDEVICE: u32 = 0x11;
+const H_VASPACE: u32 = 0x12;
 const FIRST_MEMORY_HANDLE: u32 = 0x13;
+
+/// GPU virtual address allocations start at a 2 MiB aligned slot.
+const GPU_VA_ALIGN: u64 = 1 << 21;
 
 /// CPU mapping address space for this process. Fixed-address reservations
 /// are placed from here upward, one 2 MiB slot per allocation.
@@ -53,6 +58,8 @@ struct Allocation {
     size: u64,
     /// Fixed CPU mapping when mapped through this session.
     mapping: Option<CpuMapping>,
+    /// GPU virtual address when mapped through UVM (external range).
+    gpu_va: Option<u64>,
 }
 
 /// Native NVIDIA device over one RM session.
@@ -63,6 +70,10 @@ pub struct NvidiaM1l {
     next_memory_handle: u32,
     next_map_base: u64,
     map_base_limit: u64,
+    /// GPU VA bump pointer and exclusive upper bound (both 0 when UVM is
+    /// not registered on the session).
+    next_gpu_va: u64,
+    gpu_va_limit: u64,
 }
 
 impl NvidiaM1l {
@@ -79,6 +90,16 @@ impl NvidiaM1l {
         session
             .alloc_subdevice(H_SUBDEVICE, 0)
             .map_err(|e| rm_error("alloc subdevice", e))?;
+        session.init_uvm().map_err(|e| rm_error("init uvm", e))?;
+        session
+            .register_gpu()
+            .map_err(|e| rm_error("register gpu", e))?;
+        session
+            .alloc_vaspace(H_VASPACE)
+            .map_err(|e| rm_error("alloc vaspace", e))?;
+        session
+            .register_vaspace()
+            .map_err(|e| rm_error("register vaspace", e))?;
         let card = session.card();
         let name = format!(
             "NVIDIA {:04x}:{:04x} at {:04x}:{:02x}:{:02x}.{}",
@@ -103,6 +124,18 @@ impl NvidiaM1l {
     fn from_session_with_name(session: rm::RmSession, device_name: String) -> Self {
         let region = NEXT_MAP_REGION.fetch_add(1, Ordering::Relaxed) % MAP_REGIONS;
         let map_base_start = MAP_BASE_START + region * MAP_REGION_SIZE;
+        let (next_gpu_va, gpu_va_limit) = match session.va_space() {
+            Some((base, limit)) => {
+                let align = GPU_VA_ALIGN - 1;
+                let start = base
+                    .max(rm::PAGE)
+                    .checked_add(align)
+                    .map(|v| v & !align)
+                    .unwrap_or(0);
+                (start, limit)
+            }
+            None => (0, 0),
+        };
         Self {
             device_name,
             session,
@@ -110,7 +143,13 @@ impl NvidiaM1l {
             next_memory_handle: FIRST_MEMORY_HANDLE,
             next_map_base: map_base_start,
             map_base_limit: map_base_start + MAP_REGION_SIZE,
+            next_gpu_va,
+            gpu_va_limit,
         }
+    }
+
+    fn uvm_enabled(&self) -> bool {
+        self.gpu_va_limit != 0
     }
 
     /// The M1L knowledge bundle (constants + protocol record).
@@ -130,6 +169,7 @@ impl NvidiaM1l {
             if h == 0
                 || h == H_DEVICE
                 || h == H_SUBDEVICE
+                || h == H_VASPACE
                 || h == self.session.client_handle()
             {
                 continue;
@@ -269,18 +309,22 @@ impl Drop for NvidiaM1l {
         // the remaining objects when the descriptors close.
         let handles: Vec<u32> = self.allocations.keys().copied().collect();
         for h in handles {
-            if let Some(alloc) = self.allocations.remove(&h)
-                && let Some(mapping) = alloc.mapping
-            {
-                let _ = self.session.release(mapping.base, alloc.size);
+            if let Some(alloc) = self.allocations.remove(&h) {
+                if let Some(gpu_va) = alloc.gpu_va {
+                    let _ = self.session.free_external_range(gpu_va);
+                }
+                if let Some(mapping) = alloc.mapping {
+                    let _ = self.session.release(mapping.base, alloc.size);
+                    let _ = self
+                        .session
+                        .unmap_cpu(H_DEVICE, h, mapping.rm_address, mapping.fd);
+                }
                 let _ = self
                     .session
-                    .unmap_cpu(H_DEVICE, h, mapping.rm_address, mapping.fd);
+                    .free_object(self.session.client_handle(), H_DEVICE, h);
             }
-            let _ = self
-                .session
-                .free_object(self.session.client_handle(), H_DEVICE, h);
         }
+        self.session.uvm_teardown();
         let client = self.session.client_handle();
         let _ = self.session.free_object(client, H_DEVICE, H_SUBDEVICE);
         let _ = self.session.free_object(client, client, H_DEVICE);
@@ -304,23 +348,75 @@ impl VendorDevice for NvidiaM1l {
                 "allocation size must be non-zero and below 1 TiB",
             ));
         }
+        let gpu_base = if self.uvm_enabled() {
+            let end = self
+                .next_gpu_va
+                .checked_add(aligned)
+                .ok_or(VendorError::Internal(
+                    "GPU virtual address space overflow",
+                ))?;
+            if self.next_gpu_va == 0 || end > self.gpu_va_limit {
+                return Err(VendorError::Internal(
+                    "GPU virtual address space exhausted",
+                ));
+            }
+            Some(self.next_gpu_va)
+        } else {
+            None
+        };
         let handle = self.next_handle();
         let allocation = self
             .session
             .alloc_memory(H_DEVICE, handle, aligned, false)
             .map_err(|e| rm_error("alloc memory", e))?;
         let returned = allocation.size;
+        let gpu_va = if let Some(base) = gpu_base {
+            let end = base
+                .checked_add(returned)
+                .ok_or(VendorError::Internal("GPU virtual address space overflow"))?;
+            if end > self.gpu_va_limit {
+                let _ = self
+                    .session
+                    .free_object(self.session.client_handle(), H_DEVICE, handle);
+                return Err(VendorError::Internal(
+                    "GPU virtual address space exhausted",
+                ));
+            }
+            if let Err(e) = self.session.create_external_range(base, returned) {
+                let _ = self
+                    .session
+                    .free_object(self.session.client_handle(), H_DEVICE, handle);
+                return Err(rm_error("uvm create external range", e));
+            }
+            if let Err(e) = self.session.map_external_allocation(
+                base,
+                returned,
+                0,
+                handle,
+                uvm::UVM_MAPPING_TYPE_READ_WRITE_ATOMIC,
+            ) {
+                let _ = self.session.free_external_range(base);
+                let _ = self
+                    .session
+                    .free_object(self.session.client_handle(), H_DEVICE, handle);
+                return Err(rm_error("uvm map external allocation", e));
+            }
+            self.next_gpu_va = end;
+            Some(base)
+        } else {
+            None
+        };
         self.allocations.insert(
             handle,
             Allocation {
                 size: returned,
                 mapping: None,
+                gpu_va,
             },
         );
         Ok(GpuMem {
             handle: handle as u64,
-            // GPU virtual addresses arrive with the UVM mapping layer.
-            gpu_va: 0,
+            gpu_va: gpu_va.unwrap_or(0),
             size: returned,
             cpu_ptr: None,
         })
@@ -328,12 +424,21 @@ impl VendorDevice for NvidiaM1l {
 
     fn free_gpu(&mut self, mem: &GpuMem) -> Result<()> {
         let (h, len) = self.allocation_len(mem.handle)?;
-        let mapped = self
-            .allocations
-            .get(&h)
-            .and_then(|alloc| alloc.mapping)
-            .is_some();
-        if mapped {
+        let (mapping, gpu_va) = {
+            let alloc = self
+                .allocations
+                .get(&h)
+                .ok_or(VendorError::Internal("unknown NVIDIA allocation handle"))?;
+            (alloc.mapping, alloc.gpu_va)
+        };
+        // Reverse of the acquisition order: drop the GPU mapping first,
+        // then the CPU mapping, then the RM memory object.
+        if let Some(gpu_va) = gpu_va {
+            self.session
+                .free_external_range(gpu_va)
+                .map_err(|e| rm_error("uvm free", e))?;
+        }
+        if mapping.is_some() {
             self.unmap_handle(h, len, None)?;
         }
         self.allocations.remove(&h);

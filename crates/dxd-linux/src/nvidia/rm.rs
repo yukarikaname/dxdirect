@@ -30,6 +30,8 @@ use std::io;
 use std::mem::size_of;
 use std::os::raw::{c_char, c_int, c_ulong, c_void};
 
+use super::uvm::UvmState;
+
 /// `NV_OK` RM status.
 pub const NV_OK: u32 = 0;
 /// RM status returned when a device is already initialized elsewhere.
@@ -87,8 +89,8 @@ const MAP_FIXED: c_int = 0x10;
 const MAP_NORESERVE: c_int = 0x4000;
 const MAP_FIXED_NOREPLACE: c_int = 0x100000;
 
-const O_RDWR: c_int = 0x2;
-const O_CLOEXEC: c_int = 0x80000;
+pub(crate) const O_RDWR: c_int = 0x2;
+pub(crate) const O_CLOEXEC: c_int = 0x80000;
 
 const NVIDIA_CHRDEV_MAJOR: u32 = 195;
 
@@ -121,7 +123,7 @@ impl std::error::Error for RmError {}
 
 pub type RmResult<T> = Result<T, RmError>;
 
-fn io_err(op: &'static str, source: io::Error) -> RmError {
+pub(crate) fn io_err(op: &'static str, source: io::Error) -> RmError {
     RmError::Io { op, source }
 }
 
@@ -325,7 +327,7 @@ struct Nvos00 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-struct Nvos21 {
+pub(crate) struct Nvos21 {
     h_root: u32,
     h_object_parent: u32,
     h_object_new: u32,
@@ -333,6 +335,18 @@ struct Nvos21 {
     p_alloc_parms: u64,
     params_size: u32,
     status: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Nvos54 {
+    pub h_client: u32,
+    pub h_object: u32,
+    pub cmd: u32,
+    pub flags: u32,
+    pub params: u64,
+    pub params_size: u32,
+    pub status: u32,
 }
 
 #[repr(C)]
@@ -500,15 +514,16 @@ pub struct MappedCpu {
 /// once an ioctl fails after the driver may have acted, the session is
 /// poisoned and refuses further calls.
 pub struct RmSession {
-    ops: Box<dyn RmOps>,
+    pub(crate) ops: Box<dyn RmOps>,
     ctl_path: String,
-    ctl_fd: i32,
+    pub(crate) ctl_fd: i32,
     dev_fd: i32,
-    h_client: u32,
-    h_device: Option<u32>,
-    h_subdevice: Option<u32>,
+    pub(crate) h_client: u32,
+    pub(crate) h_device: Option<u32>,
+    pub(crate) h_subdevice: Option<u32>,
     card: CardId,
-    failed: bool,
+    pub(crate) failed: bool,
+    pub(crate) uvm: UvmState,
 }
 
 impl Drop for RmSession {
@@ -559,6 +574,7 @@ impl RmSession {
                 fb_size: 0,
             },
             failed: false,
+            uvm: UvmState::new(),
         };
         if let Err(error) = session.identify(expected_vendor, expected_device) {
             session.teardown();
@@ -967,8 +983,10 @@ impl RmSession {
         Ok(())
     }
 
-    /// Minimal teardown used on open failure: close the descriptors.
+    /// Minimal teardown used on open failure and in `Drop`: close the
+    /// UVM descriptors and then the RM descriptors.
     fn teardown(&mut self) {
+        self.uvm.close_fds(self.ops.as_mut());
         if self.dev_fd >= 0 {
             let _ = self.ops.close(self.dev_fd);
             self.dev_fd = -1;
@@ -979,7 +997,7 @@ impl RmSession {
         }
     }
 
-    fn check_alive(&self) -> RmResult<()> {
+    pub(crate) fn check_alive(&self) -> RmResult<()> {
         if self.failed {
             Err(RmError::Device("RM session is poisoned by an earlier failed ioctl"))
         } else {
@@ -1001,7 +1019,92 @@ impl RmSession {
             .map_err(|e| io_err(op, e))
     }
 
-    fn rm_alloc<T>(
+    /// Issue one direct ioctl and poison the session on either a syscall
+    /// error or a non-zero return code.
+    pub(crate) fn ioctl_checked<T>(
+        &mut self,
+        fd: i32,
+        request: u64,
+        value: &mut T,
+        op: &'static str,
+    ) -> RmResult<()> {
+        let rc = match self.ioctl_value(fd, request, value, None, op) {
+            Ok(rc) => rc,
+            Err(error) => {
+                self.failed = true;
+                return Err(error);
+            }
+        };
+        if rc != 0 {
+            self.failed = true;
+            return Err(RmError::Ioctl { op, rc });
+        }
+        Ok(())
+    }
+
+    /// Issue an `NVOS54` RM control call with an indirect parameter block.
+    pub(crate) fn rm_control<T>(
+        &mut self,
+        h_object: u32,
+        cmd: u32,
+        params: &mut T,
+        op: &'static str,
+    ) -> RmResult<()> {
+        self.check_alive()?;
+        let params_size = size_of::<T>() as u32;
+        if params_size == 0 || params_size >= 16384 {
+            return Err(RmError::Invalid("control parameter block has invalid size"));
+        }
+        let mut envelope = Nvos54 {
+            h_client: self.h_client,
+            h_object,
+            cmd,
+            flags: 0,
+            params: 0,
+            params_size,
+            status: 0,
+        };
+        let ptr_offset = std::mem::offset_of!(Nvos54, params);
+        let rc = {
+            let data = as_bytes_mut(&mut envelope);
+            let aux = as_bytes_mut(params);
+            match self.ops.ioctl(
+                self.ctl_fd,
+                IOCTL_RM_CONTROL,
+                data,
+                Some((ptr_offset, aux)),
+            ) {
+                Ok(rc) => rc,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(io_err(op, e));
+                }
+            }
+        };
+        if rc != 0 {
+            self.failed = true;
+            return Err(RmError::Ioctl { op, rc });
+        }
+        if envelope.status != NV_OK {
+            self.failed = true;
+            return Err(RmError::Status {
+                op,
+                status: envelope.status,
+            });
+        }
+        if envelope.h_client != self.h_client
+            || envelope.h_object != h_object
+            || envelope.cmd != cmd
+            || envelope.flags != 0
+            || envelope.params_size != params_size
+        {
+            self.failed = true;
+            return Err(RmError::Identity("RM control reply changed the request identity"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rm_alloc<T>(
         &mut self,
         h_root: u32,
         h_parent: u32,

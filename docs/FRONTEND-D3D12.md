@@ -317,3 +317,35 @@ real backend implements it.
       (`--ignored`) is the hardware smoke test — passed on the RTX 5060
       host (driver 620.85.02): alloc 8192 B, map, upload, unmap, remap,
       contents persisted, free.
+13. ✅ F1i native NVIDIA UVM layer: GPU virtual address space + external
+    allocation mappings (`crates/dxd-linux/src/nvidia/uvm.rs`,
+    `nvidia/mod.rs`):
+    - `RmSession` opens `/dev/nvidia-uvm` twice and runs `UVM_INITIALIZE`
+      on the first descriptor plus `UVM_MM_INITIALIZE` (passing the first
+      descriptor as `uvmFd`) on the second; queries the GPU UUID through
+      `NVOS54` `NV2080_CTRL_CMD_GPU_GET_GID_INFO` on the subdevice and
+      calls `UVM_REGISTER_GPU`.
+    - Allocates an externally owned `FERMI_VASPACE_A` RM object under the
+      device, records the page-aligned GPU VA window RM reports, and
+      calls `UVM_REGISTER_GPU_VASPACE`. Allocations then use
+      `UVM_CREATE_EXTERNAL_RANGE` on a GPU VA slot plus
+      `UVM_MAP_EXTERNAL_ALLOCATION` (`UvmGpuMappingType` 1 =
+      ReadWriteAtomic) with the RM memory handle; `UVM_FREE` releases the
+      range and mapping together before the RM object is freed.
+    - `NvidiaM1l::open` performs the full RM + UVM bring-up; `alloc_gpu`
+      assigns GPU VAs from the registered window (2 MiB aligned start,
+      bump by RM-returned size), maps the external range and returns the
+      non-zero `GpuMem.gpu_va`; `free_gpu`/`Drop` release in reverse
+      acquisition order (UVM range, CPU mapping, RM memory), and teardown
+      unregisters the VASpace, frees the VASpace object, unregisters the
+      GPU, closes the UVM descriptors, then frees subdevice/device/client.
+      Any post-start UVM ioctl failure poisons the session (no retry, no
+      cleanup ioctls; descriptors are closed on drop).
+    - Tests: `tests/uvm.rs` (6) + `tests/nvidia_uvm.rs` (4) over the
+      shared mock covering UVM wire layouts, descriptor/ioctl ordering,
+      VASpace reply handling, span/argument validation before any ioctl,
+      failure poisoning and reverse teardown; `tests/nvidia_hw.rs`
+      (`--ignored`) adds a UVM external-allocation round trip — passed on
+      the RTX 5060 host (driver 620.85.02): 8192 B at GPU VA
+      `0x200000`, 65536 B at `0x202000`, upload/download both, free, clean
+      teardown.

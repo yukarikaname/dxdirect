@@ -49,17 +49,24 @@ to it on Linux. Today it provides:
   buffer, viewport/scissor, vertex/index buffer ranges) and remain no-ops
   until the vendor graphics packet lowering lands.
 
-`NvidiaM1l` now owns a native RM session (`nvidia/rm.rs`): card
-identity, client/device/subdevice, `NV01_MEMORY_SYSTEM` allocations and
-`NVOS33`/`NVOS34` CPU mappings (fresh descriptor per mapping), and
-implements `alloc_gpu` / `map_cpu` / `unmap_cpu` / `upload` / `download` /
-`free_gpu` over it. Verified by an ignored hardware smoke test on the
-RTX 5060 test host (driver 620.85.02). `GpuMem.gpu_va` is still 0 and
-`load_program` / `submit_compute` / `wait` remain `Unsupported`.
+`NvidiaM1l` now owns a native RM + UVM session (`nvidia/rm.rs`,
+`nvidia/uvm.rs`): card identity, client/device/subdevice,
+`NV01_MEMORY_SYSTEM` allocations, `NVOS33`/`NVOS34` CPU mappings (fresh
+descriptor per mapping), UVM initialization on two `/dev/nvidia-uvm`
+descriptors, GPU UUID registration, an externally owned
+`FERMI_VASPACE_A` registered with UVM, and per-allocation
+`UVM_CREATE_EXTERNAL_RANGE` + `UVM_MAP_EXTERNAL_ALLOCATION`
+(ReadWriteAtomic). It implements `alloc_gpu` / `map_cpu` / `unmap_cpu` /
+`upload` / `download` / `free_gpu` over it, with real GPU VAs handed out
+from the registered window and reverse-order teardown. Verified by
+ignored hardware smoke tests on the RTX 5060 test host (driver 620.85.02,
+including 8192 B at GPU VA `0x200000` and 65536 B at `0x202000`).
+`load_program` / `submit_compute` / `wait` remain `Unsupported` until the
+channel/QMD submission layer lands.
 
 Not yet wired: a `ProgramCompiler` implementation for each vendor ISA chain
-(so compute dispatch currently returns `Unsupported` on hardware), UVM GPU
-VA mapping + channel/QMD submission for `NvidiaM1l`, and vendor packets for
+(so compute dispatch currently returns `Unsupported` on hardware),
+channel/GPFIFO submission for `NvidiaM1l`, and vendor packets for
 copies/clears/draws.
 
 ## Status (owner directive 2026-12-27: implement code now, verify on
@@ -107,10 +114,10 @@ Intel (any Gen12+ with i915/xe):
 4. SYNCOBJ_WAIT completion; bit-exact readback discipline.
 
 NVIDIA: the M1L runtime already proved the compute path on the RTX 5060
-test host. The RM session is ported (`nvidia/rm.rs`, F1h); queued next are
-the UVM GPU VA layer, channel/GPFIFO + compute class allocation, QMD 384 B
-submission and completion wait, then the NAK `ProgramCompiler` so
-`LinuxBackend` compute dispatches reach the GPU.
+test host. The RM session and UVM GPU VA layer are ported (`nvidia/rm.rs`,
+F1h; `nvidia/uvm.rs`, F1i); queued next are channel/GPFIFO + compute class
+allocation, QMD 384 B submission and completion wait, then the NAK
+`ProgramCompiler` so `LinuxBackend` compute dispatches reach the GPU.
 
 ## Relationship to the reference tree
 

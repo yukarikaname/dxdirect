@@ -149,13 +149,23 @@ per-mapping-descriptor CPU maps — wired into `NvidiaM1l` for
 alloc/map/upload/download/free; hardware smoke test passed on the RTX 5060
 host (driver 620.85.02).
 
+Landed in dxd-linux (F1i): native UVM layer (`nvidia/uvm.rs`) — UVM
+initialize + MM initialize on two `/dev/nvidia-uvm` descriptors, GPU UUID
+via `NVOS54` `NV2080_CTRL_CMD_GPU_GET_GID_INFO`, `UVM_REGISTER_GPU`,
+externally owned `FERMI_VASPACE_A` + `UVM_REGISTER_GPU_VASPACE`,
+`UVM_CREATE_EXTERNAL_RANGE` / `UVM_MAP_EXTERNAL_ALLOCATION` / `UVM_FREE`
+with `ReadWriteAtomic` mappings, and reverse teardown. `NvidiaM1l` brings
+UVM up in `open`, hands out real GPU VAs from the registered window and
+maps every allocation. Hardware smoke test passed on the RTX 5060 host:
+8192 B at `0x200000`, 65536 B at `0x202000`, upload/download and free.
+
 Remaining for M1L execution (next increment):
 
-- dxd-linux compute path: UVM layer (`/dev/nvidia-uvm` initialize,
-  register GPU/VASpace, external range + map external allocation) for real
-  GPU VAs, then channel/GPFIFO allocation, compute class 0xCEC0 allocation,
-  QMD 384 B submission and completion wait; `load_program`/`submit_compute`/
-  `wait` still return `Unsupported`. Then wire a NAK `ProgramCompiler` for
+- dxd-linux compute path: channel/GPFIFO + TSG/USERMODE/VASpace handle
+  allocation, context buffer query (`NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO`)
+  and `UVM_REGISTER_CHANNEL`, compute class 0xCEC0 allocation, QMD 384 B
+  submission and completion wait; `load_program`/`submit_compute`/`wait`
+  still return `Unsupported`. Then wire a NAK `ProgramCompiler` for
   `LinuxBackend` so a compute `Dispatch` reaches the GPU.
 - Graphics: vendor 3D class / graphics packet lowering for `Draw` /
   `DrawIndexed` (currently validated no-ops) toward the first D3D12 triangle.

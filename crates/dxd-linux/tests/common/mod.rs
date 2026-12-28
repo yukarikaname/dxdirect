@@ -6,14 +6,23 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use dxd_linux::nvidia::rm::{
-    self, IOCTL_CARD_INFO, IOCTL_REGISTER_FD, IOCTL_RM_ALLOC_NVOS21, IOCTL_RM_FREE,
-    IOCTL_RM_MAP_MEMORY_FD, IOCTL_RM_UNMAP_MEMORY, NV01_DEVICE_0, NV01_MEMORY_SYSTEM, NV_OK,
-    RmOps, RmSession,
+    self, IOCTL_CARD_INFO, IOCTL_REGISTER_FD, IOCTL_RM_ALLOC_NVOS21, IOCTL_RM_CONTROL,
+    IOCTL_RM_FREE, IOCTL_RM_MAP_MEMORY_FD, IOCTL_RM_UNMAP_MEMORY, NV_OK, NV01_DEVICE_0,
+    NV01_MEMORY_SYSTEM, RmOps, RmSession,
 };
+use dxd_linux::nvidia::uvm;
 
 pub const CTL_FD: i32 = 10;
 pub const DEV_FD: i32 = 11;
 pub const CLIENT_HANDLE: u32 = 0x77;
+pub const UVM_FD: i32 = 20;
+pub const UVM_MM_FD: i32 = 21;
+pub const GPU_UUID: [u8; 16] = [
+    0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01,
+];
+pub const MOCK_VA_BASE: u64 = 0x4000_0000;
+pub const MOCK_VA_LIMIT: u64 = 0x10_0000_0000;
+pub const VAS_HANDLE: u32 = 0x12;
 
 #[derive(Default)]
 pub struct MockState {
@@ -48,6 +57,28 @@ pub struct MockState {
     pub map_reply_address_delta: i64,
     /// Last linear address RM reported in an NVOS33 reply.
     pub last_rm_address: u64,
+    /// Semantic event trace (alloc/free/UVM call order).
+    pub events: Vec<String>,
+    /// RM control calls: (h_object, cmd, parameter block).
+    pub controls: Vec<(u32, u32, Vec<u8>)>,
+    /// GPU UUID reported by the GID control call.
+    pub gpu_uuid: [u8; 16],
+    /// VASpace allocation reply window [va_base, va_limit).
+    pub va_base: u64,
+    pub va_limit: u64,
+    /// VASpace object handle observed in the RM alloc request.
+    pub vas_handle: u32,
+    pub uvm_inited: bool,
+    pub uvm_mm_inited: bool,
+    /// Live UVM external ranges (base, length).
+    pub external_ranges: Vec<(u64, u64)>,
+    /// UVM mapped external allocations:
+    /// (base, length, offset, h_memory, gpu_mapping_type).
+    pub gpu_maps: Vec<(u64, u64, u64, u32, u32)>,
+    /// When set, UVM_CREATE_EXTERNAL_RANGE fails with this rmStatus.
+    pub fail_external_range_status: Option<u32>,
+    /// When set, UVM_MAP_EXTERNAL_ALLOCATION fails with this rmStatus.
+    pub fail_map_external_status: Option<u32>,
 }
 
 impl MockState {
@@ -58,6 +89,9 @@ impl MockState {
             card_minor: 0,
             card_valid: 1,
             rdev_minor: 0,
+            gpu_uuid: GPU_UUID,
+            va_base: MOCK_VA_BASE,
+            va_limit: MOCK_VA_LIMIT,
             ..Self::default()
         }
     }
@@ -88,10 +122,17 @@ impl RmOps for MockOps {
         let mut state = self.state.lock().unwrap();
         let first = !state.opens.iter().any(|(p, _)| p == path);
         state.opens.push((path.to_string(), flags));
+        let uvm_opens = state
+            .opens
+            .iter()
+            .filter(|(p, _)| p == "/dev/nvidia-uvm")
+            .count();
         let fd = match path {
             "/dev/nvidiactl" if first => CTL_FD,
             "/dev/nvidia0" if first => DEV_FD,
-            "/dev/nvidiactl" | "/dev/nvidia0" => {
+            "/dev/nvidia-uvm" if uvm_opens == 1 => UVM_FD,
+            "/dev/nvidia-uvm" if uvm_opens == 2 => UVM_MM_FD,
+            "/dev/nvidiactl" | "/dev/nvidia0" | "/dev/nvidia-uvm" => {
                 let fd = state.fresh_fd.max(12);
                 state.fresh_fd = fd + 1;
                 fd
@@ -115,10 +156,13 @@ impl RmOps for MockOps {
     ) -> io::Result<i32> {
         let mut state = self.state.lock().unwrap();
         state.calls.push(format!("ioctl:{request:#x}"));
-        assert_eq!(indirect.as_ref().map(|(offset, _)| *offset), match request {
-            IOCTL_RM_ALLOC_NVOS21 => Some(16),
-            _ => None,
-        });
+        assert_eq!(
+            indirect.as_ref().map(|(offset, _)| *offset),
+            match request {
+                IOCTL_RM_ALLOC_NVOS21 | IOCTL_RM_CONTROL => Some(16),
+                _ => None,
+            }
+        );
         match request {
             IOCTL_CARD_INFO => {
                 assert_eq!(fd, CTL_FD);
@@ -158,6 +202,7 @@ impl RmOps for MockOps {
                     put_u32(data, 28, status);
                     return Ok(0);
                 }
+                state.events.push(format!("alloc:{h_class:#x}:{h_new:#x}"));
                 match h_class {
                     rm::NV01_ROOT_CLIENT => {
                         assert_eq!(h_root, 0);
@@ -186,6 +231,16 @@ impl RmOps for MockOps {
                         put_u32(aux, 24, 1 << 25); // attr: location PCI
                         put_u32(aux, 32, 6); // format: generic memory
                     }
+                    uvm::FERMI_VASPACE_A => {
+                        assert_eq!(h_root, CLIENT_HANDLE);
+                        assert_eq!(h_parent, 0x10, "vaspace is allocated under the device");
+                        assert_eq!(aux.len(), 56);
+                        assert_eq!(u32_at(aux, 0), 0, "GPU_NEW index");
+                        assert_eq!(u32_at(aux, 4), 8, "externally owned flag");
+                        state.vas_handle = h_new;
+                        aux[8..16].copy_from_slice(&state.va_limit.to_le_bytes());
+                        aux[40..48].copy_from_slice(&state.va_base.to_le_bytes());
+                    }
                     other => panic!("unexpected class {other:#x}"),
                 }
                 put_u32(data, 28, NV_OK);
@@ -194,6 +249,7 @@ impl RmOps for MockOps {
                 assert_eq!(fd, CTL_FD);
                 assert_eq!(data.len(), 16);
                 let entry = (u32_at(data, 0), u32_at(data, 4), u32_at(data, 8));
+                state.events.push(format!("free:{:#x}", entry.2));
                 state.freed.push(entry);
                 put_u32(data, 12, NV_OK);
             }
@@ -212,9 +268,15 @@ impl RmOps for MockOps {
                     map_fd >= 12,
                     "NVOS33 must carry a fresh per-mapping descriptor, got {map_fd}"
                 );
-                state
-                    .maps
-                    .push((h_client, h_device, h_memory, map_fd as u32, offset, length, flags));
+                state.maps.push((
+                    h_client,
+                    h_device,
+                    h_memory,
+                    map_fd as u32,
+                    offset,
+                    length,
+                    flags,
+                ));
                 assert_eq!(base % rm::PAGE, 0);
                 state.pending_maps.insert(base, h_memory);
                 let echo = (length as i64 + state.map_reply_length_delta) as u64;
@@ -241,6 +303,177 @@ impl RmOps for MockOps {
                     // Emulate RM rejecting an unacknowledged linear address.
                     put_u32(data, 24, 0x57);
                 }
+            }
+            IOCTL_RM_CONTROL => {
+                assert_eq!(fd, CTL_FD);
+                assert_eq!(data.len(), 32);
+                let h_client = u32_at(data, 0);
+                let h_object = u32_at(data, 4);
+                let cmd = u32_at(data, 8);
+                let flags = u32_at(data, 12);
+                let params_size = u32_at(data, 24);
+                let (_, aux) = indirect.expect("control call carries parameter block");
+                assert_eq!(aux.len() as u32, params_size);
+                assert_eq!(h_client, CLIENT_HANDLE);
+                assert_eq!(flags, 0);
+                state.controls.push((h_object, cmd, aux.to_vec()));
+                match cmd {
+                    uvm::NV2080_CTRL_CMD_GPU_GET_GID_INFO => {
+                        assert_eq!(h_object, 0x11, "GID query goes to the subdevice");
+                        assert_eq!(aux.len(), 268);
+                        assert_eq!(u32_at(aux, 0), 0, "index");
+                        assert_eq!(u32_at(aux, 4), 2, "GPU/SHA1/binary GID flags");
+                        assert_eq!(u32_at(aux, 8), 16, "GID length");
+                        aux[12..28].copy_from_slice(&state.gpu_uuid);
+                        state.events.push("control:gid_info".to_string());
+                    }
+                    other => panic!("unexpected control command {other:#x}"),
+                }
+                put_u32(data, 28, NV_OK);
+            }
+            uvm::UVM_INITIALIZE => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 16);
+                assert_eq!(u64_at(data, 0), 0, "initialize flags");
+                assert!(!state.uvm_inited, "UVM initialized twice");
+                state.uvm_inited = true;
+                state.events.push("uvm:initialize".to_string());
+                put_u32(data, 8, NV_OK);
+            }
+            uvm::UVM_MM_INITIALIZE => {
+                assert_eq!(fd, UVM_MM_FD);
+                assert_eq!(data.len(), 8);
+                assert_eq!(
+                    u32_at(data, 0) as i32,
+                    UVM_FD,
+                    "uvmFd is the first uvm descriptor"
+                );
+                assert!(state.uvm_inited && !state.uvm_mm_inited);
+                state.uvm_mm_inited = true;
+                state.events.push("uvm:mm_initialize".to_string());
+                put_u32(data, 4, NV_OK);
+            }
+            uvm::UVM_REGISTER_GPU => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 40);
+                assert_eq!(&data[0..16], &state.gpu_uuid);
+                assert_eq!(data[16], 0, "numaEnabled");
+                assert_eq!(u32_at(data, 20), 0, "numaNodeId");
+                assert_eq!(u32_at(data, 24) as i32, CTL_FD, "rmCtrlFd");
+                assert_eq!(u32_at(data, 28), CLIENT_HANDLE, "hClient");
+                assert_eq!(u32_at(data, 32), 0, "hSmcPartRef");
+                state.events.push("uvm:register_gpu".to_string());
+                put_u32(data, 36, NV_OK);
+            }
+            uvm::UVM_REGISTER_GPU_VASPACE => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 32);
+                assert_eq!(&data[0..16], &state.gpu_uuid);
+                assert_eq!(u32_at(data, 16) as i32, CTL_FD, "rmCtrlFd");
+                assert_eq!(u32_at(data, 20), CLIENT_HANDLE, "hClient");
+                assert_eq!(u32_at(data, 24), state.vas_handle, "hVaSpace");
+                assert_ne!(state.vas_handle, 0);
+                state.events.push("uvm:register_vaspace".to_string());
+                put_u32(data, 28, NV_OK);
+            }
+            uvm::UVM_CREATE_EXTERNAL_RANGE => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 24);
+                let base = u64_at(data, 0);
+                let length = u64_at(data, 8);
+                assert_eq!(base % rm::PAGE, 0);
+                assert_eq!(length % rm::PAGE, 0);
+                assert!(base >= state.va_base && base + length <= state.va_limit);
+                state
+                    .events
+                    .push(format!("uvm:create_external_range:{base:#x}:{length:#x}"));
+                if let Some(status) = state.fail_external_range_status.take() {
+                    put_u32(data, 16, status);
+                    return Ok(0);
+                }
+                assert!(
+                    !state
+                        .external_ranges
+                        .iter()
+                        .any(|&(b, l)| { base < b + l && b < base + length }),
+                    "overlapping UVM external range"
+                );
+                state.external_ranges.push((base, length));
+                put_u32(data, 16, NV_OK);
+            }
+            uvm::UVM_MAP_EXTERNAL_ALLOCATION => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 9264);
+                let base = u64_at(data, 0);
+                let length = u64_at(data, 8);
+                let offset = u64_at(data, 16);
+                assert_eq!(offset, 0);
+                assert_eq!(
+                    &data[24..40],
+                    &state.gpu_uuid,
+                    "perGpuAttributes[0].gpuUuid"
+                );
+                let mapping_type = u32_at(data, 40);
+                assert!((1..=3).contains(&mapping_type));
+                assert_eq!(u32_at(data, 44), 0, "caching default");
+                assert_eq!(u32_at(data, 48), 0, "format default");
+                assert_eq!(u32_at(data, 52), 0, "element bits default");
+                assert_eq!(u32_at(data, 56), 0, "compression default");
+                assert_eq!(u64_at(data, 9240), 1, "gpuAttributesCount");
+                assert_eq!(u32_at(data, 9248) as i32, CTL_FD);
+                assert_eq!(u32_at(data, 9252), CLIENT_HANDLE);
+                let h_memory = u32_at(data, 9256);
+                assert_eq!(
+                    state
+                        .external_ranges
+                        .iter()
+                        .any(|&(b, l)| b == base && l == length),
+                    true,
+                    "map requires a matching external range"
+                );
+                state.events.push(format!(
+                    "uvm:map_external:{base:#x}:{length:#x}:{h_memory:#x}:{mapping_type}"
+                ));
+                if let Some(status) = state.fail_map_external_status.take() {
+                    put_u32(data, 9260, status);
+                    return Ok(0);
+                }
+                state
+                    .gpu_maps
+                    .push((base, length, offset, h_memory, mapping_type));
+                put_u32(data, 9260, NV_OK);
+            }
+            uvm::UVM_FREE => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 16);
+                let base = u64_at(data, 0);
+                let index = state
+                    .external_ranges
+                    .iter()
+                    .position(|&(b, _)| b == base)
+                    .expect("free of unknown external range");
+                state.external_ranges.remove(index);
+                state.gpu_maps.retain(|&(b, _, _, _, _)| b != base);
+                state.events.push(format!("uvm:free:{base:#x}"));
+                put_u32(data, 8, NV_OK);
+            }
+            uvm::UVM_UNREGISTER_GPU_VASPACE => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 20);
+                assert_eq!(&data[0..16], &state.gpu_uuid);
+                assert!(
+                    state.external_ranges.is_empty(),
+                    "ranges freed before unregister"
+                );
+                state.events.push("uvm:unregister_vaspace".to_string());
+                put_u32(data, 16, NV_OK);
+            }
+            uvm::UVM_UNREGISTER_GPU => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 20);
+                assert_eq!(&data[0..16], &state.gpu_uuid);
+                state.events.push("uvm:unregister_gpu".to_string());
+                put_u32(data, 16, NV_OK);
             }
             other => panic!("unexpected ioctl request {other:#x}"),
         }
@@ -280,9 +513,7 @@ impl RmOps for MockOps {
         // SAFETY: a fixed anonymous mapping replaces any existing mapping
         // at the test-chosen address; the caller owns the returned range.
         let real_flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
-        let result = unsafe {
-            libc::mmap(addr as *mut libc::c_void, len, prot, real_flags, -1, 0)
-        };
+        let result = unsafe { libc::mmap(addr as *mut libc::c_void, len, prot, real_flags, -1, 0) };
         if result == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
