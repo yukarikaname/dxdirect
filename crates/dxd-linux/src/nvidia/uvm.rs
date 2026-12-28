@@ -242,6 +242,9 @@ pub(crate) struct UvmState {
     va_limit: u64,
     gpu_registered: bool,
     vaspace_registered: bool,
+    /// Channels registered with UVM in registration order (teardown
+    /// unregisters them in reverse before the VASpace is torn down).
+    channels: Vec<u32>,
 }
 
 impl UvmState {
@@ -255,6 +258,7 @@ impl UvmState {
             va_limit: 0,
             gpu_registered: false,
             vaspace_registered: false,
+            channels: Vec::new(),
         }
     }
 
@@ -647,6 +651,88 @@ impl RmSession {
         Ok(())
     }
 
+    /// Register a channel context region `[base, base + length)` with UVM
+    /// (`UVM_REGISTER_CHANNEL`). The caller must already have allocated the
+    /// channel object, and the span must lie inside the registered GPU VA
+    /// window and not overlap any mapped allocation.
+    pub fn register_channel(&mut self, base: u64, length: u64, h_channel: u32) -> RmResult<()> {
+        self.check_alive()?;
+        if !self.uvm_ready() {
+            return Err(RmError::Invalid("UVM VASpace must be registered first"));
+        }
+        if h_channel == 0 {
+            return Err(RmError::Invalid("channel handle must be non-zero"));
+        }
+        if self.uvm.channels.contains(&h_channel) {
+            return Err(RmError::Invalid("channel is already registered with UVM"));
+        }
+        self.check_in_va(base, length)?;
+        let gpu_uuid = self
+            .uvm
+            .gpu_uuid
+            .ok_or(RmError::Invalid("GPU must be registered with UVM first"))?;
+        let mut params = UvmRegisterChannelParams {
+            gpu_uuid,
+            rm_ctrl_fd: self.ctl_fd,
+            h_client: self.h_client,
+            h_channel,
+            _pad0: 0,
+            base,
+            length,
+            rm_status: 0,
+            _pad1: 0,
+        };
+        self.ioctl_checked(
+            self.uvm.uvm_fd,
+            UVM_REGISTER_CHANNEL,
+            &mut params,
+            "uvm register channel",
+        )?;
+        self.uvm_status(params.rm_status, "uvm register channel")?;
+        if params.gpu_uuid != gpu_uuid
+            || params.rm_ctrl_fd != self.ctl_fd
+            || params.h_client != self.h_client
+            || params.h_channel != h_channel
+            || params.base != base
+            || params.length != length
+        {
+            self.failed = true;
+            return Err(RmError::Identity(
+                "UVM register channel reply changed the request identity",
+            ));
+        }
+        self.uvm.channels.push(h_channel);
+        Ok(())
+    }
+
+    /// `UVM_UNREGISTER_CHANNEL` for a channel registered on this session.
+    pub fn unregister_channel(&mut self, h_channel: u32) -> RmResult<()> {
+        self.check_alive()?;
+        if !self.uvm.channels.contains(&h_channel) {
+            return Err(RmError::Invalid("channel is not registered with UVM"));
+        }
+        let mut params = UvmUnregisterChannelParams {
+            h_client: self.h_client,
+            h_channel,
+            rm_status: 0,
+        };
+        self.ioctl_checked(
+            self.uvm.uvm_fd,
+            UVM_UNREGISTER_CHANNEL,
+            &mut params,
+            "uvm unregister channel",
+        )?;
+        self.uvm_status(params.rm_status, "uvm unregister channel")?;
+        if params.h_client != self.h_client || params.h_channel != h_channel {
+            self.failed = true;
+            return Err(RmError::Identity(
+                "UVM unregister channel reply changed the request identity",
+            ));
+        }
+        self.uvm.channels.retain(|&h| h != h_channel);
+        Ok(())
+    }
+
     /// `UVM_UNREGISTER_GPU_VASPACE` for the registered GPU/VASpace pair.
     pub fn unregister_vaspace(&mut self) -> RmResult<()> {
         self.check_alive()?;
@@ -716,7 +802,13 @@ impl RmSession {
     /// UVM descriptors; a poisoned session skips the ioctls entirely.
     pub fn uvm_teardown(&mut self) {
         if !self.failed {
-            if self.uvm.vaspace_registered && self.unregister_vaspace().is_err() {
+            while let Some(&h_channel) = self.uvm.channels.last() {
+                if self.unregister_channel(h_channel).is_err() {
+                    self.failed = true;
+                    break;
+                }
+            }
+            if !self.failed && self.uvm.vaspace_registered && self.unregister_vaspace().is_err() {
                 self.failed = true;
             }
             if !self.failed && self.uvm.h_vas.is_some() {
@@ -740,6 +832,7 @@ impl RmSession {
         self.uvm.va_limit = 0;
         self.uvm.gpu_registered = false;
         self.uvm.vaspace_registered = false;
+        self.uvm.channels.clear();
     }
 
     /// GPU virtual address window `[va_base, va_limit)` reported by RM,

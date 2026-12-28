@@ -159,14 +159,26 @@ UVM up in `open`, hands out real GPU VAs from the registered window and
 maps every allocation. Hardware smoke test passed on the RTX 5060 host:
 8192 B at `0x200000`, 65536 B at `0x202000`, upload/download and free.
 
+Landed in dxd-linux (F1j): native channel/GPFIFO bring-up
+(`nvidia/channel.rs`, `nvidia/mod.rs`) — the full proven object chain:
+`TURING_USERMODE_A` (doorbell at usermode+0x90, USERD `GPGet`/`GPPut` at
+0x88/0x8c), `KEPLER_CHANNEL_GROUP_A` + `FERMI_CONTEXT_SHARE_A` under the
+VASpace, `AMPERE_CHANNEL_GPFIFO_A` (8-entry ring, USERD memory,
+`0x01000040` flag word, `subDeviceId = 1 << slot`), compute GR 0xCEC0
+under the channel, `GET_CTX_BUFFER_SIZE` → 2 MiB-rounded region +
+`UVM_REGISTER_CHANNEL`, work submit token and `GPFIFO_SCHEDULE` enable.
+`bring_up_channel` / `tear_down_channel` with stepwise rollback and
+poisoning discipline. Hardware smoke passed on the RTX 5060 host: region
+62,914,560 B (identical to the reference probe), token 0x40000010, USERD
+empty, clean teardown — no engine work published.
+
 Remaining for M1L execution (next increment):
 
-- dxd-linux compute path: channel/GPFIFO + TSG/USERMODE/VASpace handle
-  allocation, context buffer query (`NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO`)
-  and `UVM_REGISTER_CHANNEL`, compute class 0xCEC0 allocation, QMD 384 B
-  submission and completion wait; `load_program`/`submit_compute`/`wait`
-  still return `Unsupported`. Then wire a NAK `ProgramCompiler` for
-  `LinuxBackend` so a compute `Dispatch` reaches the GPU.
+- dxd-linux compute path: QMD 384 B pushbuffer submission (ring entry +
+  GPFIFO entry + doorbell publication + semaphore completion wait) on top
+  of the F1j channel; `load_program`/`submit_compute`/`wait` still return
+  `Unsupported`. Then wire a NAK `ProgramCompiler` for `LinuxBackend` so a
+  compute `Dispatch` reaches the GPU.
 - Graphics: vendor 3D class / graphics packet lowering for `Draw` /
   `DrawIndexed` (currently validated no-ops) toward the first D3D12 triangle.
 

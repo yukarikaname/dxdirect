@@ -114,9 +114,11 @@ Intel (any Gen12+ with i915/xe):
 4. SYNCOBJ_WAIT completion; bit-exact readback discipline.
 
 NVIDIA: the M1L runtime already proved the compute path on the RTX 5060
-test host. The RM session and UVM GPU VA layer are ported (`nvidia/rm.rs`,
-F1h; `nvidia/uvm.rs`, F1i); queued next are channel/GPFIFO + compute class
-allocation, QMD 384 B submission and completion wait, then the NAK
+test host. The RM session (`nvidia/rm.rs`, F1h), UVM GPU VA layer
+(`nvidia/uvm.rs`, F1i) and channel/GPFIFO bring-up (`nvidia/channel.rs`,
+F1j — USERMODE/TSG/context/channel/compute chain, context region, token,
+schedule enable; hardware-verified on the RTX 5060) are ported. Queued
+next: QMD 384 B pushbuffer submission + completion wait, then the NAK
 `ProgramCompiler` so `LinuxBackend` compute dispatches reach the GPU.
 
 ## Relationship to the reference tree

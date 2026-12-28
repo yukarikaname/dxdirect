@@ -5,9 +5,11 @@
 //!
 //!   cargo test -p dxd-linux --test nvidia_hw -- --ignored --nocapture
 //!
-//! Neither test submits GPU engine work, so they cannot hang the card.
-//! They exercise the identity / system-memory / UVM GPU-VA path only.
+//! No test submits GPU engine work (no GPPut/doorbell publication), so
+//! they cannot hang the card. They exercise the identity / system-memory /
+//! UVM GPU-VA / channel bring-up path only.
 
+use dxd_linux::nvidia::channel;
 use dxd_linux::nvidia::NvidiaM1l;
 use dxd_linux::vendor::VendorDevice;
 
@@ -92,4 +94,48 @@ fn uvm_gpu_va_external_allocation_roundtrip() {
     dev.free_gpu(&b).expect("free b");
     drop(dev);
     println!("UVM GPU VA external allocation roundtrip: OK");
+}
+
+#[test]
+#[ignore = "requires /dev/nvidiactl + /dev/nvidiaN + /dev/nvidia-uvm on a Linux host"]
+fn channel_bringup_smoke() {
+    let mut dev = open_nvidia();
+    println!("device: {} card: {:?}", dev.device_name(), dev.card());
+
+    // Full proven channel profile: USERMODE + TSG + context share +
+    // channel + compute GR + ctx region + token + schedule enable. No
+    // work is published (no GPPut/doorbell writes), so this cannot hang
+    // the card.
+    let binding = dev.bring_up_channel().expect("channel bring-up");
+    println!(
+        "channel: usermode={:#x} tsg={:#x} ctx={:#x} chan={:#x} compute={:#x}",
+        binding.h_usermode, binding.h_tsg, binding.h_context, binding.h_channel, binding.h_compute
+    );
+    println!(
+        "usermode: base={:#x} doorbell={:#x}",
+        binding.usermode_base, binding.doorbell
+    );
+    println!(
+        "arena: handle={:#x} gpu_va={:#x} ring={:#x}",
+        binding.arena_handle, binding.arena_gpu_va, binding.ring_gpu_va
+    );
+    println!(
+        "region: base={:#x} length={} token={:#x}",
+        binding.region_base, binding.region_length, binding.token
+    );
+    assert_ne!(binding.token, 0, "RM must return a non-zero work submit token");
+    assert!(binding.region_length >= 2 * 1024 * 1024);
+    assert_eq!(binding.region_length % (2 * 1024 * 1024), 0);
+
+    // The freshly mapped USERD must read as empty.
+    // SAFETY: the usermode mapping covers NV_USERMODE_SIZE bytes.
+    let userd = unsafe { &*(binding.usermode_base as *const channel::Nvc56fControl) };
+    assert_eq!(
+        (userd.gp_get, userd.gp_put),
+        (0, 0),
+        "RM must zero USERD on channel creation"
+    );
+
+    dev.tear_down_channel().expect("channel tear-down");
+    println!("channel bring-up/teardown: OK");
 }

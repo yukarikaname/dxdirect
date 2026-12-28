@@ -5,6 +5,11 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use dxd_linux::nvidia::channel::{
+    self, AMPERE_CHANNEL_GPFIFO_A, CHANNEL_ALLOC_FLAGS, FERMI_CONTEXT_SHARE_A, GPFIFO_ENTRIES,
+    KEPLER_CHANNEL_GROUP_A, TURING_USERMODE_A,
+};
+use dxd_linux::nvidia::m1l;
 use dxd_linux::nvidia::rm::{
     self, IOCTL_CARD_INFO, IOCTL_REGISTER_FD, IOCTL_RM_ALLOC_NVOS21, IOCTL_RM_CONTROL,
     IOCTL_RM_FREE, IOCTL_RM_MAP_MEMORY_FD, IOCTL_RM_UNMAP_MEMORY, NV_OK, NV01_DEVICE_0,
@@ -79,6 +84,31 @@ pub struct MockState {
     pub fail_external_range_status: Option<u32>,
     /// When set, UVM_MAP_EXTERNAL_ALLOCATION fails with this rmStatus.
     pub fail_map_external_status: Option<u32>,
+    /// `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE` reply (bytes).
+    pub ctx_buffer_size: u64,
+    /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` reply.
+    pub work_submit_token: u32,
+    /// When set, the ctx size control call fails with this RM status.
+    pub fail_ctx_size_status: Option<u32>,
+    /// When set, the work submit token control call fails with this status.
+    pub fail_token_status: Option<u32>,
+    /// When set, UVM_REGISTER_CHANNEL fails with this rmStatus.
+    pub fail_register_channel_status: Option<u32>,
+    /// When set, the USERMODE mapping materializes non-zero (dirty USERD).
+    pub dirty_usermode: bool,
+    /// Live UVM-registered channels: (h_channel, base, length).
+    pub registered_channels: Vec<(u32, u64, u64)>,
+    /// GPFIFO schedule control calls in order (bEnable).
+    pub gpfifo_schedules: Vec<bool>,
+    /// Channel object chain handles observed in alloc requests.
+    pub usermode_handle: u32,
+    pub tsg_handle: u32,
+    pub context_handle: u32,
+    pub channel_handle: u32,
+    pub compute_handle: u32,
+    /// Ring/USERD placement observed in the channel alloc request.
+    pub channel_userd_memory: u32,
+    pub channel_ring_offset: u64,
 }
 
 impl MockState {
@@ -92,6 +122,9 @@ impl MockState {
             gpu_uuid: GPU_UUID,
             va_base: MOCK_VA_BASE,
             va_limit: MOCK_VA_LIMIT,
+            // The M1L bring-up on the RTX 5060 reported this total.
+            ctx_buffer_size: 62_078_976,
+            work_submit_token: 0x5150,
             ..Self::default()
         }
     }
@@ -156,13 +189,17 @@ impl RmOps for MockOps {
     ) -> io::Result<i32> {
         let mut state = self.state.lock().unwrap();
         state.calls.push(format!("ioctl:{request:#x}"));
-        assert_eq!(
-            indirect.as_ref().map(|(offset, _)| *offset),
-            match request {
-                IOCTL_RM_ALLOC_NVOS21 | IOCTL_RM_CONTROL => Some(16),
-                _ => None,
-            }
-        );
+        if request == IOCTL_RM_CONTROL {
+            assert_eq!(
+                indirect.as_ref().map(|(offset, _)| *offset),
+                Some(16),
+                "control calls carry the parameter block at offset 16"
+            );
+        } else if request != IOCTL_RM_ALLOC_NVOS21 {
+            assert!(indirect.is_none(), "unexpected indirect buffer");
+        }
+        // NVOS21: the indirect presence depends on paramsSize, checked in
+        // the alloc arm below.
         match request {
             IOCTL_CARD_INFO => {
                 assert_eq!(fd, CTL_FD);
@@ -195,7 +232,22 @@ impl RmOps for MockOps {
                 let h_new = u32_at(data, 8);
                 let h_class = u32_at(data, 12);
                 let params_size = u32_at(data, 24);
-                let (_, aux) = indirect.expect("alloc carries parameter block");
+                // Classes with a parameter block carry an indirect buffer;
+                // parameterless classes (TURING_USERMODE_A) leave the
+                // pointer at zero and pass no buffer. The slice IS the
+                // caller's parameter block, so reply writes land in it.
+                let mut empty: Vec<u8> = Vec::new();
+                let aux: &mut [u8] = if params_size == 0 {
+                    assert!(
+                        indirect.is_none(),
+                        "parameterless alloc must not carry a buffer"
+                    );
+                    &mut empty
+                } else {
+                    let (offset, slice) = indirect.expect("alloc carries parameter block");
+                    assert_eq!(offset, 16, "parameter block sits at offset 16");
+                    slice
+                };
                 assert_eq!(aux.len() as u32, params_size);
                 state.allocs.push((h_root, h_parent, h_new, aux.to_vec()));
                 if let Some(status) = state.fail_alloc_status.take() {
@@ -240,6 +292,58 @@ impl RmOps for MockOps {
                         state.vas_handle = h_new;
                         aux[8..16].copy_from_slice(&state.va_limit.to_le_bytes());
                         aux[40..48].copy_from_slice(&state.va_base.to_le_bytes());
+                    }
+                    TURING_USERMODE_A => {
+                        assert_eq!(h_root, CLIENT_HANDLE);
+                        assert_eq!(h_parent, 0x11, "usermode is allocated under the subdevice");
+                        assert_eq!(aux.len(), 0, "usermode takes no parameter block");
+                        state.usermode_handle = h_new;
+                    }
+                    KEPLER_CHANNEL_GROUP_A => {
+                        assert_eq!(h_root, CLIENT_HANDLE);
+                        assert_eq!(h_parent, 0x10, "tsg is allocated under the device");
+                        assert_eq!(aux.len(), 32);
+                        assert_eq!(u32_at(aux, 8), VAS_HANDLE, "hVASpace");
+                        assert_eq!(u32_at(aux, 12), 1, "engineType graphics");
+                        state.tsg_handle = h_new;
+                    }
+                    FERMI_CONTEXT_SHARE_A => {
+                        assert_eq!(h_root, CLIENT_HANDLE);
+                        assert_eq!(h_parent, state.tsg_handle, "context share under the tsg");
+                        assert_eq!(aux.len(), 16);
+                        assert_eq!(u32_at(aux, 0), VAS_HANDLE, "hVASpace");
+                        assert_eq!(u32_at(aux, 4), 0, "subcontext sync flag word");
+                        assert_eq!(u32_at(aux, 8), 0, "subctxId");
+                        state.context_handle = h_new;
+                    }
+                    AMPERE_CHANNEL_GPFIFO_A => {
+                        assert_eq!(h_root, CLIENT_HANDLE);
+                        assert_eq!(h_parent, state.tsg_handle, "channel under the tsg");
+                        assert_eq!(aux.len(), 376);
+                        let gp_fifo_offset = u64_at(aux, 8);
+                        assert!(gp_fifo_offset != 0 && gp_fifo_offset % 8 == 0);
+                        assert_eq!(u32_at(aux, 16), GPFIFO_ENTRIES, "ring entries");
+                        assert_eq!(u32_at(aux, 20), CHANNEL_ALLOC_FLAGS, "channel flags");
+                        assert_eq!(u32_at(aux, 24), state.context_handle, "hContextShare");
+                        assert_eq!(u32_at(aux, 28), 0, "hVASpace");
+                        assert_eq!(u32_at(aux, 32), 0, "hHandleVASpace");
+                        let h_userd = u32_at(aux, 36);
+                        assert_ne!(h_userd, 0, "hUserdMemory[0]");
+                        let userd_offset = u64_at(aux, 72);
+                        assert_eq!(userd_offset % 512, 0, "userdOffset[0] 512-aligned");
+                        assert_eq!(u32_at(aux, 136), 1, "engineType graphics");
+                        assert_eq!(u32_at(aux, 144), 1, "subDeviceId = 1 << slot");
+                        state.channel_handle = h_new;
+                        state.channel_userd_memory = h_userd;
+                        state.channel_ring_offset = gp_fifo_offset;
+                    }
+                    cls if cls == m1l::GB206_COMPUTE_CLASS || cls == channel::ADA_COMPUTE_A => {
+                        assert_eq!(h_root, CLIENT_HANDLE);
+                        assert_eq!(h_parent, state.channel_handle, "compute under the channel");
+                        assert_eq!(aux.len(), 16);
+                        assert_eq!(u32_at(aux, 0), 2, "GR version");
+                        assert_eq!(u32_at(aux, 8), 16, "GR parameter size");
+                        state.compute_handle = h_new;
                     }
                     other => panic!("unexpected class {other:#x}"),
                 }
@@ -327,6 +431,46 @@ impl RmOps for MockOps {
                         aux[12..28].copy_from_slice(&state.gpu_uuid);
                         state.events.push("control:gid_info".to_string());
                     }
+                    channel::NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE => {
+                        assert_eq!(h_object, 0x11, "ctx size query goes to the subdevice");
+                        assert_eq!(aux.len(), 16);
+                        let h_channel = u32_at(aux, 0);
+                        assert_eq!(h_channel, state.channel_handle, "ctx size for the channel");
+                        state.events.push("control:ctx_size".to_string());
+                        if let Some(status) = state.fail_ctx_size_status.take() {
+                            put_u32(data, 28, status);
+                            return Ok(0);
+                        }
+                        aux[8..16].copy_from_slice(&state.ctx_buffer_size.to_le_bytes());
+                        // Echo the channel handle like the driver does.
+                        aux[0..4].copy_from_slice(&h_channel.to_le_bytes());
+                    }
+                    channel::NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN => {
+                        assert_eq!(h_object, state.channel_handle, "token query on the channel");
+                        assert_eq!(aux.len(), 4);
+                        state.events.push("control:token".to_string());
+                        if let Some(status) = state.fail_token_status.take() {
+                            put_u32(data, 28, status);
+                            return Ok(0);
+                        }
+                        aux[0..4].copy_from_slice(&state.work_submit_token.to_le_bytes());
+                    }
+                    channel::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE => {
+                        assert_eq!(h_object, state.channel_handle, "schedule on the channel");
+                        assert_eq!(aux.len(), 3);
+                        let enable = aux[0];
+                        assert!(enable <= 1);
+                        assert_eq!(aux[1], 0, "bSkipSubmit");
+                        assert_eq!(aux[2], 0, "bSkipEnable");
+                        state.gpfifo_schedules.push(enable == 1);
+                        state.events.push(format!("control:schedule:{enable}"));
+                    }
+                    channel::NVA06C_CTRL_CMD_BIND => {
+                        assert_eq!(h_object, state.tsg_handle, "bind on the tsg");
+                        assert_eq!(aux.len(), 4);
+                        assert_eq!(u32_at(aux, 0), 1, "engineType graphics");
+                        state.events.push("control:bind".to_string());
+                    }
                     other => panic!("unexpected control command {other:#x}"),
                 }
                 put_u32(data, 28, NV_OK);
@@ -375,6 +519,60 @@ impl RmOps for MockOps {
                 assert_ne!(state.vas_handle, 0);
                 state.events.push("uvm:register_vaspace".to_string());
                 put_u32(data, 28, NV_OK);
+            }
+            uvm::UVM_REGISTER_CHANNEL => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 56);
+                assert_eq!(&data[0..16], &state.gpu_uuid);
+                assert_eq!(u32_at(data, 16) as i32, CTL_FD, "rmCtrlFd");
+                assert_eq!(u32_at(data, 20), CLIENT_HANDLE, "hClient");
+                let h_channel = u32_at(data, 24);
+                assert_eq!(h_channel, state.channel_handle, "register the live channel");
+                assert_ne!(h_channel, 0);
+                let base = u64_at(data, 32);
+                let length = u64_at(data, 40);
+                assert_eq!(base % rm::PAGE, 0);
+                assert_eq!(length % rm::PAGE, 0);
+                assert!(base >= state.va_base && base + length <= state.va_limit);
+                assert!(
+                    !state
+                        .external_ranges
+                        .iter()
+                        .any(|&(b, l)| { base < b + l && b < base + length }),
+                    "channel region overlaps an external range"
+                );
+                assert!(
+                    !state
+                        .registered_channels
+                        .iter()
+                        .any(|&(h, _, _)| h == h_channel),
+                    "channel registered twice"
+                );
+                state.events.push(format!(
+                    "uvm:register_channel:{base:#x}:{length:#x}:{h_channel:#x}"
+                ));
+                if let Some(status) = state.fail_register_channel_status.take() {
+                    put_u32(data, 48, status);
+                    return Ok(0);
+                }
+                state.registered_channels.push((h_channel, base, length));
+                put_u32(data, 48, NV_OK);
+            }
+            uvm::UVM_UNREGISTER_CHANNEL => {
+                assert_eq!(fd, UVM_FD);
+                assert_eq!(data.len(), 12);
+                assert_eq!(u32_at(data, 0), CLIENT_HANDLE, "hClient");
+                let h_channel = u32_at(data, 4);
+                let index = state
+                    .registered_channels
+                    .iter()
+                    .position(|&(h, _, _)| h == h_channel)
+                    .expect("unregister of unknown channel");
+                state.registered_channels.remove(index);
+                state
+                    .events
+                    .push(format!("uvm:unregister_channel:{h_channel:#x}"));
+                put_u32(data, 8, NV_OK);
             }
             uvm::UVM_CREATE_EXTERNAL_RANGE => {
                 assert_eq!(fd, UVM_FD);
@@ -465,6 +663,10 @@ impl RmOps for MockOps {
                     state.external_ranges.is_empty(),
                     "ranges freed before unregister"
                 );
+                assert!(
+                    state.registered_channels.is_empty(),
+                    "channels unregistered before vaspace"
+                );
                 state.events.push("uvm:unregister_vaspace".to_string());
                 put_u32(data, 16, NV_OK);
             }
@@ -518,9 +720,15 @@ impl RmOps for MockOps {
             return Err(io::Error::last_os_error());
         }
         if let Some(handle) = backing_for {
+            let dirty_usermode = state.dirty_usermode && handle == state.usermode_handle;
             let backing = state.mem_backing.entry(handle).or_default();
             if backing.len() < len {
-                backing.resize(len, 0);
+                if dirty_usermode {
+                    // Simulate a dirty USERMODE mapping (stale GPGet/GPPut).
+                    backing.resize(len, 0xff);
+                } else {
+                    backing.resize(len, 0);
+                }
             }
             // SAFETY: `result` points to a fresh mapping of `len` bytes.
             unsafe {

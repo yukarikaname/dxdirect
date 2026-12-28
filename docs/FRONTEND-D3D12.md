@@ -349,3 +349,43 @@ real backend implements it.
       the RTX 5060 host (driver 620.85.02): 8192 B at GPU VA
       `0x200000`, 65536 B at `0x202000`, upload/download both, free, clean
       teardown.
+14. ✅ F1j native NVIDIA channel/GPFIFO bring-up
+    (`crates/dxd-linux/src/nvidia/channel.rs`, `nvidia/mod.rs`,
+    `nvidia/uvm.rs`, `nvidia/rm.rs`):
+    - `channel.rs` pins the proven channel ABI: `TURING_USERMODE_A`
+      (64 KiB mapping, doorbell at `NVC361_NOTIFY_CHANNEL_PENDING` 0x90,
+      USERD `GPGet`/`GPPut` at 0x88/0x8c in the 512 B `NVC56F_CONTROL`
+      view), `KEPLER_CHANNEL_GROUP_A` (TSG, under the device, with the
+      VASpace + graphics engine), `FERMI_CONTEXT_SHARE_A` (under the TSG),
+      `AMPERE_CHANNEL_GPFIFO_A` (376 B `NV_CHANNEL_ALLOC_PARAMS`: 8-entry
+      ring, USERD memory + 512-aligned offset, `DELAY_CHANNEL_SCHEDULING |
+      CLIENT_MAP_FIFO` flag word 0x01000040, `subDeviceId = 1 << slot`)
+      and the compute GR object under the channel. All wire layouts are
+      pinned by offset/size tests to the driver 620.85.02 probe.
+    - `RmSession` gains `alloc_usermode` / `alloc_tsg` /
+      `alloc_context_share` / `alloc_channel` / `alloc_compute`, the
+      `NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE`,
+      `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`,
+      `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` and `NVA06C_CTRL_CMD_BIND`
+      controls, and `map_cpu_dev` (USERMODE maps through the `/dev/nvidiaN`
+      node). `uvm.rs` adds `UVM_REGISTER_CHANNEL` / `UVM_UNREGISTER_CHANNEL`
+      with reverse teardown.
+    - `NvidiaM1l::bring_up_channel` runs the full proven sequence: USERMODE
+      object + fixed CPU mapping (refusing a dirty USERD), TSG + context
+      share, arena allocation (ring + USERD, RM memory + UVM GPU VA), the
+      channel, the compute GR (class 0xCEC0 on GB206), the context region
+      (`GET_CTX_BUFFER_SIZE` total rounded up to 2 MiB, 2 MiB-aligned base,
+      `UVM_REGISTER_CHANNEL`), the work submit token and
+      `GPFIFO_SCHEDULE { bEnable: 1 }`. `tear_down_channel` reverses it
+      (schedule off, UVM unregister, arena free, USERMODE unmap, RM objects
+      in reverse); partial failures roll back stepwise and RM ioctl
+      failures poison the session per the no-retry discipline.
+    - Tests: `tests/channel.rs` (6) over the shared mock covering the
+      bring-up event order, region rounding, teardown order, dirty-USERD
+      refusal, ctx-size/register-channel failure poisoning;
+      `tests/nvidia_hw.rs` (`--ignored`) adds `channel_bringup_smoke` —
+      passed on the RTX 5060 host (driver 620.85.02): channel chain
+      0x15..0x19, doorbell `usermode+0x90`, region 62,914,560 B (30 × 2 MiB
+      — identical to the reference probe), token 0x40000010, USERD empty,
+      clean teardown. No GPU work is published, so the test cannot hang
+      the card.

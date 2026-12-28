@@ -516,6 +516,7 @@ pub struct MappedCpu {
 pub struct RmSession {
     pub(crate) ops: Box<dyn RmOps>,
     ctl_path: String,
+    dev_path: String,
     pub(crate) ctl_fd: i32,
     dev_fd: i32,
     pub(crate) h_client: u32,
@@ -556,6 +557,7 @@ impl RmSession {
         let mut session = Self {
             ops,
             ctl_path: ctl_path.to_string(),
+            dev_path: dev_path.to_string(),
             ctl_fd,
             dev_fd,
             h_client: 0,
@@ -799,11 +801,36 @@ impl RmSession {
         base: u64,
         length: u64,
     ) -> RmResult<MappedCpu> {
+        self.map_cpu_on(self.ctl_path.clone(), h_device, h_memory, base, length)
+    }
+
+    /// Like [`Self::map_cpu`], but opens the per-mapping descriptor on the
+    /// `/dev/nvidiaN` card node. The proven channel profile maps the
+    /// `TURING_USERMODE_A` object through the device node (regular memory
+    /// objects use the control node via [`Self::map_cpu`]).
+    pub fn map_cpu_dev(
+        &mut self,
+        h_device: u32,
+        h_memory: u32,
+        base: u64,
+        length: u64,
+    ) -> RmResult<MappedCpu> {
+        self.map_cpu_on(self.dev_path.clone(), h_device, h_memory, base, length)
+    }
+
+    fn map_cpu_on(
+        &mut self,
+        path: String,
+        h_device: u32,
+        h_memory: u32,
+        base: u64,
+        length: u64,
+    ) -> RmResult<MappedCpu> {
         self.check_alive()?;
         check_span(base, length)?;
         let map_fd = self
             .ops
-            .open(&self.ctl_path, O_RDWR | O_CLOEXEC)
+            .open(&path, O_RDWR | O_CLOEXEC)
             .map_err(|e| io_err("open mapping fd", e))?;
         let result = self.map_cpu_with_fd(map_fd, h_device, h_memory, base, length);
         if result.is_err() {
@@ -1102,6 +1129,51 @@ impl RmSession {
             return Err(RmError::Identity("RM control reply changed the request identity"));
         }
         Ok(())
+    }
+
+    /// Issue an `NVOS21` allocation with no parameter block (`paramsSize`
+    /// and `pAllocParms` zero). Used by classes such as `TURING_USERMODE_A`
+    /// that take no allocation parameters.
+    pub(crate) fn rm_alloc_empty(
+        &mut self,
+        h_root: u32,
+        h_parent: u32,
+        h_new: u32,
+        h_class: u32,
+        op: &'static str,
+    ) -> RmResult<Nvos21> {
+        self.check_alive()?;
+        let mut envelope = Nvos21 {
+            h_root,
+            h_object_parent: h_parent,
+            h_object_new: h_new,
+            h_class,
+            p_alloc_parms: 0,
+            params_size: 0,
+            status: 0,
+        };
+        self.ioctl_checked(self.ctl_fd, IOCTL_RM_ALLOC_NVOS21, &mut envelope, op)?;
+        if envelope.status != NV_OK {
+            self.failed = true;
+            return Err(RmError::Status {
+                op,
+                status: envelope.status,
+            });
+        }
+        if envelope.h_root != h_root
+            || envelope.h_object_parent != h_parent
+            || envelope.h_class != h_class
+            || envelope.params_size != 0
+            || envelope.p_alloc_parms != 0
+        {
+            self.failed = true;
+            return Err(RmError::Identity("RM alloc reply changed the request identity"));
+        }
+        if h_new != 0 && envelope.h_object_new != h_new {
+            self.failed = true;
+            return Err(RmError::Identity("RM alloc reply returned another handle"));
+        }
+        Ok(envelope)
     }
 
     pub(crate) fn rm_alloc<T>(

@@ -8,6 +8,7 @@
 //! increment; the constants and protocol facts proven by the M1L work are
 //! recorded in [`m1l`].
 
+pub mod channel;
 pub mod m1l;
 pub mod rm;
 pub mod uvm;
@@ -26,6 +27,23 @@ const H_DEVICE: u32 = 0x10;
 const H_SUBDEVICE: u32 = 0x11;
 const H_VASPACE: u32 = 0x12;
 const FIRST_MEMORY_HANDLE: u32 = 0x13;
+
+/// Caller-chosen RM handles for the channel object chain.
+const H_USERMODE: u32 = 0x15;
+const H_TSG: u32 = 0x16;
+const H_CONTEXT: u32 = 0x17;
+const H_CHANNEL: u32 = 0x18;
+const H_COMPUTE: u32 = 0x19;
+
+/// USERD placement inside the arena allocation: the ring sits at offset 0
+/// (8-entry GPFIFO = 64 bytes) and the 512-byte USERD at offset 512.
+const ARENA_RING_OFFSET: u64 = 0;
+const ARENA_USERD_OFFSET: u64 = 512;
+const ARENA_SIZE: u64 = 4096;
+
+/// Context-region alignment: the proven profile rounds the reported
+/// `totalBufferSize` up to a multiple of 2 MiB.
+const CTX_REGION_ALIGN: u64 = 2 * 1024 * 1024;
 
 /// GPU virtual address allocations start at a 2 MiB aligned slot.
 const GPU_VA_ALIGN: u64 = 1 << 21;
@@ -62,6 +80,37 @@ struct Allocation {
     gpu_va: Option<u64>,
 }
 
+/// A brought-up GPFIFO channel: the object handles, the USERMODE mapping
+/// (doorbell), the arena allocation carrying the ring + USERD, the UVM
+/// context region and the work submit token.
+#[derive(Clone, Copy, Debug)]
+pub struct ChannelBinding {
+    pub h_usermode: u32,
+    pub h_tsg: u32,
+    pub h_context: u32,
+    pub h_channel: u32,
+    pub h_compute: u32,
+    /// Fixed CPU base of the 64 KiB USERMODE mapping.
+    pub usermode_base: u64,
+    /// Per-mapping descriptor of the USERMODE mapping.
+    pub usermode_fd: i32,
+    /// Linear address RM reported for the USERMODE mapping.
+    pub usermode_rm_address: u64,
+    /// Doorbell address (`usermode_base + NVC361_NOTIFY_CHANNEL_PENDING`).
+    pub doorbell: u64,
+    /// RM memory handle of the arena allocation (ring + USERD).
+    pub arena_handle: u32,
+    /// GPU virtual address of the arena allocation.
+    pub arena_gpu_va: u64,
+    /// GPU virtual address of the first GPFIFO ring entry.
+    pub ring_gpu_va: u64,
+    /// UVM-registered context region.
+    pub region_base: u64,
+    pub region_length: u64,
+    /// Work submit token RM assigned to the channel.
+    pub token: u32,
+}
+
 /// Native NVIDIA device over one RM session.
 pub struct NvidiaM1l {
     device_name: String,
@@ -74,6 +123,8 @@ pub struct NvidiaM1l {
     /// not registered on the session).
     next_gpu_va: u64,
     gpu_va_limit: u64,
+    /// The live channel, when [`Self::bring_up_channel`] succeeded.
+    channel: Option<ChannelBinding>,
 }
 
 impl NvidiaM1l {
@@ -145,6 +196,7 @@ impl NvidiaM1l {
             map_base_limit: map_base_start + MAP_REGION_SIZE,
             next_gpu_va,
             gpu_va_limit,
+            channel: None,
         }
     }
 
@@ -170,6 +222,11 @@ impl NvidiaM1l {
                 || h == H_DEVICE
                 || h == H_SUBDEVICE
                 || h == H_VASPACE
+                || h == H_USERMODE
+                || h == H_TSG
+                || h == H_CONTEXT
+                || h == H_CHANNEL
+                || h == H_COMPUTE
                 || h == self.session.client_handle()
             {
                 continue;
@@ -300,6 +357,309 @@ impl NvidiaM1l {
         }
         Ok(result)
     }
+
+    /// Reserve a GPU VA span from the bump allocator without binding an
+    /// RM memory object to it. Used for the channel context region, which
+    /// UVM maps directly from the registered window.
+    fn reserve_gpu_span(&mut self, len: u64) -> Result<u64> {
+        if !self.uvm_enabled() {
+            return Err(VendorError::Internal(
+                "UVM is not registered on this session",
+            ));
+        }
+        if len == 0 || len % GPU_VA_ALIGN != 0 {
+            return Err(VendorError::InvalidArgument(
+                "GPU VA span must be a non-zero multiple of the VA alignment",
+            ));
+        }
+        // The span base must itself be VA-aligned: the bump pointer can
+        // sit mid-slot after small allocations (the proven profile places
+        // the context region on an aligned boundary).
+        let align = GPU_VA_ALIGN - 1;
+        let base = self
+            .next_gpu_va
+            .checked_add(align)
+            .map(|v| v & !align)
+            .ok_or(VendorError::Internal(
+                "GPU virtual address space overflow",
+            ))?;
+        let end = base
+            .checked_add(len)
+            .ok_or(VendorError::Internal(
+                "GPU virtual address space overflow",
+            ))?;
+        if self.next_gpu_va == 0 || end > self.gpu_va_limit {
+            return Err(VendorError::Internal(
+                "GPU virtual address space exhausted",
+            ));
+        }
+        self.next_gpu_va = end;
+        Ok(base)
+    }
+
+    /// Bring up one GPFIFO channel with the proven M1L profile: USERMODE
+    /// object + CPU mapping (doorbell / USERD), TSG + context share under
+    /// the VASpace, arena allocation (ring + USERD), the channel itself,
+    /// the compute GR object, the UVM context region sized by
+    /// `GET_CTX_BUFFER_SIZE`, and finally the work submit token plus
+    /// `GPFIFO_SCHEDULE { bEnable: 1 }`.
+    ///
+    /// No GPU engine work is published; this only prepares the channel.
+    pub fn bring_up_channel(&mut self) -> Result<ChannelBinding> {
+        if self.channel.is_some() {
+            return Err(VendorError::Internal("channel is already brought up"));
+        }
+        if !self.uvm_enabled() {
+            return Err(VendorError::Internal(
+                "channel bring-up requires UVM GPU virtual addresses",
+            ));
+        }
+        let client = self.session.client_handle();
+        let mut scratch = ChannelScratch::default();
+
+        // 1. USERMODE object + fixed CPU mapping.
+        self.session
+            .alloc_usermode(H_USERMODE)
+            .map_err(|e| rm_error("alloc usermode", e))?;
+        let usermode_base = match self.reserve_any(channel::NV_USERMODE_SIZE) {
+            Ok(base) => base,
+            Err(e) => {
+                let _ = self.session.free_object(client, H_SUBDEVICE, H_USERMODE);
+                return Err(e);
+            }
+        };
+        scratch.usermode_base = usermode_base;
+        match self
+            .session
+            .map_cpu_dev(H_DEVICE, H_USERMODE, usermode_base, channel::NV_USERMODE_SIZE)
+        {
+            Ok(mapped) => scratch.usermode_mapped = Some(mapped),
+            Err(e) => {
+                let _ = self.session.release(usermode_base, channel::NV_USERMODE_SIZE);
+                let _ = self.session.free_object(client, H_SUBDEVICE, H_USERMODE);
+                return Err(rm_error("map usermode", e));
+            }
+        }
+        // The driver zeroes USERD on creation; refuse to continue on a
+        // dirty mapping (publication would otherwise resume stale work).
+        // SAFETY: `usermode_base` covers the freshly mapped USERMODE.
+        let userd = unsafe { &*(usermode_base as *const channel::Nvc56fControl) };
+        if userd.gp_get != 0 || userd.gp_put != 0 {
+            self.abort_channel_bringup(scratch);
+            return Err(VendorError::Internal(
+                "USERMODE mapping is not empty after creation",
+            ));
+        }
+
+        // 2. TSG + context share under the VASpace.
+        if let Err(e) = self.session.alloc_tsg(H_TSG, H_VASPACE) {
+            self.abort_channel_bringup(scratch);
+            return Err(rm_error("alloc tsg", e));
+        }
+        scratch.tsg_allocated = true;
+        if let Err(e) = self.session.alloc_context_share(H_CONTEXT, H_TSG, H_VASPACE) {
+            self.abort_channel_bringup(scratch);
+            return Err(rm_error("alloc context share", e));
+        }
+        scratch.context_allocated = true;
+
+        // 3. Arena allocation: RM memory + UVM GPU VA (ring + USERD).
+        let arena = match self.alloc_gpu(ARENA_SIZE) {
+            Ok(arena) => arena,
+            Err(e) => {
+                self.abort_channel_bringup(scratch);
+                return Err(e);
+            }
+        };
+        // GpuMem is Copy: the scratch keeps a copy for rollback while
+        // the local stays owned for the ring config and the binding.
+        scratch.arena = Some(arena);
+
+        // 4. Channel under the TSG.
+        let ring = channel::ChannelRingConfig {
+            gp_fifo_offset: arena
+                .gpu_va
+                .checked_add(ARENA_RING_OFFSET)
+                .ok_or(VendorError::Internal("GPU virtual address overflow"))?,
+            h_userd_memory: u32::try_from(arena.handle)
+                .map_err(|_| VendorError::Internal("arena handle out of range"))?,
+            userd_offset: ARENA_USERD_OFFSET,
+            slot: 0,
+        };
+        if let Err(e) = self.session.alloc_channel(H_CHANNEL, H_TSG, H_CONTEXT, ring) {
+            self.abort_channel_bringup(scratch);
+            return Err(rm_error("alloc channel", e));
+        }
+        scratch.channel_allocated = true;
+
+        // 5. Compute GR object under the channel.
+        if let Err(e) = self
+            .session
+            .alloc_compute(H_COMPUTE, H_CHANNEL, m1l::GB206_COMPUTE_CLASS)
+        {
+            self.abort_channel_bringup(scratch);
+            return Err(rm_error("alloc compute", e));
+        }
+
+        // 6. Context region: size probe, 2 MiB rounding, UVM registration.
+        let total = match self.session.get_ctx_buffer_size(H_CHANNEL) {
+            Ok(total) => total,
+            Err(e) => {
+                self.abort_channel_bringup(scratch);
+                return Err(rm_error("get ctx buffer size", e));
+            }
+        };
+        if total == 0 {
+            self.abort_channel_bringup(scratch);
+            return Err(VendorError::Internal(
+                "RM reported a zero context buffer size",
+            ));
+        }
+        let region_length = total.div_ceil(CTX_REGION_ALIGN) * CTX_REGION_ALIGN;
+        let region_base = match self.reserve_gpu_span(region_length) {
+            Ok(base) => base,
+            Err(e) => {
+                self.abort_channel_bringup(scratch);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.session.register_channel(region_base, region_length, H_CHANNEL) {
+            self.abort_channel_bringup(scratch);
+            return Err(rm_error("uvm register channel", e));
+        }
+        scratch.region_registered = true;
+
+        // 7. Work submit token + scheduling enable.
+        let token = match self.session.get_work_submit_token(H_CHANNEL) {
+            Ok(token) => token,
+            Err(e) => {
+                self.abort_channel_bringup(scratch);
+                return Err(rm_error("get work submit token", e));
+            }
+        };
+        if let Err(e) = self.session.gpfifo_schedule(H_CHANNEL, true) {
+            self.abort_channel_bringup(scratch);
+            return Err(rm_error("gpfifo schedule", e));
+        }
+
+        let usermode = scratch.usermode_mapped.expect("usermode mapped above");
+        let binding = ChannelBinding {
+            h_usermode: H_USERMODE,
+            h_tsg: H_TSG,
+            h_context: H_CONTEXT,
+            h_channel: H_CHANNEL,
+            h_compute: H_COMPUTE,
+            usermode_base,
+            usermode_fd: usermode.fd,
+            usermode_rm_address: usermode.address,
+            doorbell: usermode_base + channel::NOTIFY_CHANNEL_PENDING_OFFSET,
+            arena_handle: u32::try_from(arena.handle)
+                .map_err(|_| VendorError::Internal("arena handle out of range"))?,
+            arena_gpu_va: arena.gpu_va,
+            ring_gpu_va: ring.gp_fifo_offset,
+            region_base,
+            region_length,
+            token,
+        };
+        self.channel = Some(binding);
+        Ok(binding)
+    }
+
+    /// Tear the live channel down in reverse acquisition order: schedule
+    /// disable, UVM channel unregister, arena free, USERMODE unmap, then
+    /// the RM objects (compute, channel, context, TSG, usermode).
+    pub fn tear_down_channel(&mut self) -> Result<()> {
+        let binding = self
+            .channel
+            .take()
+            .ok_or(VendorError::Internal("no channel to tear down"))?;
+        let client = self.session.client_handle();
+        self.session
+            .gpfifo_schedule(binding.h_channel, false)
+            .map_err(|e| rm_error("gpfifo schedule disable", e))?;
+        self.session
+            .unregister_channel(binding.h_channel)
+            .map_err(|e| rm_error("uvm unregister channel", e))?;
+        let mut arena = GpuMem {
+            handle: u64::from(binding.arena_handle),
+            gpu_va: binding.arena_gpu_va,
+            size: ARENA_SIZE,
+            cpu_ptr: None,
+        };
+        self.free_gpu(&mut arena)?;
+        self.session
+            .release(binding.usermode_base, channel::NV_USERMODE_SIZE)
+            .map_err(|e| rm_error("release usermode", e))?;
+        self.session
+            .unmap_cpu(
+                H_DEVICE,
+                binding.h_usermode,
+                binding.usermode_rm_address,
+                binding.usermode_fd,
+            )
+            .map_err(|e| rm_error("unmap usermode", e))?;
+        self.session
+            .free_object(client, H_SUBDEVICE, binding.h_usermode)
+            .map_err(|e| rm_error("free usermode", e))?;
+        self.session
+            .free_object(client, binding.h_tsg, binding.h_compute)
+            .map_err(|e| rm_error("free compute", e))?;
+        self.session
+            .free_object(client, binding.h_tsg, binding.h_channel)
+            .map_err(|e| rm_error("free channel", e))?;
+        self.session
+            .free_object(client, binding.h_tsg, binding.h_context)
+            .map_err(|e| rm_error("free context share", e))?;
+        self.session
+            .free_object(client, H_DEVICE, binding.h_tsg)
+            .map_err(|e| rm_error("free tsg", e))?;
+        Ok(())
+    }
+
+    /// Best-effort reverse-order cleanup of a partially acquired channel
+    /// bring-up. Errors are ignored: the session may already be poisoned,
+    /// and closing the descriptors drops whatever RM still owns.
+    fn abort_channel_bringup(&mut self, scratch: ChannelScratch) {
+        let client = self.session.client_handle();
+        if scratch.region_registered {
+            let _ = self.session.unregister_channel(H_CHANNEL);
+        }
+        if scratch.channel_allocated {
+            let _ = self.session.free_object(client, H_TSG, H_COMPUTE);
+            let _ = self.session.free_object(client, H_TSG, H_CHANNEL);
+        }
+        if scratch.context_allocated {
+            let _ = self.session.free_object(client, H_TSG, H_CONTEXT);
+        }
+        if scratch.tsg_allocated {
+            let _ = self.session.free_object(client, H_DEVICE, H_TSG);
+        }
+        if let Some(mut arena) = scratch.arena {
+            let _ = self.free_gpu(&mut arena);
+        }
+        if let Some(mapped) = scratch.usermode_mapped {
+            let _ = self
+                .session
+                .release(scratch.usermode_base, channel::NV_USERMODE_SIZE);
+            let _ = self
+                .session
+                .unmap_cpu(H_DEVICE, H_USERMODE, mapped.address, mapped.fd);
+        }
+        let _ = self.session.free_object(client, H_SUBDEVICE, H_USERMODE);
+    }
+}
+
+/// Bookkeeping for one in-flight channel bring-up (rollback support).
+#[derive(Default)]
+struct ChannelScratch {
+    /// Fixed CPU base of the USERMODE reservation.
+    usermode_base: u64,
+    usermode_mapped: Option<rm::MappedCpu>,
+    tsg_allocated: bool,
+    context_allocated: bool,
+    arena: Option<GpuMem>,
+    channel_allocated: bool,
+    region_registered: bool,
 }
 
 impl Drop for NvidiaM1l {
@@ -307,6 +667,9 @@ impl Drop for NvidiaM1l {
         // Release in reverse acquisition order; best effort because a
         // poisoned session refuses further ioctls and the kernel drops
         // the remaining objects when the descriptors close.
+        if self.channel.is_some() {
+            let _ = self.tear_down_channel();
+        }
         let handles: Vec<u32> = self.allocations.keys().copied().collect();
         for h in handles {
             if let Some(alloc) = self.allocations.remove(&h) {
