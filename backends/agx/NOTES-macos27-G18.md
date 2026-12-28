@@ -4167,3 +4167,48 @@ CPU-view coherence/propagation of the GPU write, not in the observer.
 - A methodology-aligned per-kernel number for M1L would require GPU-side
   timestamps or NDX12's benchmark running on the test host — both blocked; the
   bound + bit-exactness stand as the honest deliverable.
+
+## G18G native triangle capture: the render setup sequence IS the program (2026-12-28)
+
+The Mac-triangle stall is now localized and a working oracle exists.
+
+**Experiment.** Cloned allbilly/applegpu (MIT-style). Its `examples/tri.py`
+replays a captured Metal triangle (red into 8x8 BGRA) through the TRAP0 fast
+path without Metal — proven on M1/M4. Ran its `experimental/metal_tri` under
+`iokit_capture.dylib` **on this M6/G18G machine**: `tri_m6.cap` (3.3 MB,
+committed as `refs/tri_m6.cap`) — the first native G18G render capture in the
+project.
+
+**Negative control (old capture on G18G).** Replaying `tri.cap` (G13/G16,
+36 NEW_RESOURCE) on this machine: setup 69 ops OK, TRAP0 submit rc=0, but the
+center pixel stayed (0,0,0,0) — the render was **silently ignored**, no wedge,
+no fault (dxdirect's own AGX compute path ran green immediately after, proving
+GPU health). "Submit OK + no output" is wedge symptom #1, so the health check
+matters; here it was a format rejection, not a wedge.
+
+**The diff that matters.** `tri_m6.cap` (G18G) vs `tri.cap` (G13/G16):
+  * TRAP0 envelope IDENTICAL: idx=0, p1=1, p2=0x40, snap {2,1,0,0,cb0,cb1}.
+  * NEW_RESOURCE calls 36 -> **39**: +2 child program resources (13 -> 15) and
+    **+3 large `tv=0x18000` 0xc430-byte resources** (2 -> 5) — the G18 graphics
+    scratch pools (TA/3D private memory; cf. asahi `G18_GRAPHICS_SCRATCH`).
+  * Generation-specific resource types: old `0x187c0`+`0x1ff80` -> new `0x1ab40`.
+  * The NEW_RESOURCE returns are the **fixed-address control BOs**: 0x18000
+    (VDM/tiler draw stream), 0x28000/0x38000/0x48000, 0x58000 (fixed-function
+    state pool), 0x68000 (viewport) — matching the agx-re fixed-BO map.
+
+**The model this proves.** The render command stream (desc+0x20 VA) is in NO
+captured region — the kext **rebuilds the execution records from the setup
+sequence** (resource set + queue + descriptors). The setup sequence IS the
+program. That is why the old 36-resource setup is silently ignored on G18G
+(missing scratch pools) and the 39-resource G18G setup renders.
+
+**Positive result.** `cap2standalone.py tri_m6.cap` -> standalone replay, run
+on this machine: **PASS** — `result_bytes=00 00 ff ff` (red center pixel),
+72 setup ops + trap0, GPU output matched in 1.6 ms. No Metal, no Vulkan.
+
+**Consequence for dxdirect.** The triangle encode side is now
+`crates/dxd-agx/src/render/` (the G17/G18 TA/fragment descriptor encoder,
+merged 5ca5ed3); the setup side is `refs/tri_m6.cap` (the exact G18G resource
++ queue sequence the kext needs). The next increment is reproducing that setup
+sequence in dxdirect's native path — the TRAP0 envelope is already proven
+stable and is what the compute path uses.
