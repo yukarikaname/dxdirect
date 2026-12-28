@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::backend::{
     Backend, BackendKind, BindingKind, BufferDesc, BufferId, BufferUsage, DescriptorBinding,
     DescriptorSetId, DescriptorSetLayout, DescriptorSetLayoutId, FenceId, FenceSignal, FenceWait,
-    PipelineDesc, PipelineId, PipelineKind, ShaderId, ShaderSource, ShaderStage, Submission,
-    TextureDesc, TextureId,
+    GraphicsPipelineDesc, GraphicsPipelineState, PipelineDesc, PipelineId, PipelineKind, ShaderId,
+    ShaderSource, ShaderStage, Submission, TextureDesc, TextureId,
 };
-use crate::command::{Command, render_target_clear_bytes};
+use crate::command::{Command, MAX_VIEWPORTS, render_target_clear_bytes};
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +50,10 @@ struct MockState {
     layouts: HashMap<DescriptorSetLayoutId, DescriptorSetLayout>,
     sets: HashMap<DescriptorSetId, MockDescriptorSet>,
     pipelines: HashMap<PipelineId, (PipelineKind, DescriptorSetLayoutId)>,
+    /// Full lowering state for pipelines created through
+    /// `create_graphics_pipeline` (legacy `create_pipeline` pipelines have
+    /// only kind + layout).
+    graphics_states: HashMap<PipelineId, GraphicsPipelineState>,
     fences: HashMap<FenceId, u64>,
     submissions: Vec<RecordedSubmission>,
     device_lost: bool,
@@ -77,6 +81,7 @@ impl MockBackend {
                 layouts: HashMap::new(),
                 sets: HashMap::new(),
                 pipelines: HashMap::new(),
+                graphics_states: HashMap::new(),
                 fences: HashMap::new(),
                 submissions: Vec::new(),
                 device_lost: false,
@@ -115,6 +120,17 @@ impl MockBackend {
             .map(|t| t.data.clone())
     }
 
+    /// Lowering state captured for a graphics pipeline (None for legacy
+    /// `create_pipeline` graphics pipelines or compute pipelines).
+    pub fn graphics_pipeline_state(&self, id: PipelineId) -> Option<GraphicsPipelineState> {
+        self.state
+            .lock()
+            .expect("mock state poisoned")
+            .graphics_states
+            .get(&id)
+            .cloned()
+    }
+
     fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -148,13 +164,15 @@ fn range(buffer: &MockBuffer, offset: u64, size: u64) -> Result<(usize, usize)> 
     Ok((start, end))
 }
 
-/// Context tracked while walking a command stream: the most recent pipeline
-/// and descriptor set, used to validate layout consistency.
-#[derive(Default, Clone, Copy)]
+/// Context tracked while walking a command stream: the most recent pipeline,
+/// descriptor set, index buffer and render targets, used to validate layout,
+/// draw and output-format consistency.
+#[derive(Default, Clone)]
 struct StreamContext {
     pipeline: Option<PipelineId>,
     set: Option<DescriptorSetId>,
     index_buffer: bool,
+    render_targets: Vec<TextureId>,
 }
 
 fn validate_copy_state(
@@ -403,6 +421,24 @@ fn validate_command(
             }
             Ok(())
         }
+        Command::SetViewports { viewports } => {
+            if viewports.len() > MAX_VIEWPORTS {
+                return Err(Error::InvalidArgument("too many viewports"));
+            }
+            for viewport in viewports {
+                viewport.validate()?;
+            }
+            Ok(())
+        }
+        Command::SetScissorRects { rects } => {
+            if rects.len() > MAX_VIEWPORTS {
+                return Err(Error::InvalidArgument("too many scissor rects"));
+            }
+            for rect in rects {
+                rect.validate()?;
+            }
+            Ok(())
+        }
         Command::Barrier(_) => Ok(()),
     }
 }
@@ -435,6 +471,26 @@ fn validate_graphics_draw(
             return Err(Error::InvalidArgument(
                 "descriptor set layout does not match the drawing pipeline",
             ));
+        }
+    }
+    // Pipelines created with full lowering state pin the output formats:
+    // every bound render target must match the pipeline's RTV formats.
+    if let Some(graphics) = state.graphics_states.get(&pipeline) {
+        if ctx.render_targets.len() != graphics.render_target_formats.len() {
+            return Err(Error::InvalidArgument(
+                "bound render target count does not match the graphics pipeline",
+            ));
+        }
+        for (index, target) in ctx.render_targets.iter().enumerate() {
+            let tex = state
+                .textures
+                .get(target)
+                .ok_or(Error::InvalidArgument("render target texture missing"))?;
+            if tex.desc.format != graphics.render_target_formats[index] {
+                return Err(Error::InvalidArgument(
+                    "bound render target format does not match the graphics pipeline",
+                ));
+            }
         }
     }
     Ok(())
@@ -719,8 +775,24 @@ impl Backend for MockBackend {
         Ok(id)
     }
 
+    fn create_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> Result<PipelineId> {
+        desc.state.validate()?;
+        match desc.base.kind {
+            PipelineKind::Graphics { .. } => {}
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "graphics pipeline requires a graphics pipeline kind",
+                ));
+            }
+        }
+        let id = self.create_pipeline(&desc.base)?;
+        self.lock()?.graphics_states.insert(id, desc.state.clone());
+        Ok(id)
+    }
+
     fn destroy_pipeline(&self, id: PipelineId) -> Result<()> {
         let mut state = self.lock()?;
+        state.graphics_states.remove(&id);
         state
             .pipelines
             .remove(&id)
@@ -782,6 +854,9 @@ impl Backend for MockBackend {
                 }
                 Command::BindIndexBuffer { buffer, .. } => {
                     ctx.index_buffer = buffer.is_some();
+                }
+                Command::BindRenderTargets { targets } => {
+                    ctx.render_targets = targets.clone();
                 }
                 _ => {}
             }

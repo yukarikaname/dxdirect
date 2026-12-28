@@ -23,9 +23,10 @@ use crate::buffer::{self, AgxBuffer};
 use crate::AgxDevice;
 use dxd_core::{
     Backend, BackendKind, BindingKind, BufferDesc, BufferId, BufferUsage, Command, DescriptorBinding,
-    DescriptorSetLayout, DescriptorSetLayoutId, DescriptorSetId, Error, FenceId, PipelineDesc,
-    PipelineId, PipelineKind, Result, ShaderId, ShaderSource, ShaderStage, Submission, TextureDesc,
-    TextureId, TextureFormat, TextureUsage,
+    DescriptorSetLayout, DescriptorSetLayoutId, DescriptorSetId, Error, FenceId,
+    GraphicsPipelineDesc, GraphicsPipelineState, PipelineDesc, PipelineId, PipelineKind, Result,
+    ShaderId, ShaderSource, ShaderStage, Submission, TextureDesc, TextureId, TextureFormat,
+    TextureUsage,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -43,6 +44,10 @@ struct State {
     layouts: HashMap<DescriptorSetLayoutId, DescriptorSetLayout>,
     sets: HashMap<DescriptorSetId, (DescriptorSetLayoutId, Vec<DescriptorBinding>)>,
     pipelines: HashMap<PipelineId, (PipelineKind, DescriptorSetLayoutId)>,
+    /// Full lowering state for pipelines created through
+    /// `create_graphics_pipeline` (legacy `create_pipeline` pipelines have
+    /// only kind + layout).
+    graphics_states: HashMap<PipelineId, GraphicsPipelineState>,
     fences: HashMap<FenceId, u64>,
     next: u64,
 }
@@ -123,6 +128,7 @@ impl AgxBackend {
                 layouts: HashMap::new(),
                 sets: HashMap::new(),
                 pipelines: HashMap::new(),
+                graphics_states: HashMap::new(),
                 fences: HashMap::new(),
                 next: 0x100,
             }),
@@ -974,8 +980,25 @@ impl Backend for AgxBackend {
         Ok(id)
     }
 
+    fn create_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> Result<PipelineId> {
+        desc.state.validate()?;
+        match desc.base.kind {
+            PipelineKind::Graphics { .. } => {}
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "graphics pipeline requires a graphics pipeline kind",
+                ));
+            }
+        }
+        let id = self.create_pipeline(&desc.base)?;
+        self.lock().graphics_states.insert(id, desc.state.clone());
+        Ok(id)
+    }
+
     fn destroy_pipeline(&self, id: PipelineId) -> Result<()> {
-        self.lock()
+        let mut state = self.lock();
+        state.graphics_states.remove(&id);
+        state
             .pipelines
             .remove(&id)
             .map(|_| ())
@@ -1021,6 +1044,7 @@ impl Backend for AgxBackend {
             }
             // Validate commands (mirror the mock's rules) before applying.
             let mut index_bound = false;
+            let mut render_targets: Vec<TextureId> = Vec::new();
             for command in submission.commands {
                 match command {
                     Command::CopyBuffer {
@@ -1091,10 +1115,13 @@ impl Backend for AgxBackend {
                             return Err(Error::InvalidArgument("bound descriptor set missing"));
                         }
                     }
-                    Command::Dispatch { pipeline, .. } | Command::Draw { pipeline, .. } => {
+                    Command::Dispatch { pipeline, .. } => {
                         if !state.pipelines.contains_key(pipeline) {
                             return Err(Error::InvalidArgument("pipeline missing"));
                         }
+                    }
+                    Command::Draw { pipeline, .. } => {
+                        validate_agx_graphics_draw(&state, pipeline, &render_targets)?;
                     }
                     Command::BindRenderTargets { targets } => {
                         for target in targets {
@@ -1108,6 +1135,7 @@ impl Backend for AgxBackend {
                                 ));
                             }
                         }
+                        render_targets = targets.clone();
                     }
                     Command::ClearRenderTargetView { target, .. } => {
                         let (_, usage) = state
@@ -1178,13 +1206,27 @@ impl Backend for AgxBackend {
                                 "draw indexed requires a bound index buffer",
                             ));
                         }
-                        if !state.pipelines.contains_key(pipeline) {
-                            return Err(Error::InvalidArgument("pipeline missing"));
-                        }
+                        validate_agx_graphics_draw(&state, pipeline, &render_targets)?;
                     }
                     Command::SetPrimitiveTopology { topology } => {
                         if *topology == 0 {
                             return Err(Error::InvalidArgument("primitive topology is zero"));
+                        }
+                    }
+                    Command::SetViewports { viewports } => {
+                        if viewports.len() > dxd_core::command::MAX_VIEWPORTS {
+                            return Err(Error::InvalidArgument("too many viewports"));
+                        }
+                        for viewport in viewports {
+                            viewport.validate()?;
+                        }
+                    }
+                    Command::SetScissorRects { rects } => {
+                        if rects.len() > dxd_core::command::MAX_VIEWPORTS {
+                            return Err(Error::InvalidArgument("too many scissor rects"));
+                        }
+                        for rect in rects {
+                            rect.validate()?;
                         }
                     }
                     Command::Barrier(_) => {}
@@ -1388,6 +1430,46 @@ impl Backend for AgxBackend {
             Err(Error::Backend("agx wait would block".into()))
         }
     }
+}
+
+/// Shared AGX draw validation: graphics pipeline exists, any bound descriptor
+/// set matches its layout, and render targets match the pipeline's formats.
+fn validate_agx_graphics_draw(
+    state: &State,
+    pipeline: &PipelineId,
+    render_targets: &[TextureId],
+) -> Result<()> {
+    let (kind, _layout) = state
+        .pipelines
+        .get(pipeline)
+        .ok_or(Error::InvalidArgument("pipeline missing"))?;
+    match kind {
+        PipelineKind::Graphics { .. } => {}
+        _ => {
+            return Err(Error::InvalidArgument(
+                "draw requires a graphics pipeline",
+            ));
+        }
+    }
+    if let Some(graphics) = state.graphics_states.get(pipeline) {
+        if render_targets.len() != graphics.render_target_formats.len() {
+            return Err(Error::InvalidArgument(
+                "bound render target count does not match the graphics pipeline",
+            ));
+        }
+        for (index, target) in render_targets.iter().enumerate() {
+            let desc = state
+                .texture_descs
+                .get(target)
+                .ok_or(Error::InvalidArgument("render target texture missing"))?;
+            if desc.format != graphics.render_target_formats[index] {
+                return Err(Error::InvalidArgument(
+                    "bound render target format does not match the graphics pipeline",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl State {

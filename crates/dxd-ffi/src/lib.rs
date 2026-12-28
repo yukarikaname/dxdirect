@@ -13,10 +13,12 @@ use std::slice;
 use std::sync::Arc;
 
 use dxd_core::{
-    Backend, BackendKind, BindingKind, BufferDesc, BufferUsage, CommandList, DescriptorBinding,
-    DescriptorSetLayout, DescriptorSlot, Device, Error, Fence, IndexFormat, MockBackend,
-    PipelineDesc, PipelineKind, ShaderSource, ShaderStage, TextureDesc, TextureFormat,
-    TextureUsage,
+    Backend, BackendKind, BindingKind, BlendState, BufferDesc, BufferUsage, CommandList, CompareOp,
+    CullMode, DepthStencilState, DescriptorBinding, DescriptorSetLayout, DescriptorSlot, Device,
+    Error, Fence, FillMode, GraphicsPipelineDesc, GraphicsPipelineState, IndexFormat,
+    InputClassification, MockBackend, PipelineDesc, PipelineKind, PrimitiveTopologyType,
+    RasterizerState, ScissorRect, ShaderSource, ShaderStage, TextureDesc, TextureFormat,
+    TextureUsage, VertexInputElement, VertexInputFormat, Viewport,
 };
 
 /// C mirror of `dxd_descriptor_slot` in include/dxd.h.
@@ -32,6 +34,65 @@ pub struct DxdDescriptorBinding {
     pub slot: u32,
     pub kind: c_int,
     pub resource: u64,
+}
+
+/// C mirror of `dxd_vertex_input_element` in include/dxd.h (ABI v3.4).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DxdVertexInputElement {
+    pub slot: u32,
+    pub offset: u32,
+    pub format: c_int,
+    pub classification: c_int,
+    pub instance_step_rate: u32,
+}
+
+/// C mirror of `dxd_graphics_pipeline_desc` in include/dxd.h (ABI v3.4).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DxdGraphicsPipelineDesc {
+    pub layout: u64,
+    pub vertex_shader: u64,
+    pub pixel_shader: u64,
+    pub topology_type: c_int,
+    pub sample_count: u32,
+    pub fill_mode: c_int,
+    pub cull_mode: c_int,
+    pub front_ccw: u32,
+    pub depth_clip: u32,
+    pub alpha_to_coverage: u32,
+    pub blend_enable_mask: u32,
+    pub num_render_targets: u32,
+    pub render_target_formats: [c_int; 8],
+    pub render_target_write_mask: [u32; 8],
+    pub depth_format: c_int,
+    pub depth_enable: u32,
+    pub depth_write: u32,
+    pub depth_compare: c_int,
+    pub num_input_elements: u32,
+    pub input_elements: [DxdVertexInputElement; 16],
+}
+
+/// C mirror of `dxd_viewport` in include/dxd.h (ABI v3.4).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DxdViewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+/// C mirror of `dxd_rect` in include/dxd.h (ABI v3.4).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DxdRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
 }
 
 const DXD_ABI_VERSION: u32 = 3;
@@ -112,6 +173,87 @@ where
 
 fn map_result<T>(result: dxd_core::Result<T>) -> Result<T, c_int> {
     result.map_err(|error| error_code(&error))
+}
+
+fn decode_pipeline_texture_format(code: c_int) -> dxd_core::Result<TextureFormat> {
+    match code {
+        0 => Ok(TextureFormat::R8G8B8A8Unorm),
+        1 => Ok(TextureFormat::R32G32B32A32Float),
+        2 => Ok(TextureFormat::D32Float),
+        _ => Err(Error::InvalidArgument("unknown texture format")),
+    }
+}
+
+fn decode_vertex_format(code: c_int) -> dxd_core::Result<VertexInputFormat> {
+    match code {
+        0 => Ok(VertexInputFormat::Float32x2),
+        1 => Ok(VertexInputFormat::Float32x3),
+        2 => Ok(VertexInputFormat::Float32x4),
+        3 => Ok(VertexInputFormat::Uint32x1),
+        4 => Ok(VertexInputFormat::Uint32x2),
+        5 => Ok(VertexInputFormat::Uint32x3),
+        6 => Ok(VertexInputFormat::Uint32x4),
+        7 => Ok(VertexInputFormat::Sint32x1),
+        8 => Ok(VertexInputFormat::Sint32x2),
+        9 => Ok(VertexInputFormat::Sint32x3),
+        10 => Ok(VertexInputFormat::Sint32x4),
+        11 => Ok(VertexInputFormat::Unorm8x4),
+        12 => Ok(VertexInputFormat::Snorm8x4),
+        13 => Ok(VertexInputFormat::Unorm16x2),
+        14 => Ok(VertexInputFormat::Unorm16x4),
+        15 => Ok(VertexInputFormat::Float16x2),
+        16 => Ok(VertexInputFormat::Float16x4),
+        _ => Err(Error::InvalidArgument("unknown vertex format")),
+    }
+}
+
+fn decode_topology_type(code: c_int) -> dxd_core::Result<PrimitiveTopologyType> {
+    match code {
+        0 => Ok(PrimitiveTopologyType::Point),
+        1 => Ok(PrimitiveTopologyType::Line),
+        2 => Ok(PrimitiveTopologyType::Triangle),
+        3 => Ok(PrimitiveTopologyType::Patch),
+        _ => Err(Error::InvalidArgument("unknown primitive topology type")),
+    }
+}
+
+fn decode_fill_mode(code: c_int) -> dxd_core::Result<FillMode> {
+    match code {
+        0 => Ok(FillMode::Wireframe),
+        1 => Ok(FillMode::Solid),
+        _ => Err(Error::InvalidArgument("unknown fill mode")),
+    }
+}
+
+fn decode_cull_mode(code: c_int) -> dxd_core::Result<CullMode> {
+    match code {
+        0 => Ok(CullMode::None),
+        1 => Ok(CullMode::Front),
+        2 => Ok(CullMode::Back),
+        _ => Err(Error::InvalidArgument("unknown cull mode")),
+    }
+}
+
+fn decode_compare_op(code: c_int) -> dxd_core::Result<CompareOp> {
+    match code {
+        0 => Ok(CompareOp::Never),
+        1 => Ok(CompareOp::Less),
+        2 => Ok(CompareOp::Equal),
+        3 => Ok(CompareOp::LessEqual),
+        4 => Ok(CompareOp::Greater),
+        5 => Ok(CompareOp::NotEqual),
+        6 => Ok(CompareOp::GreaterEqual),
+        7 => Ok(CompareOp::Always),
+        _ => Err(Error::InvalidArgument("unknown compare op")),
+    }
+}
+
+fn decode_input_classification(code: c_int) -> dxd_core::Result<InputClassification> {
+    match code {
+        0 => Ok(InputClassification::PerVertex),
+        1 => Ok(InputClassification::PerInstance),
+        _ => Err(Error::InvalidArgument("unknown input classification")),
+    }
 }
 
 /// Opaque device handle exposed to C.
@@ -824,6 +966,113 @@ pub unsafe extern "C" fn dxd_device_create_graphics_pipeline(
 }
 
 /// # Safety
+/// `device` must be a live device handle, `desc` a readable full graphics
+/// pipeline description, and `out_pipeline` a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_device_create_graphics_pipeline2(
+    device: *mut DxdDevice,
+    desc: *const DxdGraphicsPipelineDesc,
+    out_pipeline: *mut u64,
+) -> c_int {
+    guard(|| {
+        let device = unsafe { device_ref(device) }?;
+        out_ptr(out_pipeline)?;
+        let raw = unsafe {
+            desc.as_ref()
+                .ok_or_else(|| {
+                    set_last_error("pipeline description is null");
+                    DXD_ERR_INVALID_ARGUMENT
+                })?
+        };
+        let num_targets = raw.num_render_targets as usize;
+        if num_targets > raw.render_target_formats.len() {
+            set_last_error("too many render target formats");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        let num_elements = raw.num_input_elements as usize;
+        if num_elements > raw.input_elements.len() {
+            set_last_error("too many vertex input elements");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        let mut render_target_formats = Vec::with_capacity(num_targets);
+        for code in &raw.render_target_formats[..num_targets] {
+            render_target_formats.push(map_result(decode_pipeline_texture_format(*code))?);
+        }
+        let depth_format = if raw.depth_format < 0 {
+            None
+        } else {
+            Some(map_result(decode_pipeline_texture_format(raw.depth_format))?)
+        };
+        let mut input_layout = Vec::with_capacity(num_elements);
+        for element in &raw.input_elements[..num_elements] {
+            input_layout.push(VertexInputElement {
+                slot: element.slot,
+                offset: element.offset,
+                format: map_result(decode_vertex_format(element.format))?,
+                classification: map_result(decode_input_classification(
+                    element.classification,
+                ))?,
+                instance_step_rate: element.instance_step_rate,
+            });
+        }
+        let topology_type = map_result(decode_topology_type(raw.topology_type))?;
+        let fill_mode = map_result(decode_fill_mode(raw.fill_mode))?;
+        let cull_mode = map_result(decode_cull_mode(raw.cull_mode))?;
+        let depth_compare = map_result(decode_compare_op(raw.depth_compare))?;
+        let mut write_mask = [0u8; 8];
+        for (slot, mask) in write_mask.iter_mut().enumerate() {
+            let value = raw.render_target_write_mask[slot];
+            if value > 0xF {
+                set_last_error("render target write mask exceeds RGBA bits");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            *mask = value as u8;
+        }
+        let desc = GraphicsPipelineDesc {
+            base: PipelineDesc {
+                kind: PipelineKind::Graphics {
+                    vertex: dxd_core::ShaderId(raw.vertex_shader),
+                    pixel: (raw.pixel_shader != 0)
+                        .then_some(dxd_core::ShaderId(raw.pixel_shader)),
+                },
+                layout: dxd_core::DescriptorSetLayoutId(raw.layout),
+            },
+            state: GraphicsPipelineState {
+                topology_type,
+                sample_count: if raw.sample_count == 0 {
+                    1
+                } else {
+                    raw.sample_count
+                },
+                input_layout,
+                rasterizer: RasterizerState {
+                    fill_mode,
+                    cull_mode,
+                    front_ccw: raw.front_ccw != 0,
+                    depth_clip: raw.depth_clip != 0,
+                },
+                blend: BlendState {
+                    alpha_to_coverage: raw.alpha_to_coverage != 0,
+                    blend_enable_mask: raw.blend_enable_mask,
+                    write_mask,
+                },
+                depth_stencil: DepthStencilState {
+                    depth_enable: raw.depth_enable != 0,
+                    depth_write: raw.depth_write != 0,
+                    depth_compare,
+                },
+                render_target_formats,
+                depth_format,
+            },
+        };
+        let id = map_result(device.inner.create_graphics_pipeline(desc))?;
+        // SAFETY: checked non-null above.
+        unsafe { *out_pipeline = id.0 };
+        Ok(())
+    })
+}
+
+/// # Safety
 /// `device` must be a live device handle; `out_pipeline` a valid writable
 /// pointer. `layout` is a descriptor set layout created on `device`.
 #[unsafe(no_mangle)]
@@ -1175,6 +1424,71 @@ pub unsafe extern "C" fn dxd_cmdlist_reset(list: *mut DxdCommandList) -> c_int {
     guard(|| {
         let list = unsafe { list_mut(list) }?;
         list.inner.reset();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle; `viewports` must point to
+/// `count` readable viewport records (may be null when count is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_set_viewports(
+    list: *mut DxdCommandList,
+    viewports: *const DxdViewport,
+    count: usize,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        if viewports.is_null() && count != 0 {
+            set_last_error("viewports pointer is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        let mut decoded = Vec::with_capacity(count);
+        if count > 0 {
+            // SAFETY: caller guarantees count readable viewport records.
+            let raw = unsafe { slice::from_raw_parts(viewports, count) };
+            for viewport in raw {
+                decoded.push(map_result(Viewport::new(
+                    viewport.x,
+                    viewport.y,
+                    viewport.width,
+                    viewport.height,
+                    viewport.min_depth,
+                    viewport.max_depth,
+                ))?);
+            }
+        }
+        map_result(list.inner.set_viewports(&decoded))?;
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `list` must be a live command list handle; `rects` must point to `count`
+/// readable rect records (may be null when count is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxd_cmdlist_set_scissor_rects(
+    list: *mut DxdCommandList,
+    rects: *const DxdRect,
+    count: usize,
+) -> c_int {
+    guard(|| {
+        let list = unsafe { list_mut(list) }?;
+        if rects.is_null() && count != 0 {
+            set_last_error("scissor rects pointer is null");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        let mut decoded = Vec::with_capacity(count);
+        if count > 0 {
+            // SAFETY: caller guarantees count readable rect records.
+            let raw = unsafe { slice::from_raw_parts(rects, count) };
+            for rect in raw {
+                decoded.push(map_result(ScissorRect::new(
+                    rect.left, rect.top, rect.right, rect.bottom,
+                ))?);
+            }
+        }
+        map_result(list.inner.set_scissor_rects(&decoded))?;
         Ok(())
     })
 }

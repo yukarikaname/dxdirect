@@ -1,4 +1,5 @@
 /* C smoke test for include/dxd.h against the mock backend. */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -396,6 +397,145 @@ int main(void) {
     CHECK(dxd_cmdlist_reset(glist) == DXD_OK);
     CHECK(dxd_cmdlist_clear_render_target(glist, tex, red) == DXD_OK);
     CHECK(dxd_device_submit(device, glist, &gvalue) == DXD_ERR_INVALID_ARGUMENT);
+
+    /* ABI v3.4: full graphics pipeline lowering state + viewport/scissor
+     * commands through the C ABI. */
+    {
+      dxd_graphics_pipeline_desc gd;
+      memset(&gd, 0, sizeof(gd));
+      gd.layout = layout_empty;
+      gd.vertex_shader = vs;
+      gd.pixel_shader = ps;
+      gd.topology_type = DXD_TOPOLOGY_TYPE_TRIANGLE;
+      gd.sample_count = 1;
+      gd.fill_mode = DXD_FILL_SOLID;
+      gd.cull_mode = DXD_CULL_NONE;
+      gd.depth_clip = 1;
+      gd.num_render_targets = 1;
+      gd.render_target_formats[0] = DXD_FORMAT_R8G8B8A8_UNORM;
+      gd.render_target_write_mask[0] = 0xF;
+      gd.depth_format = -1;
+      gd.depth_compare = DXD_COMPARE_LESS;
+      gd.num_input_elements = 1;
+      gd.input_elements[0].slot = 0;
+      gd.input_elements[0].offset = 0;
+      gd.input_elements[0].format = DXD_VERTEX_FORMAT_FLOAT32X3;
+      gd.input_elements[0].classification = DXD_INPUT_PER_VERTEX;
+      gd.input_elements[0].instance_step_rate = 0;
+
+      uint64_t gfx2 = 0;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &gd, &gfx2) == DXD_OK);
+      CHECK(gfx2 != 0);
+
+      uint64_t rt2 = 0, float_rt = 0;
+      const uint32_t rt_usage2 =
+          DXD_TEXTURE_USAGE_COPY_SRC | DXD_TEXTURE_USAGE_COPY_DST |
+          DXD_TEXTURE_USAGE_SHADER_READ | DXD_TEXTURE_USAGE_RENDER_TARGET;
+      CHECK(dxd_device_create_texture(device, 2, 2, DXD_FORMAT_R8G8B8A8_UNORM,
+                                      rt_usage2, &rt2) == DXD_OK);
+      CHECK(dxd_device_create_texture(device, 2, 2,
+                                      DXD_FORMAT_R32G32B32A32_FLOAT, rt_usage2,
+                                      &float_rt) == DXD_OK);
+      CHECK(dxd_cmdlist_reset(glist) == DXD_OK);
+      const dxd_viewport vp = {0.0f, 0.0f, 2.0f, 2.0f, 0.0f, 1.0f};
+      const dxd_rect rc = {0, 0, 2, 2};
+      CHECK(dxd_cmdlist_set_viewports(glist, &vp, 1) == DXD_OK);
+      CHECK(dxd_cmdlist_set_scissor_rects(glist, &rc, 1) == DXD_OK);
+      CHECK(dxd_cmdlist_bind_render_targets(glist, &rt2, 1) == DXD_OK);
+      CHECK(dxd_cmdlist_clear_render_target(glist, rt2, red) == DXD_OK);
+      CHECK(dxd_cmdlist_set_pipeline(glist, gfx2) == DXD_OK);
+      CHECK(dxd_cmdlist_draw(glist, 3, 1, 0, 0) == DXD_OK);
+      CHECK(dxd_cmdlist_copy_texture_to_buffer(glist, rt2, rb, 0) == DXD_OK);
+      uint64_t v2 = 0;
+      CHECK(dxd_device_submit(device, glist, &v2) == DXD_OK);
+      CHECK(dxd_device_read_buffer(device, rb, 0, px, 16) == DXD_OK);
+      for (int i = 0; i < 4; ++i) {
+        CHECK(px[i * 4 + 0] == 255 && px[i * 4 + 1] == 0 &&
+              px[i * 4 + 2] == 0 && px[i * 4 + 3] == 255);
+      }
+
+      /* Output format mismatch against the PSO is rejected at submit. */
+      CHECK(dxd_cmdlist_reset(glist) == DXD_OK);
+      CHECK(dxd_cmdlist_bind_render_targets(glist, &float_rt, 1) == DXD_OK);
+      CHECK(dxd_cmdlist_set_pipeline(glist, gfx2) == DXD_OK);
+      CHECK(dxd_cmdlist_draw(glist, 3, 1, 0, 0) == DXD_OK);
+      CHECK(dxd_device_submit(device, glist, &v2) == DXD_ERR_INVALID_ARGUMENT);
+      CHECK(strstr(dxd_last_error(), "format") != NULL);
+
+      /* Clearing the viewport/scissor lists is legal. */
+      CHECK(dxd_cmdlist_set_viewports(glist, NULL, 0) == DXD_OK);
+      CHECK(dxd_cmdlist_set_scissor_rects(glist, NULL, 0) == DXD_OK);
+      CHECK(dxd_cmdlist_set_viewports(glist, NULL, 1) == DXD_ERR_INVALID_ARGUMENT);
+      CHECK(dxd_cmdlist_set_scissor_rects(glist, NULL, 1) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      const dxd_viewport bad_vp = {0.0f, 0.0f, -1.0f, 1.0f, 0.0f, 1.0f};
+      CHECK(dxd_cmdlist_set_viewports(glist, &bad_vp, 1) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      const dxd_viewport nan_vp = {NAN, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+      CHECK(dxd_cmdlist_set_viewports(glist, &nan_vp, 1) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      const dxd_rect bad_rc = {2, 0, 1, 2};
+      CHECK(dxd_cmdlist_set_scissor_rects(glist, &bad_rc, 1) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      dxd_viewport many_vp[17];
+      for (int i = 0; i < 17; ++i) {
+        many_vp[i] = vp;
+      }
+      CHECK(dxd_cmdlist_set_viewports(glist, many_vp, 17) ==
+            DXD_ERR_INVALID_ARGUMENT);
+
+      /* Pipeline description validation. */
+      uint64_t bad_id = 0;
+      CHECK(dxd_device_create_graphics_pipeline2(device, NULL, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      CHECK(dxd_device_create_graphics_pipeline2(device, &gd, NULL) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      dxd_graphics_pipeline_desc bad = gd;
+      bad.sample_count = 3;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      bad = gd;
+      bad.num_render_targets = 9;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      bad = gd;
+      bad.num_input_elements = 17;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      bad = gd;
+      bad.render_target_formats[0] = 99;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      bad = gd;
+      bad.render_target_write_mask[0] = 0x10;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      bad = gd;
+      bad.depth_enable = 1;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      bad = gd;
+      bad.input_elements[0].classification = 5;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      bad = gd;
+      bad.topology_type = 9;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &bad_id) ==
+            DXD_ERR_INVALID_ARGUMENT);
+      bad = gd;
+      bad.pixel_shader = 0;
+      bad.depth_format = DXD_FORMAT_D32_FLOAT;
+      bad.depth_enable = 1;
+      bad.depth_write = 1;
+      bad.depth_compare = DXD_COMPARE_ALWAYS;
+      uint64_t depth_pso = 0;
+      CHECK(dxd_device_create_graphics_pipeline2(device, &bad, &depth_pso) ==
+            DXD_OK);
+      CHECK(dxd_device_destroy_pipeline(device, depth_pso) == DXD_OK);
+      CHECK(dxd_device_destroy_pipeline(device, gfx2) == DXD_OK);
+      CHECK(dxd_device_destroy_texture(device, rt2) == DXD_OK);
+      CHECK(dxd_device_destroy_texture(device, float_rt) == DXD_OK);
+    }
 
     dxd_cmdlist_destroy(glist);
     dxd_device_destroy_buffer(device, rb);

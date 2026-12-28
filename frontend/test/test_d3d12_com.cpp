@@ -819,6 +819,15 @@ int main()
         CHECK_HR(gfx_list->Reset(gfx_alloc, nullptr));
         gfx_list->SetPipelineState(pso_gfx);
         gfx_list->OMSetRenderTargets(1, &rtv0, 0, nullptr);
+        /* F1f: clearing viewports/scissor (0, NULL) and invalid values leave
+         * the recorded stream valid. */
+        D3D12_VIEWPORT bad_viewport{};
+        bad_viewport.Width = -1.0f;
+        bad_viewport.Height = 4.0f;
+        bad_viewport.MaxDepth = 1.0f;
+        gfx_list->RSSetViewports(1, &bad_viewport);
+        gfx_list->RSSetViewports(0, nullptr);
+        gfx_list->RSSetScissorRects(0, nullptr);
         const FLOAT clear_red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
         gfx_list->ClearRenderTargetView(rtv0, clear_red, 0, nullptr);
         gfx_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -859,6 +868,91 @@ int main()
         CHECK_TRUE(queue_impl->last_value() == before_bad);
         bad_cl->Release();
         bad_list->Release();
+
+        /* F1f: CreateGraphicsPipelineState maps the full D3D12 desc onto the
+         * ABI v3.4 lowering state; states the core cannot lower fail PSO
+         * creation with E_INVALIDARG instead of being silently dropped. */
+        {
+            auto try_pso = [&](const D3D12_GRAPHICS_PIPELINE_STATE_DESC &d) -> HRESULT {
+                ID3D12PipelineState *p = nullptr;
+                HRESULT hr = device->CreateGraphicsPipelineState(
+                    &d, &IID_ID3D12PipelineState, reinterpret_cast<void **>(&p));
+                if (p != nullptr) {
+                    p->Release();
+                }
+                return hr;
+            };
+            CHECK_TRUE(try_pso(gdesc) == S_OK);
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC bad = gdesc;
+            bad.RTVFormats[0] = DXGI_FORMAT_R32_FLOAT;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad = gdesc;
+            bad.SampleDesc.Count = 3;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad = gdesc;
+            bad.NumRenderTargets = DXD_MAX_RENDER_TARGETS + 1;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad = gdesc;
+            bad.DepthStencilState.DepthEnable = 1;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad = gdesc;
+            bad.PrimitiveTopologyType = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(9);
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad = gdesc;
+            bad.RasterizerState.FillMode = static_cast<D3D12_FILL_MODE>(9);
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad = gdesc;
+            bad.RasterizerState.CullMode = static_cast<D3D12_CULL_MODE>(9);
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad = gdesc;
+            bad.BlendState.RenderTarget[0].RenderTargetWriteMask = 0x10;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+
+            D3D12_INPUT_ELEMENT_DESC elem{};
+            elem.SemanticName = "POSITION";
+            elem.SemanticIndex = 0;
+            elem.Format = DXGI_FORMAT_R32G32B32_FLOAT;
+            elem.InputSlot = 0;
+            elem.AlignedByteOffset = 0;
+            elem.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
+            elem.InstanceDataStepRate = 0;
+            bad = gdesc;
+            bad.InputLayout.pInputElementDescs = &elem;
+            bad.InputLayout.NumElements = 1;
+            bad.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+            bad.DepthStencilState.DepthEnable = 1;
+            bad.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            bad.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+            bad.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+            bad.RasterizerState.FrontCounterClockwise = 1;
+            CHECK_TRUE(try_pso(bad) == S_OK);
+            bad.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            CHECK_TRUE(try_pso(bad) == S_OK);
+            bad.RasterizerState.CullMode = static_cast<D3D12_CULL_MODE>(0);
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad = gdesc;
+            bad.InputLayout.pInputElementDescs = &elem;
+            bad.InputLayout.NumElements = DXD_MAX_VERTEX_INPUT_ELEMENTS + 1;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad.InputLayout.NumElements = 1;
+            bad.InputLayout.pInputElementDescs = &elem;
+            D3D12_INPUT_ELEMENT_DESC unsupported = elem;
+            unsupported.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            bad.InputLayout.pInputElementDescs = &unsupported;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            D3D12_INPUT_ELEMENT_DESC bad_class = elem;
+            bad_class.InputSlotClass = static_cast<D3D12_INPUT_CLASSIFICATION>(7);
+            bad.InputLayout.pInputElementDescs = &bad_class;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            D3D12_INPUT_ELEMENT_DESC bad_per_vertex = elem;
+            bad_per_vertex.InstanceDataStepRate = 1;
+            bad.InputLayout.pInputElementDescs = &bad_per_vertex;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+            bad.InputLayout.pInputElementDescs = &elem;
+            bad.VS.pShaderBytecode = nullptr;
+            bad.VS.BytecodeLength = 0;
+            CHECK_TRUE(try_pso(bad) == E_INVALIDARG);
+        }
 
         gfx_list->Release();
         gfx_alloc->Release();

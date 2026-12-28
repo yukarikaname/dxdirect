@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::{
     Backend, BufferDesc, BufferId, DescriptorBinding, DescriptorSetId, DescriptorSetLayout,
-    DescriptorSetLayoutId, FenceId, FenceSignal, FenceWait, PipelineDesc, PipelineId, ShaderId,
+    DescriptorSetLayoutId, FenceId, FenceSignal, FenceWait, GraphicsPipelineDesc, PipelineDesc,
+    PipelineId, ShaderId,
     ShaderSource, ShaderStage, Submission, TextureDesc, TextureId,
 };
 use crate::command::{Command, CommandList};
@@ -191,6 +192,14 @@ impl Device {
 
     pub fn create_pipeline(&self, desc: PipelineDesc) -> Result<PipelineId> {
         self.backend.create_pipeline(&desc)
+    }
+
+    pub fn create_graphics_pipeline(
+        &self,
+        desc: GraphicsPipelineDesc,
+    ) -> Result<PipelineId> {
+        desc.state.validate()?;
+        self.backend.create_graphics_pipeline(&desc)
     }
 
     /// Record a command list with `record`, then submit it on the queue.

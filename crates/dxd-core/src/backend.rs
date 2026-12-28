@@ -165,6 +165,258 @@ impl TextureDesc {
     }
 }
 
+/// Vertex attribute formats the graphics pipeline models. This is the
+/// frontend-neutral subset of DXGI_FORMAT used by input layouts; backends
+/// lower it to their own fetch descriptors.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VertexInputFormat {
+    Float32x2,
+    Float32x3,
+    Float32x4,
+    Uint32x1,
+    Uint32x2,
+    Uint32x3,
+    Uint32x4,
+    Sint32x1,
+    Sint32x2,
+    Sint32x3,
+    Sint32x4,
+    Unorm8x4,
+    Snorm8x4,
+    Unorm16x2,
+    Unorm16x4,
+    Float16x2,
+    Float16x4,
+}
+
+impl VertexInputFormat {
+    pub const fn byte_size(self) -> u32 {
+        match self {
+            Self::Float32x2 | Self::Uint32x2 | Self::Sint32x2 | Self::Unorm16x2
+            | Self::Float16x2 => 8,
+            Self::Float32x3 | Self::Uint32x3 | Self::Sint32x3 => 12,
+            Self::Float32x4
+            | Self::Uint32x4
+            | Self::Sint32x4
+            | Self::Unorm8x4
+            | Self::Snorm8x4
+            | Self::Unorm16x4
+            | Self::Float16x4 => 16,
+            Self::Uint32x1 | Self::Sint32x1 => 4,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InputClassification {
+    PerVertex,
+    PerInstance,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VertexInputElement {
+    pub slot: u32,
+    pub offset: u32,
+    pub format: VertexInputFormat,
+    pub classification: InputClassification,
+    /// Instance step rate for `PerInstance` elements (D3D12
+    /// `InstanceDataStepRate`); must be 0 for per-vertex data.
+    pub instance_step_rate: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PrimitiveTopologyType {
+    Point,
+    Line,
+    Triangle,
+    Patch,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FillMode {
+    Wireframe,
+    Solid,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CullMode {
+    None,
+    Front,
+    Back,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CompareOp {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RasterizerState {
+    pub fill_mode: FillMode,
+    pub cull_mode: CullMode,
+    pub front_ccw: bool,
+    pub depth_clip: bool,
+}
+
+impl Default for RasterizerState {
+    fn default() -> Self {
+        Self {
+            fill_mode: FillMode::Solid,
+            cull_mode: CullMode::None,
+            front_ccw: false,
+            depth_clip: true,
+        }
+    }
+}
+
+/// Blend state subset carried for lowering. Per-target blend factors/ops and
+/// logic ops are not modeled yet; the common color-write-mask path is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BlendState {
+    pub alpha_to_coverage: bool,
+    /// Bit `i` selects blending for render target `i`.
+    pub blend_enable_mask: u32,
+    /// RGBA write masks (low 4 bits each) for up to 8 render targets.
+    pub write_mask: [u8; 8],
+}
+
+impl Default for BlendState {
+    fn default() -> Self {
+        Self {
+            alpha_to_coverage: false,
+            blend_enable_mask: 0,
+            write_mask: [0xF; 8],
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DepthStencilState {
+    pub depth_enable: bool,
+    pub depth_write: bool,
+    pub depth_compare: CompareOp,
+}
+
+impl Default for DepthStencilState {
+    fn default() -> Self {
+        Self {
+            depth_enable: false,
+            depth_write: false,
+            depth_compare: CompareOp::Less,
+        }
+    }
+}
+
+/// The state a real graphics backend needs in addition to the shaders and
+/// descriptor layout: output formats, input layout, topology and fixed-function
+/// state. Compute pipelines leave this at `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphicsPipelineState {
+    pub topology_type: PrimitiveTopologyType,
+    pub sample_count: u32,
+    pub input_layout: Vec<VertexInputElement>,
+    pub rasterizer: RasterizerState,
+    pub blend: BlendState,
+    pub depth_stencil: DepthStencilState,
+    pub render_target_formats: Vec<TextureFormat>,
+    pub depth_format: Option<TextureFormat>,
+}
+
+impl Default for GraphicsPipelineState {
+    fn default() -> Self {
+        Self {
+            topology_type: PrimitiveTopologyType::Triangle,
+            sample_count: 1,
+            input_layout: Vec::new(),
+            rasterizer: RasterizerState::default(),
+            blend: BlendState::default(),
+            depth_stencil: DepthStencilState::default(),
+            render_target_formats: Vec::new(),
+            depth_format: None,
+        }
+    }
+}
+
+impl GraphicsPipelineState {
+    pub const MAX_RENDER_TARGETS: usize = 8;
+    pub const MAX_VERTEX_ELEMENTS: usize = 32;
+
+    /// Structural validation shared by `Device` and every backend.
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(self.sample_count, 1 | 2 | 4 | 8 | 16) {
+            return Err(Error::InvalidArgument(
+                "sample count must be 1, 2, 4, 8, or 16",
+            ));
+        }
+        if self.input_layout.len() > Self::MAX_VERTEX_ELEMENTS {
+            return Err(Error::InvalidArgument("too many vertex input elements"));
+        }
+        for element in &self.input_layout {
+            if element.slot > 31 {
+                return Err(Error::InvalidArgument("vertex input slot out of range"));
+            }
+            match element.classification {
+                InputClassification::PerVertex if element.instance_step_rate != 0 => {
+                    return Err(Error::InvalidArgument(
+                        "per-vertex input element must have zero instance step rate",
+                    ));
+                }
+                InputClassification::PerInstance if element.instance_step_rate > 0xFFF => {
+                    return Err(Error::InvalidArgument(
+                        "instance step rate out of range",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if self.render_target_formats.len() > Self::MAX_RENDER_TARGETS {
+            return Err(Error::InvalidArgument("too many render target formats"));
+        }
+        if self
+            .render_target_formats
+            .iter()
+            .any(|f| *f == TextureFormat::D32Float)
+        {
+            return Err(Error::InvalidArgument(
+                "color render target cannot use a depth format",
+            ));
+        }
+        if matches!(self.depth_format, Some(f) if f != TextureFormat::D32Float) {
+            return Err(Error::InvalidArgument(
+                "depth attachment requires a depth texture format",
+            ));
+        }
+        if self.depth_stencil.depth_enable && self.depth_format.is_none() {
+            return Err(Error::InvalidArgument(
+                "depth testing enabled without a depth format",
+            ));
+        }
+        let target_bits = if self.render_target_formats.len() >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << self.render_target_formats.len()) - 1
+        };
+        if self.blend.blend_enable_mask & !target_bits != 0 {
+            return Err(Error::InvalidArgument(
+                "blend enable mask references a missing render target",
+            ));
+        }
+        if self.blend.write_mask.iter().any(|m| m & !0xF != 0) {
+            return Err(Error::InvalidArgument(
+                "render target write mask exceeds RGBA bits",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// What kind of resource a descriptor slot binds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BindingKind {
@@ -253,6 +505,14 @@ pub struct PipelineDesc {
     /// descriptor set bound while this pipeline is active must have been
     /// created with this layout.
     pub layout: DescriptorSetLayoutId,
+}
+
+/// Full graphics pipeline description (ABI v3.4): the base pipeline plus the
+/// fixed-function/output state a hardware graphics backend lowers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphicsPipelineDesc {
+    pub base: PipelineDesc,
+    pub state: GraphicsPipelineState,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -347,6 +607,14 @@ pub trait Backend: Send + Sync {
     fn destroy_descriptor_set(&self, id: DescriptorSetId) -> Result<()>;
 
     fn create_pipeline(&self, desc: &PipelineDesc) -> Result<PipelineId>;
+
+    /// Create a graphics pipeline carrying the full lowering state. Backends
+    /// that have not lowered the extra state yet fall back to the base
+    /// pipeline; their `create_pipeline` still validates the shader stages.
+    fn create_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> Result<PipelineId> {
+        self.create_pipeline(&desc.base)
+    }
+
     fn destroy_pipeline(&self, id: PipelineId) -> Result<()>;
 
     fn create_fence(&self, initial: u64) -> Result<FenceId>;

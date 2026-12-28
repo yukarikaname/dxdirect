@@ -270,6 +270,91 @@ inline bool resolve_gpu_buffer_address(uint64_t location, uint64_t &handle, uint
     return true;
 }
 
+/* D3D12 -> dxd lowering-state mappings (F1f, ABI v3.4). Only the formats the
+ * core currently models are accepted; unsupported formats fail PSO creation
+ * instead of being silently dropped. */
+inline bool dxd_pipeline_format_from_dxgi(DXGI_FORMAT fmt, int32_t &out)
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+        out = DXD_FORMAT_R8G8B8A8_UNORM;
+        return true;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        out = DXD_FORMAT_R32G32B32A32_FLOAT;
+        return true;
+    case DXGI_FORMAT_D32_FLOAT:
+        out = DXD_FORMAT_D32_FLOAT;
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool dxd_vertex_format_from_dxgi(DXGI_FORMAT fmt, int32_t &out)
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R32G32_FLOAT: out = DXD_VERTEX_FORMAT_FLOAT32X2; return true;
+    case DXGI_FORMAT_R32G32B32_FLOAT: out = DXD_VERTEX_FORMAT_FLOAT32X3; return true;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: out = DXD_VERTEX_FORMAT_FLOAT32X4; return true;
+    case DXGI_FORMAT_R32_UINT: out = DXD_VERTEX_FORMAT_UINT32X1; return true;
+    case DXGI_FORMAT_R32G32_UINT: out = DXD_VERTEX_FORMAT_UINT32X2; return true;
+    case DXGI_FORMAT_R32G32B32_UINT: out = DXD_VERTEX_FORMAT_UINT32X3; return true;
+    case DXGI_FORMAT_R32G32B32A32_UINT: out = DXD_VERTEX_FORMAT_UINT32X4; return true;
+    case DXGI_FORMAT_R32_SINT: out = DXD_VERTEX_FORMAT_SINT32X1; return true;
+    case DXGI_FORMAT_R32G32_SINT: out = DXD_VERTEX_FORMAT_SINT32X2; return true;
+    case DXGI_FORMAT_R32G32B32_SINT: out = DXD_VERTEX_FORMAT_SINT32X3; return true;
+    case DXGI_FORMAT_R32G32B32A32_SINT: out = DXD_VERTEX_FORMAT_SINT32X4; return true;
+    case DXGI_FORMAT_R8G8B8A8_UNORM: out = DXD_VERTEX_FORMAT_UNORM8X4; return true;
+    case DXGI_FORMAT_R8G8B8A8_SNORM: out = DXD_VERTEX_FORMAT_SNORM8X4; return true;
+    case DXGI_FORMAT_R16G16_UNORM: out = DXD_VERTEX_FORMAT_UNORM16X2; return true;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: out = DXD_VERTEX_FORMAT_UNORM16X4; return true;
+    case DXGI_FORMAT_R16G16_FLOAT: out = DXD_VERTEX_FORMAT_FLOAT16X2; return true;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: out = DXD_VERTEX_FORMAT_FLOAT16X4; return true;
+    default: return false;
+    }
+}
+
+inline bool dxd_topology_type_from_d3d(D3D12_PRIMITIVE_TOPOLOGY_TYPE type, int32_t &out)
+{
+    switch (type) {
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: out = DXD_TOPOLOGY_TYPE_POINT; return true;
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: out = DXD_TOPOLOGY_TYPE_LINE; return true;
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: out = DXD_TOPOLOGY_TYPE_PATCH; return true;
+    case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: out = DXD_TOPOLOGY_TYPE_TRIANGLE; return true;
+    default: return false;
+    }
+}
+
+inline bool dxd_fill_mode_from_d3d(D3D12_FILL_MODE mode, int32_t &out)
+{
+    switch (mode) {
+    case D3D12_FILL_MODE_WIREFRAME: out = DXD_FILL_WIREFRAME; return true;
+    case D3D12_FILL_MODE_SOLID: out = DXD_FILL_SOLID; return true;
+    default: return false;
+    }
+}
+
+inline bool dxd_cull_mode_from_d3d(D3D12_CULL_MODE mode, int32_t &out)
+{
+    switch (mode) {
+    case D3D12_CULL_MODE_NONE: out = DXD_CULL_NONE; return true;
+    case D3D12_CULL_MODE_FRONT: out = DXD_CULL_FRONT; return true;
+    case D3D12_CULL_MODE_BACK: out = DXD_CULL_BACK; return true;
+    default: return false;
+    }
+}
+
+inline bool dxd_compare_op_from_d3d(D3D12_COMPARISON_FUNC func, int32_t &out)
+{
+    const int value = static_cast<int>(func);
+    if (value < static_cast<int>(D3D12_COMPARISON_FUNC_NEVER) ||
+        value > static_cast<int>(D3D12_COMPARISON_FUNC_ALWAYS)) {
+        return false;
+    }
+    out = value - static_cast<int>(D3D12_COMPARISON_FUNC_NEVER);
+    return true;
+}
+
 /* ---- Resource (F1a: buffer or texture over the dxd resource handles) ---- */
 
 class Resource final : public ID3D12Resource {
@@ -1063,19 +1148,33 @@ public:
                                           const D3D12_VIEWPORT *pViewports) override
     {
         viewports_.clear();
-        if (NumViewports == 0 || pViewports == nullptr) {
-            return;
+        std::vector<dxd_viewport> views;
+        if (NumViewports > 0 && pViewports != nullptr) {
+            viewports_.assign(pViewports, pViewports + NumViewports);
+            views.reserve(NumViewports);
+            for (UINT i = 0; i < NumViewports; ++i) {
+                views.push_back(dxd_viewport{pViewports[i].TopLeftX, pViewports[i].TopLeftY,
+                                             pViewports[i].Width, pViewports[i].Height,
+                                             pViewports[i].MinDepth, pViewports[i].MaxDepth});
+            }
         }
-        viewports_.assign(pViewports, pViewports + NumViewports);
+        dxd_cmdlist_set_viewports(list_, views.empty() ? nullptr : views.data(), views.size());
     }
 
     void STDMETHODCALLTYPE RSSetScissorRects(UINT NumRects, const D3D12_RECT *pRects) override
     {
         scissor_rects_.clear();
-        if (NumRects == 0 || pRects == nullptr) {
-            return;
+        std::vector<dxd_rect> rects;
+        if (NumRects > 0 && pRects != nullptr) {
+            scissor_rects_.assign(pRects, pRects + NumRects);
+            rects.reserve(NumRects);
+            for (UINT i = 0; i < NumRects; ++i) {
+                rects.push_back(
+                    dxd_rect{pRects[i].left, pRects[i].top, pRects[i].right, pRects[i].bottom});
+            }
         }
-        scissor_rects_.assign(pRects, pRects + NumRects);
+        dxd_cmdlist_set_scissor_rects(list_, rects.empty() ? nullptr : rects.data(),
+                                      rects.size());
     }
 
     /* Buffer-to-buffer copy. Non-buffer resources and null pointers are
@@ -1570,10 +1669,10 @@ protected:
         return create_and_query(pso, riid, pp_pipeline_state);
     }
 
-    /* F1e graphics PSO: vertex + optional pixel shader (empty pixel bytecode
-     * = vertex-only pipeline), root signature resolution mirrors compute,
-     * render-target/blend/raster/depth state is accepted but not yet lowered
-     * into the backend-neutral pipeline description. */
+    /* F1e/F1f graphics PSO: vertex + optional pixel shader (empty pixel
+     * bytecode = vertex-only pipeline), root signature resolution mirrors
+     * compute, and the full D3D12 output/input/fixed-function state is
+     * mapped into the ABI v3.4 description and validated by the core. */
     HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(
         const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p_desc, REFIID riid,
         void **pp_pipeline_state) override
@@ -1623,8 +1722,7 @@ protected:
             }
         }
 
-        rc = dxd_device_create_graphics_pipeline(device_, layout, vs, ps, &pipeline);
-        if (rc != DXD_OK) {
+        auto cleanup = [&]() {
             if (owns_layout) {
                 dxd_device_destroy_descriptor_set_layout(device_, layout);
             }
@@ -1632,19 +1730,102 @@ protected:
             if (ps != 0) {
                 dxd_device_destroy_shader(device_, ps);
             }
+        };
+
+        dxd_graphics_pipeline_desc desc{};
+        desc.layout = layout;
+        desc.vertex_shader = vs;
+        desc.pixel_shader = ps;
+        if (!dxd_topology_type_from_d3d(p_desc->PrimitiveTopologyType, desc.topology_type) ||
+            !dxd_fill_mode_from_d3d(p_desc->RasterizerState.FillMode, desc.fill_mode) ||
+            !dxd_cull_mode_from_d3d(p_desc->RasterizerState.CullMode, desc.cull_mode)) {
+            cleanup();
+            return E_INVALIDARG;
+        }
+        desc.sample_count = p_desc->SampleDesc.Count ? p_desc->SampleDesc.Count : 1;
+        desc.front_ccw = p_desc->RasterizerState.FrontCounterClockwise ? 1u : 0u;
+        desc.depth_clip = p_desc->RasterizerState.DepthClipEnable ? 1u : 0u;
+        desc.alpha_to_coverage = p_desc->BlendState.AlphaToCoverageEnable ? 1u : 0u;
+        if (p_desc->NumRenderTargets > DXD_MAX_RENDER_TARGETS) {
+            cleanup();
+            return E_INVALIDARG;
+        }
+        desc.num_render_targets = p_desc->NumRenderTargets;
+        for (UINT i = 0; i < p_desc->NumRenderTargets; ++i) {
+            int32_t format = 0;
+            if (!dxd_pipeline_format_from_dxgi(p_desc->RTVFormats[i], format)) {
+                cleanup();
+                return E_INVALIDARG;
+            }
+            desc.render_target_formats[i] = format;
+            const UINT write_mask = p_desc->BlendState.RenderTarget[i].RenderTargetWriteMask;
+            if (write_mask > 0xFu) {
+                cleanup();
+                return E_INVALIDARG;
+            }
+            desc.render_target_write_mask[i] = write_mask;
+            if (p_desc->BlendState.RenderTarget[i].BlendEnable) {
+                desc.blend_enable_mask |= 1u << i;
+            }
+        }
+        desc.depth_format = -1;
+        if (p_desc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
+            int32_t format = 0;
+            if (!dxd_pipeline_format_from_dxgi(p_desc->DSVFormat, format) ||
+                format != DXD_FORMAT_D32_FLOAT) {
+                cleanup();
+                return E_INVALIDARG;
+            }
+            desc.depth_format = format;
+        }
+        desc.depth_enable = p_desc->DepthStencilState.DepthEnable ? 1u : 0u;
+        desc.depth_write = p_desc->DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+                               ? 1u
+                               : 0u;
+        int32_t depth_compare = DXD_COMPARE_LESS;
+        if (desc.depth_enable &&
+            !dxd_compare_op_from_d3d(p_desc->DepthStencilState.DepthFunc, depth_compare)) {
+            cleanup();
+            return E_INVALIDARG;
+        }
+        desc.depth_compare = depth_compare;
+        if (p_desc->InputLayout.NumElements > DXD_MAX_VERTEX_INPUT_ELEMENTS) {
+            cleanup();
+            return E_INVALIDARG;
+        }
+        desc.num_input_elements = p_desc->InputLayout.NumElements;
+        for (UINT i = 0; i < p_desc->InputLayout.NumElements; ++i) {
+            const D3D12_INPUT_ELEMENT_DESC &element = p_desc->InputLayout.pInputElementDescs[i];
+            int32_t format = 0;
+            if (element.Format == DXGI_FORMAT_UNKNOWN ||
+                !dxd_vertex_format_from_dxgi(element.Format, format)) {
+                cleanup();
+                return E_INVALIDARG;
+            }
+            int32_t classification = DXD_INPUT_PER_VERTEX;
+            if (element.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA) {
+                classification = DXD_INPUT_PER_INSTANCE;
+            } else if (element.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA) {
+                cleanup();
+                return E_INVALIDARG;
+            }
+            desc.input_elements[i].slot = element.InputSlot;
+            desc.input_elements[i].offset = element.AlignedByteOffset;
+            desc.input_elements[i].format = format;
+            desc.input_elements[i].classification = classification;
+            desc.input_elements[i].instance_step_rate = element.InstanceDataStepRate;
+        }
+
+        rc = dxd_device_create_graphics_pipeline2(device_, &desc, &pipeline);
+        if (rc != DXD_OK) {
+            cleanup();
             return hresult_from_dxd(rc);
         }
         auto *pso = new (std::nothrow)
             PipelineState(device_, layout, vs, ps, pipeline, owns_layout, rs);
         if (pso == nullptr) {
             dxd_device_destroy_pipeline(device_, pipeline);
-            if (owns_layout) {
-                dxd_device_destroy_descriptor_set_layout(device_, layout);
-            }
-            dxd_device_destroy_shader(device_, vs);
-            if (ps != 0) {
-                dxd_device_destroy_shader(device_, ps);
-            }
+            cleanup();
             return E_OUTOFMEMORY;
         }
         return create_and_query(pso, riid, pp_pipeline_state);

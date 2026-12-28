@@ -233,7 +233,32 @@ real backend implements it.
      readback exact; indexed draw without an index buffer fails submission
      without advancing the timeline. Rust core adds clear-bytes coverage for
      RGBA8/RGBA32F/D32F, validation failures, and Reset.
-   Next real triangle: backend lowering — AGX render pipeline/VDM pass and
-   shader injection (see `backends/agx/NOTES-macos27-G18.md`), and a
+10. ✅ F1f graphics lowering state + ABI v3.4 (additive, ABI version stays 3):
+    - dxd-core `GraphicsPipelineState` (topology type, sample count, input
+      layout with formats and per-instance step rate, rasterizer
+      fill/cull/front-ccw/depth-clip, blend enable mask/alpha-to-coverage/
+      write masks, depth enable/write/compare, RTV formats, optional depth
+      format) with shared `validate()`; `GraphicsPipelineDesc`;
+      `Device::create_graphics_pipeline` and
+      `Backend::create_graphics_pipeline` (default falls back to
+      `create_pipeline`). Commands `SetViewports`/`SetScissorRects`
+      (`Viewport`/`ScissorRect`, 16 max).
+    - Mock + AGX store lowering state (`graphics_pipeline_state()` on mock);
+      draws with a full PSO require the bound render-target count and formats
+      to match; legacy `create_pipeline` pipelines are unchanged.
+      Viewport/scissor values are validated at record and submit.
+    - ABI v3.4: `dxd_graphics_pipeline_desc` (fixed-size arrays: 8 render
+      targets, 16 input elements), `dxd_vertex_input_element`,
+      `dxd_viewport`, `dxd_rect`, `dxd_device_create_graphics_pipeline2`,
+      `dxd_cmdlist_set_viewports`, `dxd_cmdlist_set_scissor_rects`.
+    - COM: `CreateGraphicsPipelineState` maps the full D3D12 desc onto ABI
+      v3.4 (strict enum/format validation; unsupported states return
+      E_INVALIDARG instead of being dropped); `RSSetViewports` /
+      `RSSetScissorRects` emit commands (0/NULL clears).
+    - Tests: Rust core lowering-state/validation/viewport coverage, C ABI
+      v3.4 coverage, frontend F1f end-to-end on mock and AGX.
+
+   Next real triangle: actual hardware execution — AGX render pipeline/VDM
+   pass and shader injection (see `backends/agx/NOTES-macos27-G18.md`), and a
    `Backend` implementation over the Linux vendor layer (dxd-linux has
    packet builders only; `NvidiaM1l` returns Unsupported).

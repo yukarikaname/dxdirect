@@ -15,6 +15,121 @@ pub enum IndexFormat {
     U32,
 }
 
+/// Max viewports and scissor rects per command list (D3D12 limit).
+pub const MAX_VIEWPORTS: usize = 16;
+
+/// A D3D12 viewport with float components stored as bit patterns so
+/// `Command` remains `Eq` (matching the render-target clear color approach).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    x_bits: u32,
+    y_bits: u32,
+    width_bits: u32,
+    height_bits: u32,
+    min_depth_bits: u32,
+    max_depth_bits: u32,
+}
+
+impl Viewport {
+    pub fn new(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> Result<Self> {
+        let viewport = Self {
+            x_bits: x.to_bits(),
+            y_bits: y.to_bits(),
+            width_bits: width.to_bits(),
+            height_bits: height.to_bits(),
+            min_depth_bits: min_depth.to_bits(),
+            max_depth_bits: max_depth.to_bits(),
+        };
+        viewport.validate()?;
+        Ok(viewport)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let values = [
+            self.x(),
+            self.y(),
+            self.width(),
+            self.height(),
+            self.min_depth(),
+            self.max_depth(),
+        ];
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(Error::InvalidArgument(
+                "viewport components must be finite",
+            ));
+        }
+        if self.width() < 0.0 || self.height() < 0.0 {
+            return Err(Error::InvalidArgument(
+                "viewport dimensions must be non-negative",
+            ));
+        }
+        if self.min_depth() < 0.0
+            || self.max_depth() > 1.0
+            || self.min_depth() > self.max_depth()
+        {
+            return Err(Error::InvalidArgument(
+                "viewport depth range must satisfy 0 <= min <= max <= 1",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn x(&self) -> f32 {
+        f32::from_bits(self.x_bits)
+    }
+    pub fn y(&self) -> f32 {
+        f32::from_bits(self.y_bits)
+    }
+    pub fn width(&self) -> f32 {
+        f32::from_bits(self.width_bits)
+    }
+    pub fn height(&self) -> f32 {
+        f32::from_bits(self.height_bits)
+    }
+    pub fn min_depth(&self) -> f32 {
+        f32::from_bits(self.min_depth_bits)
+    }
+    pub fn max_depth(&self) -> f32 {
+        f32::from_bits(self.max_depth_bits)
+    }
+}
+
+/// A scissor rectangle (left/top inclusive, right/bottom exclusive).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ScissorRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl ScissorRect {
+    pub fn new(left: i32, top: i32, right: i32, bottom: i32) -> Result<Self> {
+        let rect = Self {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        rect.validate()?;
+        Ok(rect)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.right < self.left || self.bottom < self.top {
+            return Err(Error::InvalidArgument("scissor rect is inverted"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     CopyBuffer {
@@ -104,6 +219,14 @@ pub enum Command {
     /// Input-assembler primitive topology (D3D_PRIMITIVE_TOPOLOGY value).
     SetPrimitiveTopology {
         topology: u32,
+    },
+    /// Rasterizer viewports (empty disables the viewport transform).
+    SetViewports {
+        viewports: Vec<Viewport>,
+    },
+    /// Scissor rectangles (empty disables scissoring).
+    SetScissorRects {
+        rects: Vec<ScissorRect>,
     },
     Barrier(Barrier),
 }
@@ -342,6 +465,32 @@ impl CommandList {
         }
         self.commands
             .push(Command::SetPrimitiveTopology { topology });
+        Ok(())
+    }
+
+    pub fn set_viewports(&mut self, viewports: &[Viewport]) -> Result<()> {
+        if viewports.len() > MAX_VIEWPORTS {
+            return Err(Error::InvalidArgument("too many viewports"));
+        }
+        for viewport in viewports {
+            viewport.validate()?;
+        }
+        self.commands.push(Command::SetViewports {
+            viewports: viewports.to_vec(),
+        });
+        Ok(())
+    }
+
+    pub fn set_scissor_rects(&mut self, rects: &[ScissorRect]) -> Result<()> {
+        if rects.len() > MAX_VIEWPORTS {
+            return Err(Error::InvalidArgument("too many scissor rects"));
+        }
+        for rect in rects {
+            rect.validate()?;
+        }
+        self.commands.push(Command::SetScissorRects {
+            rects: rects.to_vec(),
+        });
         Ok(())
     }
 

@@ -1,9 +1,12 @@
 use std::sync::Arc;
 
 use dxd_core::{
-    Backend, BindingKind, BufferDesc, BufferUsage, CommandList, DescriptorBinding,
-    DescriptorSetLayout, DescriptorSlot, Device, Error, MockBackend, PipelineDesc, PipelineKind,
-    ShaderSource, ShaderStage, TextureDesc, TextureFormat, TextureUsage,
+    Backend, BindingKind, BlendState, BufferDesc, BufferUsage, Command, CommandList, CompareOp,
+    CullMode, DepthStencilState, DescriptorBinding, DescriptorSetLayout, DescriptorSlot, Device,
+    Error, FillMode, GraphicsPipelineDesc, GraphicsPipelineState, InputClassification,
+    MockBackend, PipelineDesc, PipelineKind, PrimitiveTopologyType, RasterizerState, ScissorRect,
+    ShaderSource, ShaderStage, TextureDesc, TextureFormat, TextureUsage, VertexInputElement,
+    VertexInputFormat, Viewport,
 };
 
 fn device() -> (Device, Arc<MockBackend>) {
@@ -807,4 +810,295 @@ fn graphics_render_target_clear_and_indexed_draw() {
         list.draw(3, 1, 0, 0),
         Err(Error::InvalidArgument("draw without a bound pipeline"))
     );
+}
+
+#[test]
+fn graphics_pipeline_lowering_state_and_viewport_commands() {
+    let (dev, backend) = device();
+    let vs = dev
+        .create_shader(ShaderStage::Vertex, ShaderSource::Dxbc(&[1, 2, 3]))
+        .unwrap();
+    let ps = dev
+        .create_shader(ShaderStage::Pixel, ShaderSource::Dxbc(&[4, 5, 6]))
+        .unwrap();
+    let layout = empty_layout(&dev);
+
+    let state = GraphicsPipelineState {
+        topology_type: PrimitiveTopologyType::Triangle,
+        sample_count: 1,
+        input_layout: vec![
+            VertexInputElement {
+                slot: 0,
+                offset: 0,
+                format: VertexInputFormat::Float32x3,
+                classification: InputClassification::PerVertex,
+                instance_step_rate: 0,
+            },
+            VertexInputElement {
+                slot: 1,
+                offset: 16,
+                format: VertexInputFormat::Float32x4,
+                classification: InputClassification::PerInstance,
+                instance_step_rate: 1,
+            },
+        ],
+        rasterizer: RasterizerState {
+            fill_mode: FillMode::Solid,
+            cull_mode: CullMode::Back,
+            front_ccw: true,
+            depth_clip: true,
+        },
+        blend: BlendState {
+            alpha_to_coverage: false,
+            blend_enable_mask: 0,
+            write_mask: [0xF; 8],
+        },
+        depth_stencil: DepthStencilState {
+            depth_enable: true,
+            depth_write: true,
+            depth_compare: CompareOp::LessEqual,
+        },
+        render_target_formats: vec![TextureFormat::R8G8B8A8Unorm, TextureFormat::R8G8B8A8Unorm],
+        depth_format: Some(TextureFormat::D32Float),
+    };
+    let base = PipelineDesc {
+        kind: PipelineKind::Graphics {
+            vertex: vs,
+            pixel: Some(ps),
+        },
+        layout,
+    };
+    let pso = dev
+        .create_graphics_pipeline(GraphicsPipelineDesc {
+            base,
+            state: state.clone(),
+        })
+        .unwrap();
+    assert_eq!(backend.graphics_pipeline_state(pso), Some(state.clone()));
+
+    let rt0 = dev
+        .create_texture(
+            TextureDesc::new(4, 4, TextureFormat::R8G8B8A8Unorm, TextureUsage::color()).unwrap(),
+        )
+        .unwrap();
+    let rt1 = dev
+        .create_texture(
+            TextureDesc::new(4, 4, TextureFormat::R8G8B8A8Unorm, TextureUsage::color()).unwrap(),
+        )
+        .unwrap();
+    let float_rt = dev
+        .create_texture(
+            TextureDesc::new(
+                4,
+                4,
+                TextureFormat::R32G32B32A32Float,
+                TextureUsage::color(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Full PSO: matching RT count and formats submit; viewports and scissor
+    // rects are recorded as commands.
+    let mut list = CommandList::new();
+    list.set_viewports(&[
+        Viewport::new(0.0, 0.0, 4.0, 4.0, 0.0, 1.0).unwrap(),
+        Viewport::new(1.0, 1.0, 2.0, 2.0, 0.25, 0.75).unwrap(),
+    ])
+    .unwrap();
+    list.set_scissor_rects(&[ScissorRect::new(0, 0, 4, 4).unwrap()])
+        .unwrap();
+    assert_eq!(
+        list.commands()[0],
+        Command::SetViewports {
+            viewports: vec![
+                Viewport::new(0.0, 0.0, 4.0, 4.0, 0.0, 1.0).unwrap(),
+                Viewport::new(1.0, 1.0, 2.0, 2.0, 0.25, 0.75).unwrap(),
+            ]
+        }
+    );
+    let viewport = Viewport::new(-1.0, 0.5, 3.0, 2.5, 0.0, 1.0).unwrap();
+    assert_eq!(viewport.x(), -1.0);
+    assert_eq!(viewport.y(), 0.5);
+    assert_eq!(viewport.width(), 3.0);
+    assert_eq!(viewport.height(), 2.5);
+    let rect = ScissorRect::new(1, 2, 3, 4).unwrap();
+    assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (1, 2, 3, 4));
+
+    let mut commands = list.finish().unwrap();
+    let mut submit = CommandList::new();
+    submit.set_pipeline(pso);
+    submit.bind_render_targets(&[rt0, rt1]);
+    submit.set_primitive_topology(4).unwrap();
+    submit.draw(3, 1, 0, 0).unwrap();
+    commands.extend(submit.finish().unwrap());
+    dev.queue().submit(&commands).unwrap();
+
+    // Wrong render target count or format fails validation before execution.
+    assert_eq!(
+        dev.submit_with(|l| {
+            l.set_pipeline(pso);
+            l.bind_render_targets(&[rt0, float_rt]);
+            l.draw(3, 1, 0, 0)
+        }),
+        Err(Error::InvalidArgument(
+            "bound render target format does not match the graphics pipeline"
+        ))
+    );
+    assert_eq!(
+        dev.submit_with(|l| {
+            l.set_pipeline(pso);
+            l.bind_render_targets(&[rt0]);
+            l.draw(3, 1, 0, 0)
+        }),
+        Err(Error::InvalidArgument(
+            "bound render target count does not match the graphics pipeline"
+        ))
+    );
+
+    // Legacy create_pipeline keeps working and carries no lowering state.
+    let legacy = dev.create_pipeline(base).unwrap();
+    assert_eq!(backend.graphics_pipeline_state(legacy), None);
+    dev.submit_with(|l| {
+        l.set_pipeline(legacy);
+        l.bind_render_targets(&[float_rt]);
+        l.draw(3, 1, 0, 0)
+    })
+    .unwrap();
+
+    // State validation shared with the ABI layer.
+    let bad = |mutate: &dyn Fn(&mut GraphicsPipelineState)| {
+        let mut candidate = state.clone();
+        mutate(&mut candidate);
+        dev.create_graphics_pipeline(GraphicsPipelineDesc {
+            base,
+            state: candidate,
+        })
+    };
+    assert_eq!(
+        bad(&|s| s.sample_count = 3),
+        Err(Error::InvalidArgument(
+            "sample count must be 1, 2, 4, 8, or 16"
+        ))
+    );
+    assert_eq!(
+        bad(&|s| s.input_layout[0].instance_step_rate = 1),
+        Err(Error::InvalidArgument(
+            "per-vertex input element must have zero instance step rate"
+        ))
+    );
+    assert_eq!(
+        bad(&|s| s.input_layout[1].instance_step_rate = 0x1000),
+        Err(Error::InvalidArgument("instance step rate out of range"))
+    );
+    assert_eq!(
+        bad(&|s| s.input_layout[0].slot = 32),
+        Err(Error::InvalidArgument("vertex input slot out of range"))
+    );
+    assert_eq!(
+        bad(&|s| s.input_layout = vec![s.input_layout[0]; 33]),
+        Err(Error::InvalidArgument("too many vertex input elements"))
+    );
+    assert_eq!(
+        bad(&|s| s.render_target_formats = vec![TextureFormat::R8G8B8A8Unorm; 9]),
+        Err(Error::InvalidArgument("too many render target formats"))
+    );
+    assert_eq!(
+        bad(&|s| s.render_target_formats[0] = TextureFormat::D32Float),
+        Err(Error::InvalidArgument(
+            "color render target cannot use a depth format"
+        ))
+    );
+    assert_eq!(
+        bad(&|s| s.depth_format = Some(TextureFormat::R8G8B8A8Unorm)),
+        Err(Error::InvalidArgument(
+            "depth attachment requires a depth texture format"
+        ))
+    );
+    assert_eq!(
+        bad(&|s| s.depth_format = None),
+        Err(Error::InvalidArgument(
+            "depth testing enabled without a depth format"
+        ))
+    );
+    assert_eq!(
+        bad(&|s| s.blend.blend_enable_mask = 0b100),
+        Err(Error::InvalidArgument(
+            "blend enable mask references a missing render target"
+        ))
+    );
+    assert_eq!(
+        bad(&|s| s.blend.write_mask[7] = 0x10),
+        Err(Error::InvalidArgument(
+            "render target write mask exceeds RGBA bits"
+        ))
+    );
+    // A compute pipeline cannot be created through the graphics entry point.
+    let cs = dev
+        .create_shader(ShaderStage::Compute, ShaderSource::SpirV(&[1, 2, 3]))
+        .unwrap();
+    assert_eq!(
+        dev.create_graphics_pipeline(GraphicsPipelineDesc {
+            base: PipelineDesc {
+                kind: PipelineKind::Compute { shader: cs },
+                layout,
+            },
+            state: state.clone(),
+        }),
+        Err(Error::InvalidArgument(
+            "graphics pipeline requires a graphics pipeline kind"
+        ))
+    );
+
+    // Viewport / scissor validation at record time.
+    let mut l = CommandList::new();
+    assert_eq!(
+        Viewport::new(f32::NAN, 0.0, 1.0, 1.0, 0.0, 1.0),
+        Err(Error::InvalidArgument(
+            "viewport components must be finite"
+        ))
+    );
+    assert_eq!(
+        Viewport::new(0.0, f32::INFINITY, 1.0, 1.0, 0.0, 1.0),
+        Err(Error::InvalidArgument(
+            "viewport components must be finite"
+        ))
+    );
+    assert_eq!(
+        Viewport::new(0.0, 0.0, -1.0, 1.0, 0.0, 1.0),
+        Err(Error::InvalidArgument(
+            "viewport dimensions must be non-negative"
+        ))
+    );
+    assert_eq!(
+        Viewport::new(0.0, 0.0, 1.0, 1.0, 0.0, 1.5),
+        Err(Error::InvalidArgument(
+            "viewport depth range must satisfy 0 <= min <= max <= 1"
+        ))
+    );
+    assert_eq!(
+        Viewport::new(0.0, 0.0, 1.0, 1.0, 0.75, 0.25),
+        Err(Error::InvalidArgument(
+            "viewport depth range must satisfy 0 <= min <= max <= 1"
+        ))
+    );
+    assert_eq!(
+        ScissorRect::new(4, 0, 3, 1),
+        Err(Error::InvalidArgument("scissor rect is inverted"))
+    );
+    let many: Vec<Viewport> = (0..17)
+        .map(|_| Viewport::new(0.0, 0.0, 1.0, 1.0, 0.0, 1.0).unwrap())
+        .collect();
+    assert_eq!(
+        l.set_viewports(&many),
+        Err(Error::InvalidArgument("too many viewports"))
+    );
+    let many_rects: Vec<ScissorRect> = (0..17).map(|_| ScissorRect::new(0, 0, 1, 1).unwrap()).collect();
+    assert_eq!(
+        l.set_scissor_rects(&many_rects),
+        Err(Error::InvalidArgument("too many scissor rects"))
+    );
+    l.set_viewports(&[]).unwrap();
+    l.set_scissor_rects(&[]).unwrap();
+    assert_eq!(l.commands().len(), 2);
 }

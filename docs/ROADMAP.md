@@ -247,13 +247,14 @@ pure Rust**:
    (12/12); pinned deps built for `rtx`; next: lift the 4090 gate to the RTX
    5060 (SM120), compute readback.
 3. [Core] Descriptor/binding model + textures + graphics command stream
-   done; frontend F0–F1e green (COM classes, D3D12CreateDevice, ABI v3.1–v3.3,
-   real RS parsing, RTV/DSV, graphics PSO, clear, IA views, indexed draw,
-   Reset; mock + AGX validation end-to-end, clears materialized on AGX).
-   `dxd_device_create(DXD_BACKEND_AGX)` opens the real GPU on macOS; C ABI
-   test round-trips a buffer through real AGX memory. Next: backend lowering
-   for real triangle pixels (AGX render pipeline + shader injection; Linux
-   `Backend` over the vendor layer) and then wire Wine's d3d12.
+   done; frontend F0–F1f green (COM classes, D3D12CreateDevice, ABI v3.1–v3.4,
+   real RS parsing, RTV/DSV, full graphics PSO lowering state, viewport/
+   scissor commands, clear, IA views, indexed draw, Reset; mock + AGX
+   validation end-to-end, clears materialized on AGX). `dxd_device_create
+   (DXD_BACKEND_AGX)` opens the real GPU on macOS; C ABI test round-trips a
+   buffer through real AGX memory. Next: actual hardware execution for real
+   triangle pixels (AGX render pipeline + shader injection; Linux `Backend`
+   over the vendor layer) and then wire Wine's d3d12.
 
 ## Linux vendor expansion — owner directive 2026-12-27: support NVIDIA + AMD + Intel simultaneously
 

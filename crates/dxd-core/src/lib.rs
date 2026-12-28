@@ -16,12 +16,17 @@ pub mod device;
 pub mod mock;
 
 pub use backend::{
-    Backend, BackendKind, BindingKind, BufferDesc, BufferId, BufferUsage, DescriptorBinding,
-    DescriptorSetId, DescriptorSetLayout, DescriptorSetLayoutId, DescriptorSlot, FenceId,
-    FenceSignal, FenceWait, PipelineDesc, PipelineId, PipelineKind, ShaderId, ShaderSource,
-    ShaderStage, Submission, TextureDesc, TextureFormat, TextureId, TextureUsage,
+    Backend, BackendKind, BindingKind, BlendState, BufferDesc, BufferId, BufferUsage, CompareOp,
+    CullMode, DepthStencilState, DescriptorBinding, DescriptorSetId, DescriptorSetLayout,
+    DescriptorSetLayoutId, DescriptorSlot, FenceId, FenceSignal, FenceWait, FillMode,
+    GraphicsPipelineDesc, GraphicsPipelineState, InputClassification, PipelineDesc, PipelineId,
+    PipelineKind, PrimitiveTopologyType, RasterizerState, ShaderId, ShaderSource, ShaderStage,
+    Submission, TextureDesc, TextureFormat, TextureId, TextureUsage, VertexInputElement,
+    VertexInputFormat,
 };
-pub use command::{Barrier, Command, CommandList, IndexFormat, render_target_clear_bytes};
+pub use command::{
+    Barrier, Command, CommandList, IndexFormat, ScissorRect, Viewport, render_target_clear_bytes,
+};
 pub use device::{Device, Fence, Queue};
 pub use mock::MockBackend;
 

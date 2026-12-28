@@ -87,6 +87,116 @@ typedef enum dxd_index_format {
   DXD_INDEX_FORMAT_U32 = 1,
 } dxd_index_format;
 
+/* Graphics pipeline lowering state (ABI v3.4). Enum values are ABI. */
+typedef enum dxd_vertex_format {
+  DXD_VERTEX_FORMAT_FLOAT32X2 = 0,
+  DXD_VERTEX_FORMAT_FLOAT32X3 = 1,
+  DXD_VERTEX_FORMAT_FLOAT32X4 = 2,
+  DXD_VERTEX_FORMAT_UINT32X1 = 3,
+  DXD_VERTEX_FORMAT_UINT32X2 = 4,
+  DXD_VERTEX_FORMAT_UINT32X3 = 5,
+  DXD_VERTEX_FORMAT_UINT32X4 = 6,
+  DXD_VERTEX_FORMAT_SINT32X1 = 7,
+  DXD_VERTEX_FORMAT_SINT32X2 = 8,
+  DXD_VERTEX_FORMAT_SINT32X3 = 9,
+  DXD_VERTEX_FORMAT_SINT32X4 = 10,
+  DXD_VERTEX_FORMAT_UNORM8X4 = 11,
+  DXD_VERTEX_FORMAT_SNORM8X4 = 12,
+  DXD_VERTEX_FORMAT_UNORM16X2 = 13,
+  DXD_VERTEX_FORMAT_UNORM16X4 = 14,
+  DXD_VERTEX_FORMAT_FLOAT16X2 = 15,
+  DXD_VERTEX_FORMAT_FLOAT16X4 = 16,
+} dxd_vertex_format;
+
+typedef enum dxd_input_classification {
+  DXD_INPUT_PER_VERTEX = 0,
+  DXD_INPUT_PER_INSTANCE = 1,
+} dxd_input_classification;
+
+typedef enum dxd_topology_type {
+  DXD_TOPOLOGY_TYPE_POINT = 0,
+  DXD_TOPOLOGY_TYPE_LINE = 1,
+  DXD_TOPOLOGY_TYPE_TRIANGLE = 2,
+  DXD_TOPOLOGY_TYPE_PATCH = 3,
+} dxd_topology_type;
+
+typedef enum dxd_fill_mode {
+  DXD_FILL_WIREFRAME = 0,
+  DXD_FILL_SOLID = 1,
+} dxd_fill_mode;
+
+typedef enum dxd_cull_mode {
+  DXD_CULL_NONE = 0,
+  DXD_CULL_FRONT = 1,
+  DXD_CULL_BACK = 2,
+} dxd_cull_mode;
+
+typedef enum dxd_compare_op {
+  DXD_COMPARE_NEVER = 0,
+  DXD_COMPARE_LESS = 1,
+  DXD_COMPARE_EQUAL = 2,
+  DXD_COMPARE_LESS_EQUAL = 3,
+  DXD_COMPARE_GREATER = 4,
+  DXD_COMPARE_NOT_EQUAL = 5,
+  DXD_COMPARE_GREATER_EQUAL = 6,
+  DXD_COMPARE_ALWAYS = 7,
+} dxd_compare_op;
+
+#define DXD_MAX_RENDER_TARGETS 8u
+#define DXD_MAX_VERTEX_INPUT_ELEMENTS 16u
+
+typedef struct dxd_vertex_input_element {
+  uint32_t slot;
+  uint32_t offset;
+  int32_t format;         /* dxd_vertex_format */
+  int32_t classification; /* dxd_input_classification */
+  uint32_t instance_step_rate;
+} dxd_vertex_input_element;
+
+/* Full graphics pipeline description (ABI v3.4). `layout`, `vertex_shader`
+ * and optional `pixel_shader` (0 = none) identify the base pipeline; the
+ * remaining fields carry output formats and fixed-function state a hardware
+ * backend lowers. `sample_count` 0 is treated as 1. `depth_format` is a
+ * dxd_texture_format or -1 for none. */
+typedef struct dxd_graphics_pipeline_desc {
+  uint64_t layout;
+  uint64_t vertex_shader;
+  uint64_t pixel_shader;
+  int32_t topology_type; /* dxd_topology_type */
+  uint32_t sample_count;
+  int32_t fill_mode;     /* dxd_fill_mode */
+  int32_t cull_mode;     /* dxd_cull_mode */
+  uint32_t front_ccw;
+  uint32_t depth_clip;
+  uint32_t alpha_to_coverage;
+  uint32_t blend_enable_mask;
+  uint32_t num_render_targets;
+  int32_t render_target_formats[DXD_MAX_RENDER_TARGETS]; /* dxd_texture_format */
+  uint32_t render_target_write_mask[DXD_MAX_RENDER_TARGETS];
+  int32_t depth_format;
+  uint32_t depth_enable;
+  uint32_t depth_write;
+  int32_t depth_compare; /* dxd_compare_op */
+  uint32_t num_input_elements;
+  dxd_vertex_input_element input_elements[DXD_MAX_VERTEX_INPUT_ELEMENTS];
+} dxd_graphics_pipeline_desc;
+
+typedef struct dxd_viewport {
+  float x;
+  float y;
+  float width;
+  float height;
+  float min_depth;
+  float max_depth;
+} dxd_viewport;
+
+typedef struct dxd_rect {
+  int32_t left;
+  int32_t top;
+  int32_t right;
+  int32_t bottom;
+} dxd_rect;
+
 /* One slot of a descriptor set layout (a D3D12 descriptor table / root
  * descriptor range, or a Vulkan descriptor binding). */
 typedef struct dxd_descriptor_slot {
@@ -172,6 +282,11 @@ int32_t dxd_device_destroy_descriptor_set(dxd_device *device, uint64_t set);
 int32_t dxd_device_create_graphics_pipeline(dxd_device *device, uint64_t layout,
                                             uint64_t vertex_shader, uint64_t pixel_shader,
                                             uint64_t *out_pipeline);
+/* ABI v3.4: full graphics PSO (output formats, input layout, topology,
+ * raster/blend/depth state). Validation happens in the core. */
+int32_t dxd_device_create_graphics_pipeline2(dxd_device *device,
+                                             const dxd_graphics_pipeline_desc *desc,
+                                             uint64_t *out_pipeline);
 int32_t dxd_device_create_compute_pipeline(dxd_device *device, uint64_t layout,
                                            uint64_t compute_shader, uint64_t *out_pipeline);
 int32_t dxd_device_destroy_pipeline(dxd_device *device, uint64_t pipeline);
@@ -211,6 +326,13 @@ int32_t dxd_cmdlist_draw_indexed(dxd_command_list *list, uint32_t index_count,
                                  uint32_t instance_count, uint32_t first_index,
                                  int32_t base_vertex, uint32_t first_instance);
 int32_t dxd_cmdlist_reset(dxd_command_list *list);
+
+/* Graphics fixed-function state (ABI v3.4): up to 16 viewports / scissor
+ * rects per call; a NULL pointer with count 0 clears the list's state. */
+int32_t dxd_cmdlist_set_viewports(dxd_command_list *list, const dxd_viewport *viewports,
+                                  size_t count);
+int32_t dxd_cmdlist_set_scissor_rects(dxd_command_list *list, const dxd_rect *rects,
+                                      size_t count);
 
 int32_t dxd_cmdlist_barrier_all(dxd_command_list *list);
 
