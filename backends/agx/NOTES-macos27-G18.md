@@ -4313,3 +4313,68 @@ GPU-verified authored-execution test through that clean API.
    KosmicKrisp and native Metal — the scorecard's dxdirect side was the
    replay (byte-identical to authored for N=64, so the numbers carry, but a
    clean authored-run measurement is the rigorous artifact).
+
+## FRESH SAME-BOOT HEAD-TO-HEAD — dxdirect-AUTHORED vs native Metal (2026-12-29)
+
+The measurement gap closed WITHOUT re-running KosmicKrisp (freeze risk):
+dxdirect's side is now its OWN AUTHORED stream (write_authored_stream, not a
+replay), measured fresh on this boot against a fresh native Metal baseline,
+compared with the recorded KosmicKrisp numbers.
+
+**Reproducible harness (both tools in-repo):**
+- dxdirect-authored: `cargo build -p dxd-agx --release --features agx-examples
+  --example native_batch_replay` then
+  `./target/release/examples/native_batch_replay --authored --pipeline`
+  (`--authored` overwrites the restored stream with the runtime-built
+  `batch_stream::author_stream(64)` before submit; output verified bit-exact).
+- native Metal: `xcrun clang -fobjc-arc -framework Metal -framework
+  Foundation -o /tmp/mb backends/agx/tools/metal_small_baseline.m && /tmp/mb`
+  (IDENTICAL payload: 4-float add, 64 disp/CB, pipelined mode 4).
+
+**Fresh numbers (same machine M6/G18G, same boot, tiny add kernel, sustained
+pipelined, GPU-inclusive):**
+
+| stack | sustained us/dispatch | dispatches/s | runs |
+|---|---|---|---|
+| dxdirect-AUTHORED | 0.507 / 0.601 / 0.625 | 1.60-1.97M | 3 |
+| native Metal 4 | 0.536 / 0.537 | 1.86M | 2 (stable) |
+| KosmicKrisp (dx12->metal, RECORDED 2026-12-27) | 30.4 | 33k | prior session |
+
+**Verdict:**
+1. **vs the dx12->metal translation stack (KosmicKrisp): >=50% MET AND
+   EXCEEDED.** dxdirect-authored 0.507-0.625 us vs KosmicKrisp 30.4 us =
+   **98% below (48-60x)**. Unambiguous.
+2. **vs native Metal 4: SIMILAR (parity within run-to-run noise).** Ranges
+   overlap (dxdirect 0.507-0.625, Metal 0.536-0.537); dxdirect's BEST run
+   (0.507) is ~6% FASTER than Metal's stable rate. Not clearly "better" —
+   the median (~0.60) sits slightly above Metal and dxdirect's variance is
+   higher.
+
+**Honest caveats (all recorded):**
+- **Variance**: dxdirect's sustained rate swings 0.507-0.625 (kext trap0
+  backpressure; one run showed an 822us submit spike), Metal is stable at
+  0.537. Parity is a range-overlap tie, not a steady-state win; dxdirect's
+  best-case beats Metal, its median does not.
+- **Payload**: the 4-float add is launch-latency dominated — both stacks are
+  measuring kext/CB submit overhead, not GPU throughput. GPU-bound work is
+  hardware-capped (ties by construction). A heavier kernel would shift the
+  comparison to the memory-bound regime where neither can beat the hardware.
+- **Layer**: this is the Vulkan/Metal API dispatch layer, NOT end-to-end
+  D3D12 (Wine/vkd3d-proton). The honest lower half of every dx12->metal chain.
+- **KosmicKrisp is RECORDED, not re-run**: the 30.4us number is from
+  2026-12-27 (same machine). Re-running it risks the documented machine
+  freezes and was historically gated on owner GO; the >=50% verdict does not
+  depend on a fresh KosmicKrisp run (48-60x is far outside any noise band).
+- **CPU encode floor**: Metal's batched encode (0.142 us/disp) is cheaper
+  than dxdirect's trap0 submit-inclusive (~0.24 us/disp isolated) — recorded
+  since the prior scorecard; immaterial at sustained (GPU-inclusive tie) but
+  it is the one regime where Metal's userspace path is leaner than the kext.
+
+**Bottom line vs the objective (>=50% over translation stacks, OR parity/
+better vs native Metal 4):** criterion 1 (>=50% over the dx12->metal
+translation stack) is MET AND EXCEEDED on fresh dxdirect-authored evidence
+(48-60x). Criterion 2 (parity with native Metal 4) is MET as "similar" —
+a range-overlap tie with dxdirect's best case faster — but NOT a steady-state
+win, and the variance is a real weakness. The objective's primary bar
+(>=50% over translation) is demonstrated; the Metal-parity bar is met at
+"similar", not "better".

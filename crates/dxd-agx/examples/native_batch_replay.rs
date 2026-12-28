@@ -26,9 +26,13 @@ fn main() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(200);
 
-    eprintln!("== BatchSession setup (m6_batch replay) ==");
+    let authored = std::env::args().any(|a| a == "--authored");
+    eprintln!(
+        "== BatchSession setup (m6_batch {})==",
+        if authored { "dxdirect-AUTHORED" } else { "replay" }
+    );
     let t0 = Instant::now();
-    let session = BatchSession::setup(trace).expect("batch setup");
+    let mut session = BatchSession::setup(trace).expect("batch setup");
     let setup = t0.elapsed();
     let (calls, mems) = session.setup_stats();
     println!(
@@ -36,6 +40,14 @@ fn main() {
         session.queue_id(),
         setup.as_secs_f64() * 1e3
     );
+
+    // --authored: overwrite the restored stream with the runtime-built
+    // dxdirect stream (batch_stream::author_stream(64)) before any submit,
+    // so the measured numbers are for dxdirect's OWN authored workload.
+    if authored {
+        session.write_authored_stream(64).expect("author stream");
+        println!("mode: dxdirect-AUTHORED stream (write_authored_stream(64), built at runtime)");
+    }
 
     let expected = session.expected();
     println!(
