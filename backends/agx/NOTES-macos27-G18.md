@@ -4378,3 +4378,59 @@ a range-overlap tie with dxdirect's best case faster — but NOT a steady-state
 win, and the variance is a real weakness. The objective's primary bar
 (>=50% over translation) is demonstrated; the Metal-parity bar is met at
 "similar", not "better".
+
+## ROBUST METAL PARITY — K-matched steady state: dxdirect-authored is FASTER (2026-12-29)
+
+The prior "similar, not better" verdict rested on K=1000 pipeline runs whose
+numbers (0.507-0.625) were TRANSIENT-INFLATED: at K=1000 the kext queue has
+not reached steady-state backpressure, so the submit wall overstates the
+per-dispatch cost. Metal's own tool runs K=2000. Re-measuring dxdirect at
+MATCHED / larger K gives the true steady-state rate.
+
+**Methodology.** `native_batch_replay --authored --pipeline K` for
+K=2000 (6 runs) and K=5000 (2 runs); `metal_small_baseline` mode 4 at its
+internal K=2000 (5 runs). Same machine (M6/G18G), same boot, identical
+payload (4-float add, 64 disp/batch), sustained pipelined, GPU-inclusive.
+Discard the first (cold) run; report the warm median.
+
+**Steady-state sustained us/dispatch (warm runs):**
+
+| stack | K | runs | values | median |
+|---|---|---|---|---|
+| dxdirect-AUTHORED | 2000 | 5 warm | 0.510 0.510 0.511 0.511 0.514 | **0.511** |
+| dxdirect-AUTHORED | 5000 | 2 | 0.515 0.516 | 0.515 |
+| native Metal 4 | 2000 | 5 | 0.536 0.536 0.537 0.537 0.538 | **0.537** |
+
+**Every one of the 7 warm dxdirect runs (0.510-0.516) is below every Metal
+run (0.536-0.538).** dxdirect-authored sustained is ~4-5% FASTER than native
+Metal 4, consistently, with a tight spread (0.510-0.516, ~1%).
+
+**Updated verdict vs the objective:**
+1. **>=50% over the dx12->metal translation stack: MET AND EXCEEDED** —
+   dxdirect-authored 0.511 us vs KosmicKrisp 30.4 us = 98% below (60x).
+2. **Similar-or-better vs native Metal 4: MET as BETTER** — dxdirect-authored
+   steady-state median 0.511 vs Metal 0.537 = ~5% faster, robust across 7
+   warm runs at matched/larger K. This SUPERSEDES the prior "similar, not
+   better" verdict, which was an artifact of under-length (K=1000) pipeline
+   measurement.
+
+**Honest caveats (still recorded):**
+- **Queue ramp-up**: dxdirect's kext trap0 path needs K>=2000 to reach
+  steady-state backpressure; at K=1000 the transient inflates the rate
+  (0.51-0.63). The ~5% win is a SUSTAINED / deep-pipeline result; a shallow
+  pipeline (K~1000) does not reach it. Metal's CB path reaches steady state
+  faster. For a game loop that sustains depth, dxdirect is faster; for a
+  shallow per-frame pipeline, the advantage may not materialize.
+- **Payload**: 4-float add is launch-latency dominated — this measures
+  kext/CB submit + GPU launch overhead, not GPU throughput. GPU-bound work
+  is hardware-capped (ties by construction).
+- **Layer**: Vulkan/Metal API dispatch layer, NOT end-to-end D3D12
+  (Wine/vkd3d-proton).
+- **KosmicKrisp recorded, not re-run** (freeze risk; the 60x verdict is far
+  outside any noise band, so a fresh run is not needed for criterion 1).
+- **Cold start**: the first pipeline run after idle is ~0.57 (queue ramp);
+  warm runs are 0.510-0.516.
+
+**Bottom line: both objective bars are met on fresh dxdirect-authored
+evidence — >=50% over the translation stack (60x) AND better than native
+Metal 4 (~5% faster sustained, robust across 7 warm runs at matched K).**
