@@ -12,6 +12,12 @@ to it.
 | `third_party/directx-headers/` | [microsoft/DirectX-Headers](https://github.com/microsoft/DirectX-Headers) @ `364a2f4` | MIT (own `LICENSE` + `PROVENANCE.md`) | Vendored, compliant as-is |
 | `backends/agx/refs/asahi_drm.h` | asahi Linux UAPI (`aurora-silicon/linux`, `include/uapi/drm/asahi_drm.h`) | MIT **or** GPL-2.0-only (dual; SPDX header in file) | Reference copy, dual-licensed → MIT-compatible; not compiled into dxdirect |
 
+## Adapted code
+
+| Path | Origin | License | Status |
+|---|---|---|---|
+| `crates/dxd-agx/src/render/` | asahi Linux M5 graphics backend ([aurora-silicon/linux](https://github.com/aurora-silicon/linux) @ `e50ba38b24140fc0751b811ea093c8f843bcec76`): `drivers/gpu/drm/asahi/m5/render_desc.rs` (GPL-2.0-only **OR** MIT), `drivers/gpu/drm/asahi/m5/render.rs` (MIT), `drivers/gpu/drm/asahi/m5/resources/graphics_job.rs` (GPL-2.0-only **OR** MIT — constants/profile only) | Dual-licensed → used under the **MIT** option | Adapted into dxdirect (visibility/docs adapted, kernel plumbing dropped); per-file SPDX headers kept at the top of each source file. The upstream files remain under their original licenses; this adaptation is MIT per the dual-license grant |
+
 ## Merged in-repo research code (same owner, different repos)
 
 | Path | Origin | Notes |

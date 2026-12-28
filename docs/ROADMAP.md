@@ -277,6 +277,19 @@ pure Rust**:
    creation; parent/cookie semantics open), author whole kernels (full G18G
    instruction encoding), then the graphics spine (VDM/render passes) and the
    legacy TRAP4 render stall.
+
+   Graphics-spine update (2026-12-28): the G17/G18-era render encode side is
+   now IN TREE — `crates/dxd-agx/src/render/` adapts the public asahi Linux
+   M5 graphics backend (aurora-silicon/linux @ e50ba38; MIT / GPL-OR-MIT,
+   attribution in THIRD_PARTY.md): `G17pRenderParameters` + the oracle-
+   verified 73/89-write TA/fragment register programs + the M5 82/90-write
+   remap + the 0x9c0/0x2240 firmware descriptor builders + the verified
+   256x256 reference triangle profile and descriptor-graph layout. 15 offline
+   tests pin register counts, descriptor sizes/boundaries and the profile.
+   G18 (M6) reports the same HAL300 command stream as M5 (asahi uapi), so
+   this is the encode side the native submission path needs; wiring the
+   descriptor graph into G18G queue publication (and the G18 graphics-scratch
+   deltas) is the next increment toward triangle pixels.
 2. [M1L] test host: distrobox deps installed; Native-DX12-Linux CPU checks green
    (12/12); pinned deps built for `rtx`; next: lift the 4090 gate to the RTX
    5060 (SM120), compute readback.

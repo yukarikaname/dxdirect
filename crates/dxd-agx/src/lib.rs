@@ -763,3 +763,8 @@ pub mod native_ops_batch;
 pub mod native;
 #[cfg(target_os = "macos")]
 pub mod native_batch;
+
+/// G17/G18 render descriptor encoder — pure Rust, host-independent
+/// (adapted from the MIT-licensed asahi Linux M5 graphics backend; see
+/// `render/mod.rs` and THIRD_PARTY.md).
+pub mod render;
