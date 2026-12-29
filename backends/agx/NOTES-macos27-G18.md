@@ -5052,3 +5052,115 @@ OutputHeap children in detail:
   vertex positions or a color uniform) on the known-good setup is the
   first end-to-end method-1 test once GPU probes are authorized; no GPU
   work was done or is proposed for this increment.
+
+## M2 synthetic render-stream assembler: both captured streams reproduced byte-for-byte (2026-12-29)
+
+Second RE pass on the render streams (`refs/tri_m6.cap` regions
+`0x104dcc000` long / `0x104dc4000` short): the full section layout is now
+pinned and `render_stream.rs` assembles both streams BYTE-IDENTICALLY
+(tests compare against the capture and against the method-1 template's
+`StreamLong` / `StreamShort` payloads). Syntax is complete; field
+SEMANTICS remain proprietary G18 grammar.
+
+Block grammar (every block starts with a 24-byte header):
+
+```
+header 24 B : [11 05 P1:u32][11 07 00 01 00 00][11 S P3:u32][41 T0 T1 T2 T3 T4]
+              S = XX + 1, T0 = XX + 3, T1 = 0x00, T2 = 0x01
+long block  : header | preamble | core (72 B, emit_core_chain(XX)) | prologue (70 B) | epilogue
+short block : header | preamble | prologue | epilogue          (no core)
+```
+
+Long stream `0x104dcc000` (0x7d0 B total; capture ext 0x7ce, region zero
+past 0x7d0):
+
+| offset | block | header P1 / S / P3 / T3 T4 | preamble | XX | prologue | epilogue | len | slot |
+|---|---|---|---|---|---|---|---|---|
+| 0x000 | u0 | `0x00100000` / 0x25 / `0x000402e0` / `29 1d` | A 26 B | 0x24 | A | A 324 B | 516 (0x204) | zero-pad to 0x240 |
+| 0x240 | u1 | `0x00100300` / 0x25 / `0x000402e0` / `29 1d` | A | 0x24 | A | A | 516 | zero-pad to 0x480 |
+| 0x480 | u2a | `0x00100600` / 0x1f / `0x000403e0` / `29 19` | B 16 B | 0x1e | B | B 166 B | 348 (0x15c) | zero-pad to 0x600 |
+| 0x600 | u2b | `0x001008c0` / 0x1f / `0x000403e0` / `29 19` | B | 0x1e | B | B | 348 | zero-pad to 0x780 |
+| 0x780 | tail | (none) | — | — | T 70 B | T 10 B | 80 (0x50) | ends 0x7d0 |
+
+Short stream `0x104dc4000` (0x8c B; capture ext 0x8a; no core):
+
+| offset | header P1 / S / P3 / T3 T4 | preamble | prologue | epilogue | len |
+|---|---|---|---|---|---|
+| 0x000 | `0x000f00a0` / 0x19 / `0x00040060` / `09 15` | S 14 B | S | S 32 B | 140 (0x8c) |
+
+Preamble bytes (start right after the header; contain the `0x04` state
+handles `0x30208004`):
+- A: `04 80 20 30 60 70 00 01 09 15 04 80 20 30 00 70 29 65 24 80 20 30 00 50 80 00`
+- B: `04 80 20 30 20 60 00 02 09 15 04 80 20 30 00 50`
+- S: `04 80 20 30 00 50 09 19 18 80 20 30 00 50`
+
+Prologue (70 B): constant base + 7 varying fields at fixed offsets —
+byte 1 (`d6`/`d4`), bytes 4..8, bytes 12..16 (`d1`-tagged u32), bytes
+18..21, byte 22, bytes 24..27, byte 49. Values:
+
+| variant | lead | 4..8 | 12..16 (u32) | 18..21 | 22 | 24..27 | 49 |
+|---|---|---|---|---|---|---|---|
+| A | d6 | `08 00 32 00` | `0x00080143` | `00 00 00` | 10 | `00 02 00` | 02 |
+| B | d6 | `08 00 32 00` | `0x00002803` | `00 00 00` | 02 | `40 01 00` | 02 |
+| T | d6 | `08 00 32 00` | `0x000006c0` | `60 30 00` | 01 | `00 00 00` | 02 |
+| S | d4 | `00 00 00 00` | `0x00000781` | `60 30 00` | 01 | `80 00 00` | 04 |
+
+All other prologue bytes are identical across A/B/T/S:
+`00 ?? 00 00 .... 00 00 00 d1 .... 00 00 00 d0 .. 00 00 .... 11 03 00 00
+00 00 21 02 01 00 00 08 00 00 11 01 00 02 00 00 2b 01 01 03 00 40 01 08
+11 03 00 01 00 00 10 52 0d 00` (see `PROLOGUE_BASE` in `render_stream.rs`).
+
+Epilogues:
+- A (324 B): 4 `83`/`e3` pairs (e3 third byte is `x+0x14`, except the last
+  pair `x=0x0e` which is `x+0x15` — captured quirk, pinned), 4 `c3 (a, a+0x14)`
+  pairs, 6 `c3 (a, a+8)` pairs, 7 descending 4-pair groups `c3 (base+d,
+  base+d+8)` for `base = 4c,44,3c,34,2c,24,1c`, then the fixed
+  `07 10 00 04 00 00 e1 ... c3 1a 04 10` block and `08 04 00 00`.
+- B (166 B): `83 4a/4c/4e 00 10 e3 04 18 10 02 00`, 4 `c3 (a, a+0x14)` for
+  a = 6,8,0,2, 8 descending bases (42,3a,32,2a,22,1a,12,0a) x d = 0,2,4,6
+  with `c3 (base+d, base+d+0x14)`, then `08 04 00 00`.
+- S (32 B): `e3 00 14 10 02 00`, 3 `c3 (a, a+0x14)` for a = 2,4,6, fixed
+  tail `a3 00 01 00 10 00 00 00 30 00`, then `08 04 00 00`.
+- T (10 B): `9f 17 00 04 00 00` + `08 04 00 00`.
+
+API in `render_stream.rs`: `UnitHeader`, `Preamble`, `PrologueFields`
+(+ `PROLOGUE_A/B/T/S`), `Epilogue`, `emit_block`, `emit_short_block`,
+`emit_g18g_long_stream`, `emit_g18g_short_stream`, capture header
+constants, `LONG_STREAM_LEN` / `SHORT_STREAM_LEN`. Still not submitted to
+the GPU: semantics of handles/sub/trail and the magic constants remain
+unverified (GPU probes deferred).
+
+## M1–M6 chip family support (2026-12-29)
+
+`crates/dxd-agx/src/chip.rs` + dynamic IORegistry discovery give
+family-wide device identification instead of a 6-name static list:
+
+- Discovery: `IOServiceMatching("AGXAccelerator")` +
+  `IOServiceGetMatchingServices` enumerates every subclass and variant
+  (`AGXAcceleratorG18G` on this M6; distinct Pro/Max/Ultra/stepping names
+  on other machines), parsed by `AgxChip::parse_service_name`
+  (`G13`–`G18`, optional variant letter, optional `_XY` revision). Static
+  `KNOWN_SERVICE_NAMES` (20 entries, G13G_B0 / G14P / G17X / unlettered
+  etc.) remains as fallback. `open_first_agx` opens newest generation
+  first.
+- Capability matrix (`AgxChip::capabilities()`):
+
+| family | gen | service examples | open/probe | BO alloc | HAL300 render | G18G capture replay |
+|---|---|---|---|---|---|---|
+| M1 | G13 | G13G, G13G_B0, G13S, G13C | yes | yes | no | no |
+| M2 | G14 | G14, G14G, G14P, G14X | yes | yes | no | no |
+| M3 | G15 | G15, G15G, G15C | yes | yes | no | no |
+| M4 | G16 | G16, G16G, G16S | yes | yes | no | no |
+| M5 | G17 | G17, G17G, G17X | yes | yes | yes | no |
+| — | G17P | A18 Pro / MacBook Neo T8140 | yes | yes | **no** (HAL200 runtime) | no |
+| M6 | G18 | G18G | yes | yes | yes | yes |
+
+- Open/probe and BO alloc (selector 0x09, in 0x68 / out 0x58) rest on the
+  shared user-client ABI (validated on G16 and G18); HAL300 render covers
+  G17G/G17X/G18 per asahi DRM UAPI's runtime HAL probe; G17P (A18 Pro)
+  reports HAL200, so HAL300 is gated off for variant P. `g18g_capture_replay`
+  gates `native`, `native_batch`, `render_session`, `render_template` to
+  G18 only and fails closed with `UnsupportedChip(name)` (handles closed)
+  on everything else. G13–G16 (and G17P) need their own HAL_LEGACY/HAL200
+  command-stream encoders; that work is still open, so "family support"
+  currently means discovery + open/probe + BO alloc + fail-closed gates.

@@ -19,7 +19,10 @@ recorded output. No milestone claims game support without a recorded game run.
 
 First direct-GPU evidence on Apple Silicon:
 
-1. Service-name probing for AGX generations (done: G13–G18 list in `backends/agx`).
+1. Service-name probing for AGX generations (done: G13–G18; `dxd-agx::chip`
+   parses every known variant/revision and `enumerate_agx_services` scans all
+   `AGXAccelerator*` subclasses from the IOKit registry; per-generation
+   capability matrix in `crates/dxd-agx/src/chip.rs`).
 2. Fence completion: macOS 27 IOSurface `WAIT_SIGNALED_VALUE` times out; queue-side
    `WAIT_EVENT` retires correctly (done, recorded in triangle diagnostics).
 3. Pixel proof: render pass must land visible pixels in an IOSurface (sentinel-prefill
@@ -202,6 +205,15 @@ Status (2026-12-29), macOS AGX track:
   oracle-verified) + `render/author.rs` (dxdirect authors its OWN render-pass
   descriptors from authored parameters — 512×512, offline-tested, distinct
   from the captured triangle).
+- ✅ M2 method-1 template rewrite (`render_template.rs`, 44 setup calls, 26
+  classified regions, no cross-region VAs) + synthetic render-stream
+  assembler (`render_stream.rs` rebuilds both captured G18G streams
+  byte-for-byte: 0x7d0 B long / 0x8c B short, section layout pinned in NOTES).
+- ✅ M1–M6 family map: `chip.rs` + dynamic IOKit scan (G13–G18, all known
+  variants); open/probe + BO alloc shared ABI across family; HAL300 render
+  gated to G17G/X + G18 (G17P/A18 Pro reports HAL200); G18G capture replay
+  gated to G18 with `UnsupportedChip` fail-closed. G13–G16/G17P command-stream
+  encoders (HAL_LEGACY/HAL200) are still open — no Rust encoder yet.
 - ⏭️ M2 next layer (the real build): render-RESOURCE management — allocate the
   tilemap/TPC/attachment VAs an authored pass references, then render an
   AUTHORED pass on the GPU (not a replay). Then vertex/pixel shader authoring,

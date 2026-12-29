@@ -25,6 +25,14 @@ to the vendor kernel interface.
 | Linux | **D3D12** | NVIDIA RM/UVM ioctls; AMD KFD/HSA; Intel DRM/GEM; Qualcomm MSM DRM (code-only, KGSL is the live Adreno path) | Wayland dmabuf |
 | Android *(kernel path in place)* | **D3D12** | Vendor kernel interfaces, Vulkan-free: KGSL `/dev/kgsl-3d0` (probed live on Pixel 7 Pro), mali-kbase `/dev/mali0`, mainline PowerVR `drm/imagination` (Rogue/D-Series; proprietary `pvrsrvkm` is a separate later seam) | dma-buf |
 
+AGX family coverage (M1–M6 / G13–G18): dynamic IORegistry discovery +
+`AgxChip` parsing covers all board variants and steppings (G13G_B0, G14P,
+G17X, G17P, G18G, ...). Device open/probe and BO allocation use the shared
+user-client ABI across the family; the HAL300 render encoder covers
+G17G/G17X/G18 (not G17P/A18 Pro, which reports HAL200); G18G capture replay
+is G18-only and fails closed on other chips. Per-chip capability table in
+`crates/dxd-agx/src/chip.rs` and [NOTES](backends/agx/NOTES-macos27-G18.md).
+
 It is explicitly **not**:
 
 - a D3D → Metal layer (DXMT, Mullion, D3DMetal),
