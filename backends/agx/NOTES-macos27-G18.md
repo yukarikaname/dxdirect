@@ -5779,3 +5779,57 @@ uniform memory and keeps promotion on.
 - gl_FragCoord on this path reads as 0-based integer pixel coords (no
   half-texel offset observed); re-verify on the ICD path with a real
   viewport state.
+
+## AUTHORED VERTEX SHADER EXECUTES: the full VS+FS authoring chain is GPU-proven (2026-12-30)
+
+Following the FS-epilog milestone, the authored VERTEX stage now runs on
+the GPU render path too. render_probe swaps the live VS unit (container
+0x740, code at 0x780, 192B region to the next container at 0x840) with
+agx3c-compiled VS bytes:
+
+| injected VS (GLSL source) | output 8x8 view |
+|---|---|
+| color.vert: fullscreen triangle ((i<<1)&2,(i&2))*2-1 + vcolor(1,0,0,1) | red 64/64 - indistinguishable from baseline |
+| half.vert: pos-0.5 -> (-0.5,-0.5)(1.5,-0.5)(-0.5,1.5) | **26 red px in EXACTLY the authored half-scale triangle**: red starts col 2 (x=-0.5 vertex), rows 0-5 (y range), rows 6-7 clear (y=-0.5 edge -> row 6), diagonal hypotenuse edge |
+
+The geometry lands pixel-exact: the rasterizer consumes our VS's UVS
+position slots (0-1) exactly like the captured VS's.
+
+### Why the swap works (VS unit structure)
+
+The live VS unit at 0x780 is PURE INSTRUCTIONS (no separate host-parsed
+declaration block - the earlier "declaration at code+6" reading was the
+compute kernel's e1-header layout, not this one):
+`21 01 5d 00 00 00` (rld) + `29 01 ...` (lddev, 16B - the instruction
+whose fields the host reads as the program's descriptor declaration) +
+e3/c3/23/51/36x4/0804.
+
+The fork's compiler emits a STRUCTURALLY ISOMORPHIC unit for SPIR-V VS:
+color.vert compiles to 168B whose rld prefix (`21 01 5d 00 00 00`),
+uvsw words (`36 01 01 00 11 80`, `36 03 01 20 12 81`, `36 05 01 40 13 82`,
+`36 07 01 60 14 83`), clr (`23 85 00 50 00 00`) and ldimm 1.0f colour
+constant (`51 87 00 00 80 3f 00 70 00 00`) are BYTE-IDENTICAL to the
+captured VS's. The compiler's UVS/colour ABI matches the capture's.
+
+gl_VertexIndex is supported (iadd32/bit_and/int2flt/f32fma position
+math); select-style per-vertex code inflates VS to 266B (> the 192B
+region - do not clobber the 0x840 unused container header), bit-trick
+form stays ~164-168B.
+
+### Combined state of the authoring chain (all GPU-proven)
+
+- compute: authored stream executes (trap0 verify, bit-exact)
+- VS: authored geometry executes (half-triangle pixel-exact)
+- FS: authored colour executes (green 64/64 exact; fcoord spatial)
+- FS epilog: linked monolithic main+epilog, structurally isomorphic to
+  the Apple oracle (lstcol/pixrel/end byte-identical tail)
+
+Still capture-bound: the render STREAM itself (the 11/09 app-level VDM
+grammar wall - semantics of state handles/preambles/unit bodies) and the
+kext-built pipeline state. A from-scratch authored draw needs the M2
+wire-up (render/ descriptor graph + resource management) or the
+firmware-bypass investigation (NOTES 2026-12-29: enumerate the user
+client's method set offline).
+
+Tooling: testdata/{color,half,center}.{vert,frag} + compiled fixtures;
+render_probe --patch swaps both FS slot (0x6c0) and VS unit (0x780).
