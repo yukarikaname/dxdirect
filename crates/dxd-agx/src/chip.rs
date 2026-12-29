@@ -19,7 +19,8 @@
 //! | M2     | G14       | yes               | yes                 | no                    | no                  |
 //! | M3     | G15       | yes               | yes                 | no                    | no                  |
 //! | M4     | G16       | yes               | yes                 | no                    | no                  |
-//! | M5     | G17       | yes               | yes                 | yes                   | no                  |
+//! | M5     | G17G/X    | yes               | yes                 | yes                   | no                  |
+//! | —      | G17P      | yes               | yes                 | no (HAL200 runtime)   | no                  |
 //! | M6     | G18       | yes               | yes                 | yes                   | yes (G18G)          |
 //!
 //! Evidence behind the columns:
@@ -33,8 +34,10 @@
 //!     0x58} validated on G16 and G18; same user ABI elsewhere.
 //!   * **HAL300 render encoder** (`crate::render`) — adapted from the
 //!     public asahi Linux M5/G17-G18 graphics backend; oracle-verified for
-//!     G17/G18 (asahi UAPI: M5 and G18 report HAL300). Fail-closed on
-//!     G13–G16, whose firmware/command-stream generation differs.
+//!     G17/G18 (asahi UAPI: M5 T8142 and G18 report HAL300). Fail-closed on
+//!     G13–G16 and on G17P (A18 Pro / MacBook Neo T8140), whose runtime
+//!     reports HAL200 per the same UAPI header, so the HAL300 register
+//!     programs are not guaranteed to match.
 //!   * **G18G capture replay** (`crate::native`, `crate::native_batch`,
 //!     `crate::render_session`, `crate::render_template`) — the captured
 //!     streams contain G18G-only kext structs/opcodes; replaying them on a
@@ -229,7 +232,12 @@ impl AgxChip {
     /// Command paths dxdirect can run on this chip (see module docs).
     pub const fn capabilities(&self) -> AgxCapabilities {
         let g18 = matches!(self.generation, AgxGeneration::G18);
-        let hal300 = g18 || matches!(self.generation, AgxGeneration::G17);
+        // asahi UAPI: M5 (G17G/G17X) and G18 (M6) report HAL300; the G17P
+        // runtime (A18 Pro / MacBook Neo) reports HAL200, so the HAL300
+        // render programs are gated off for variant P.
+        let hal300 = g18
+            || (matches!(self.generation, AgxGeneration::G17)
+                && !matches!(self.variant, Some('P')));
         AgxCapabilities {
             device_open: true,
             buffer_alloc: true,
@@ -365,6 +373,12 @@ mod tests {
                 c.hal300_render,
                 matches!(g, AgxGeneration::G17 | AgxGeneration::G18),
                 "{g:?} HAL300 render gate"
+            );
+            let g17p = AgxChip::new(g, Some('P')).capabilities();
+            assert_eq!(
+                g17p.hal300_render,
+                matches!(g, AgxGeneration::G18),
+                "{g:?} variant P HAL300 gate (G17P reports HAL200)"
             );
             assert_eq!(
                 c.g18g_capture_replay,
