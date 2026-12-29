@@ -124,7 +124,17 @@ impl RenderSession {
     /// output matched (the triangle rendered).
     pub fn replay(&mut self, capture: &[u8]) -> Result<bool, RenderError> {
         let events = cap::parse(capture).map_err(RenderError::Cap)?;
-        for event in &events {
+        self.execute_events(&events)?;
+        Ok(self.rendered)
+    }
+
+    /// Execute an already-parsed event list (e.g. the rewritten event
+    /// stream from [`crate::render_template::RenderTemplate::to_events`]).
+    /// The list may omit the `CAP_MEMORY_EXPECTED` event when the caller
+    /// wants to inspect a live output region instead of polling for the
+    /// captured pixel.
+    pub fn execute_events(&mut self, events: &[CapEvent]) -> Result<(), RenderError> {
+        for event in events {
             match event {
                 CapEvent::Open(_) => {}
                 CapEvent::Call(call) => self.exec_call(call)?,
@@ -132,7 +142,33 @@ impl RenderSession {
                 CapEvent::Trap(trap) => self.exec_trap(trap)?,
             }
         }
-        Ok(self.rendered)
+        Ok(())
+    }
+
+    /// Read `len` bytes at `offset` inside a live captured resource region
+    /// (diagnostic readback; the region must have been mapped during
+    /// [`Self::execute_events`]).
+    pub fn read_region(
+        &self,
+        captured_address: u64,
+        offset: usize,
+        len: usize,
+    ) -> Result<Vec<u8>, RenderError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = captured_address
+            .checked_add(offset as u64)
+            .and_then(|v| v.checked_add(len as u64 - 1))
+            .ok_or(RenderError::Unmapped(captured_address))?;
+        if !self.addr_map.contains(captured_address) || !self.addr_map.contains(end) {
+            return Err(RenderError::Unmapped(captured_address));
+        }
+        let target = self.addr_map.remap(captured_address) + offset as u64;
+        // SAFETY: the address range was learned from a mapped resource
+        // response and bounds-checked against the address map.
+        let bytes = unsafe { std::slice::from_raw_parts(target as *const u8, len) };
+        Ok(bytes.to_vec())
     }
 
     fn exec_call(&mut self, call: &CapCall) -> Result<(), RenderError> {
@@ -361,6 +397,36 @@ mod tests {
         assert_eq!(traps, 1, "trap count");
     }
 
+    /// Output heap address and 8x8 BGRA8 output view (view #05 at +0x200;
+    /// the captured expected pixel at +0x290 is pixel (4,4)).
+    const OUTPUT_HEAP_VA: u64 = 0x104d30000;
+    const OUTPUT_VIEW_OFFSET: usize = 0x200;
+    const OUTPUT_VIEW_BYTES: usize = 8 * 8 * 4;
+    const CENTER_PIXEL_OFFSET: usize = 0x290;
+
+    fn read_output_pixels(session: &RenderSession) -> [[u8; 4]; 64] {
+        let bytes = session
+            .read_region(OUTPUT_HEAP_VA, OUTPUT_VIEW_OFFSET, OUTPUT_VIEW_BYTES)
+            .expect("read output view");
+        let mut pixels = [[0u8; 4]; 64];
+        for (i, px) in pixels.iter_mut().enumerate() {
+            px.copy_from_slice(&bytes[4 * i..4 * i + 4]);
+        }
+        pixels
+    }
+
+    fn print_pixel_grid(pixels: &[[u8; 4]; 64]) {
+        for row in 0..8 {
+            let line: Vec<String> = (0..8)
+                .map(|col| {
+                    let p = pixels[row * 8 + col];
+                    format!("{:02x}{:02x}{:02x}{:02x}", p[0], p[1], p[2], p[3])
+                })
+                .collect();
+            eprintln!("  {}", line.join(" "));
+        }
+    }
+
     /// The M1 proof: dxdirect's own native path renders the triangle.
     /// Ignored by default (submits GPU work); run on the M6 host:
     ///   cargo test -p dxd-agx --lib render_session -- --ignored --nocapture
@@ -373,5 +439,100 @@ mod tests {
         assert!(rendered, "triangle rendered");
         // BGRA red center pixel: 00 00 ff ff.
         assert_eq!(session.observed, vec![0x00, 0x00, 0xff, 0xff]);
+        // Full 8x8 output view readback: the fullscreen triangle paints
+        // every pixel opaque red.
+        let pixels = read_output_pixels(&session);
+        eprintln!("baseline 8x8 output view:");
+        print_pixel_grid(&pixels);
+        let red = pixels
+            .iter()
+            .filter(|p| **p == [0x00, 0x00, 0xff, 0xff])
+            .count();
+        assert_eq!(red, 64, "fullscreen triangle covers the whole 8x8 view");
+        assert_eq!(pixels[4 * 8 + 4], [0x00, 0x00, 0xff, 0xff]);
+    }
+
+    /// Replay a rewritten template (expected-output event stripped) and
+    /// return the live 8x8 output view after a conservative settle window.
+    fn render_rewritten(
+        template: &crate::render_template::RenderTemplate,
+    ) -> (RenderSession, [[u8; 4]; 64]) {
+        let events = template.events_without_expected();
+        let mut session = RenderSession::open().expect("open AGX");
+        session
+            .execute_events(&events)
+            .expect("execute rewritten template");
+        // No EXPECTED event in the rewritten stream: wait a conservative
+        // fixed window for the async render (baseline renders in ~2 ms).
+        std::thread::sleep(Duration::from_millis(100));
+        let pixels = read_output_pixels(&session);
+        (session, pixels)
+    }
+
+    /// M2 method-1 GPU proof: rewrite the template's vertex payload (shrink
+    /// the fullscreen triangle into the lower-left corner) and replay the
+    /// rewritten event stream; the center pixel becomes the black opaque
+    /// clear and some corner pixels stay red. Ignored by default (submits
+    /// GPU work); run on the M6 host:
+    ///   cargo test -p dxd-agx --lib method1 -- --ignored --nocapture
+    #[test]
+    #[ignore = "submits GPU render work on the M6 host"]
+    fn method1_rewrite_changes_the_rendered_triangle() {
+        use crate::render_template::RenderTemplate;
+
+        let capture = triangle_capture();
+        let mut template = RenderTemplate::from_capture(&capture).expect("template");
+        template
+            .set_heap_vertices([[-1.0, -1.0], [0.0, -1.0], [-1.0, 0.0]])
+            .expect("rewrite vertices");
+        let (session, pixels) = render_rewritten(&template);
+        eprintln!("method-1 rewritten (lower-left corner triangle) 8x8 view:");
+        print_pixel_grid(&pixels);
+        assert_eq!(
+            pixels[4 * 8 + 4],
+            [0x00, 0x00, 0x00, 0xff],
+            "center cleared"
+        );
+        let red = pixels
+            .iter()
+            .filter(|p| **p == [0x00, 0x00, 0xff, 0xff])
+            .count();
+        eprintln!("red pixels: {red}");
+        assert!(red > 0, "corner triangle must still render red pixels");
+        assert!(red < 64, "corner triangle must not cover the whole view");
+        assert_eq!(
+            session
+                .read_region(OUTPUT_HEAP_VA, CENTER_PIXEL_OFFSET, 4)
+                .unwrap(),
+            vec![0x00, 0x00, 0x00, 0xff]
+        );
+    }
+
+    /// Method-1 geometry rewrite that still covers the center: a small
+    /// centered triangle must render the center pixel red again while
+    /// leaving the rest of the 8x8 view at the clear color.
+    #[test]
+    #[ignore = "submits GPU render work on the M6 host"]
+    fn method1_centered_triangle_renders_red_center() {
+        use crate::render_template::RenderTemplate;
+
+        let capture = triangle_capture();
+        let mut template = RenderTemplate::from_capture(&capture).expect("template");
+        template
+            .set_heap_vertices([[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]])
+            .expect("rewrite vertices");
+        let (_session, pixels) = render_rewritten(&template);
+        eprintln!("method-1 rewritten (small centered triangle) 8x8 view:");
+        print_pixel_grid(&pixels);
+        assert_eq!(pixels[4 * 8 + 4], [0x00, 0x00, 0xff, 0xff], "center red");
+        let red = pixels
+            .iter()
+            .filter(|p| **p == [0x00, 0x00, 0xff, 0xff])
+            .count();
+        eprintln!("red pixels: {red}");
+        assert!(
+            red > 0 && red < 64,
+            "small triangle covers only part of the view"
+        );
     }
 }

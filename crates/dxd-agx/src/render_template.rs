@@ -548,6 +548,23 @@ impl RenderTemplate {
         Ok(())
     }
 
+    /// Method-1 geometry rewrite: replace the three clip-space vertex
+    /// positions (`xy` f32 pairs at [`HEAP_VERTEX_OFFSET`] inside the
+    /// [`RegionRole::OutputHeap`] region). The captured fullscreen triangle
+    /// is `[-1,-1, 3,-1, -1,3]`.
+    pub fn set_heap_vertices(&mut self, vertices: [[f32; 2]; 3]) -> Result<(), TemplateError> {
+        let region = self
+            .region(RegionRole::OutputHeap)
+            .ok_or(TemplateError::Missing("OutputHeap"))?;
+        let address = region.address;
+        let mut bytes = [0u8; 24];
+        for (i, v) in vertices.iter().enumerate() {
+            bytes[8 * i..8 * i + 4].copy_from_slice(&v[0].to_le_bytes());
+            bytes[8 * i + 4..8 * i + 8].copy_from_slice(&v[1].to_le_bytes());
+        }
+        self.patch_bytes(address, HEAP_VERTEX_OFFSET, &bytes)
+    }
+
     /// Rewrite a byte range inside a region (in-place, does not change the
     /// region's effective length beyond what the bytes imply).
     pub fn patch_bytes(
@@ -635,6 +652,16 @@ impl RenderTemplate {
         events.push(CapEvent::Trap(self.trap.clone()));
         events.push(CapEvent::Memory(self.expected.clone()));
         events
+    }
+
+    /// [`Self::to_events`] without the `CAP_MEMORY_EXPECTED` event — the
+    /// event list for a rewritten payload whose output the caller inspects
+    /// directly (see [`crate::render_session::RenderSession::execute_events`]).
+    pub fn events_without_expected(&self) -> Vec<CapEvent> {
+        self.to_events()
+            .into_iter()
+            .filter(|e| !matches!(e, CapEvent::Memory(m) if m.kind == cap::CAP_MEMORY_EXPECTED))
+            .collect()
     }
 }
 

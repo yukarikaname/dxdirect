@@ -5164,3 +5164,52 @@ family-wide device identification instead of a 6-name static list:
   on everything else. G13–G16 (and G17P) need their own HAL_LEGACY/HAL200
   command-stream encoders; that work is still open, so "family support"
   currently means discovery + open/probe + BO alloc + fail-closed gates.
+
+## M2 method-1 GPU proof: dxdirect AUTHORS its own triangle geometry (2026-12-29)
+
+The first GPU-verified dxdirect-authored render content on macOS. The
+method-1 template (44 setup calls + 26 regions + TRAP0) is kept verbatim;
+ONLY the semantically-known vertex payload (three clip-space `xy` f32 pairs
+at OutputHeap `0x104d30000` + `0x800`) is rewritten, and the patched event
+stream is replayed through dxdirect's own IOKit path. The GPU output
+changes exactly as the authored geometry predicts — the kext executes the
+rewritten payload, not a cached/captured render.
+
+**Output view decoded.** The captured expected pixel at `+0x290` is pixel
+(4,4) of an 8x8 BGRA8 view: view #05 starts at OutputHeap `+0x200`
+(64 px x 4 B = 0x100 B, ending at the `+0x300` child view). Clear color is
+opaque black `00 00 00 ff`; the triangle color is opaque red `00 00 ff ff`
+(BGRA8). Full 8x8 readback after each rewrite (all runs one-shot, 60 s
+watchdog, GPU healthy, no wedge):
+
+| authored triangle (clip-space) | center px | red pixels |
+|---|---|---|
+| fullscreen `[-1,-1  3,-1  -1,3]` (captured) | `00 00 ff ff` | 64/64 |
+| centered `[-0.5,-0.5  0.5,-0.5  0,0.5]` | `00 00 ff ff` | 8/64 |
+| corner `[-1,-1  0,-1  -1,0]` | `00 00 00 ff` (cleared) | 6/64 |
+
+The rasterized shapes match the authored geometry pixel-for-pixel (the
+centered triangle's 8 red pixels and the corner triangle's 6 are exactly
+the covered half-pixel samples of an 8x8 grid).
+
+**Uniform probe (negative).** UniformBlock `{8, 8, 0, 1.0f}` at
+`0x10f90c000`: patching the last float to 0.5 / 0.0 leaves the output
+unchanged (64/64 red) — it is NOT a color/uniform-scale input. The red
+color is baked in the captured fragment program, not a runtime uniform.
+
+**API landed.**
+- `RenderTemplate::set_heap_vertices([[f32;2];3])` — geometry rewrite.
+- `RenderTemplate::events_without_expected()` — event list for direct
+  output inspection (no captured-expected poll).
+- `RenderSession::execute_events(&[CapEvent])` / `read_region(addr, off, len)`
+  — replay an arbitrary event list; live readback of mapped regions.
+- Example `render_template_rewrite` (`--preset fullscreen|centered|corner`,
+  `--tri x0,y0 x1,y1 x2,y2`): authors a triangle, renders, prints the 8x8
+  view. All three presets pass on this M6/G18G.
+
+**Consequence for the game goal.** dxdirect can now author *content*
+(geometry) on top of the captured G18G setup. The remaining M2 layers
+before a real game: authored shaders (program blobs are captured AGX
+machine code — color is baked in), authored render-target/swapchain
+resolution (the captured view is 8x8), depth/stencil/multidraw state, and
+the Vulkan ICD / D3D12 frontend on top.

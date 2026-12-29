@@ -209,6 +209,12 @@ Status (2026-12-29), macOS AGX track:
   classified regions, no cross-region VAs) + synthetic render-stream
   assembler (`render_stream.rs` rebuilds both captured G18G streams
   byte-for-byte: 0x7d0 B long / 0x8c B short, section layout pinned in NOTES).
+- ✅ **M2 method-1 GPU proof** (2026-12-29): dxdirect AUTHORS its own triangle
+  geometry on M6/G18G — rewriting only the vertex payload changes the rendered
+  8x8 view exactly as authored (fullscreen 64/64 red, centered 8, corner 6 +
+  cleared center). Output view decoded (8x8 BGRA8 at OutputHeap +0x200, clear
+  `00 00 00 ff`, triangle `00 00 ff ff`); uniform probe negative (color baked
+  in the captured fragment program). Example `render_template_rewrite`.
 - ✅ M1–M6 family map: `chip.rs` + dynamic IOKit scan (G13–G18, all known
   variants); open/probe + BO alloc shared ABI across family; HAL300 render
   gated to G17G/X + G18 (G17P/A18 Pro reports HAL200); G18G capture replay

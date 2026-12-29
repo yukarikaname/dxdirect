@@ -119,6 +119,9 @@ cargo check --workspace     # type-check everything
 
 # macOS AGX hardware probes / benchmarks (examples; need real AGX hardware):
 cargo test --workspace --features dxd-agx/agx-examples --no-run
+
+# macOS AGX: author a triangle and render it on the GPU (M6/G18G):
+cargo run -p dxd-agx --release --example render_template_rewrite -- --preset centered
 ```
 
 CI runs tests on macOS and Linux, plus a Linux-target cross-check
