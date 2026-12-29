@@ -1,0 +1,23 @@
+#!/bin/sh
+# Build the dxdirect Vulkan ICD skeleton dylib.
+# Needs: brew vulkan-headers (vulkan/vulkan.h), macOS IOKit/CoreFoundation.
+set -e
+HERE="$(cd "$(dirname "$0")" && pwd)"
+VH="${VULKAN_HEADERS:-/opt/homebrew/include}"
+if [ ! -f "$VH/vulkan/vulkan.h" ]; then
+   VH="$(brew --prefix vulkan-headers 2>/dev/null)/include"
+fi
+if [ ! -f "$VH/vulkan/vulkan.h" ]; then
+   echo "dxd-vk: vulkan/vulkan.h not found (brew install vulkan-headers)" >&2
+   exit 1
+fi
+clang -dynamiclib -O2 -Wall -Wextra -o "$HERE/libdxd_vk.dylib" \
+   "$HERE/dxd_vk_icd.c" -I"$VH" \
+   -framework IOKit -framework CoreFoundation \
+   -install_name "@rpath/libdxd_vk.dylib"
+
+# Generated manifest with the absolute dylib path (the loader requires one).
+mkdir -p "$HERE/build"
+sed "s|TOOLS_DIR|$HERE|" "$HERE/dxdirect.json" > "$HERE/build/dxdirect.json"
+echo "built $HERE/libdxd_vk.dylib"
+echo "manifest: $HERE/build/dxdirect.json"
