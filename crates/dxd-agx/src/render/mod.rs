@@ -33,6 +33,7 @@
 //! next increment; G18 graphics-scratch deltas are first-run verification
 //! targets.
 
+pub mod author;
 pub mod desc;
 pub mod m5;
 pub mod profile;
