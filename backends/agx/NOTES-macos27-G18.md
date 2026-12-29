@@ -5918,3 +5918,55 @@ references the 11/09 stream regions) and the stream grammar itself —
 both already localized in earlier sections. Next offline step:
 disassemble IOGPUCommandQueue::parseSegmentList/processSegment (symbols
 exist) to pin the segment format the TRAP0 snap carries.
+
+## Command-buffer wiring: shmem-id args, stubbed segment path, trap-aux contents (2026-12-30)
+
+Continuation of the offline kext RE (same session as the selector table):
+
+### processCommandBuffer is the real submit entry (segments are DEAD)
+
+`IOGPUCommandQueue::parseSegmentList` and `reclaimSegmentList` are
+**empty stubs** (`mov x0,#0; ret`) in this IOGPUFamily build — the
+segment/11-09 parsing path documented earlier is NOT what this kext
+runs. The real entry is `IOGPUCommandQueue::processCommandBuffer(args)`:
+
+- `IOGPUCommandQueueCommandBufferArgs` = submission counter state plus
+  **three shmem ids (u32 at +0/+4/+8)**;
+- it retains each id via `IOGPUDevice::retainDeviceShmem(uint)` and
+  calls shmem vtable methods (+0x140, +0x158 — data/kernel-data
+  getters around `getKernelData`/`setKernelDataRange`) to obtain the
+  command content, then flows into the kernel-command processing.
+
+So the TRAP0 snap's work-submit envelope carries SHMEM IDS, and the
+command content lives in (or is referenced from) the two SEL_SHMEM
+regions (capture: 0x104d94000 391B content, 0x104d98000 2924B mostly
+zeros). The 11/09 word streams (0x104dcc000/0x104dc4000) are separate
+NEW_RESOURCE regions — their consumer is the AGXG18G side
+(agxk_3d_channel/agxk_3d_command), not IOGPUFamily's segment path.
+
+### Capture contents (tri_regions dumps)
+
+- trap-aux blocks (0x7968cbc6f0 37B / 0x7968cbc6c0 45B): identical
+  16B header `28 78 e9 00 | 02 00 00 00 | 02 00 00 c3 | 00...`, then
+  two process-heap VAs (0x01a71189xx / 0x01f6e55cxx — Metal's own
+  heap, not capture regions), then a third VA at +0x20 =
+  **0x010535e4b0 — in NO captured region** (the "command content VA"
+  of the earlier finding; it lives between 0x10516c000 and 0x10f8a0000,
+  an uncaptured Metal allocation).
+- shmem 0x104d94000: magic `2f 4d be 6c` records (resource-id tables,
+  small-int sequences) — a resource/command directory, not raw streams.
+- shmem 0x104d98000: near-zero with a few u32s (0xf, 0xac, 0x1@0xaa,
+  0xac0@0xb1).
+
+### Consequence for M2
+
+The authored-draw path must go through: shmem-id-bearing command-buffer
+args (built by the kext from the snap/trap-aux) + the AGXG18G-side
+consumer of the stream regions. The IOGPUFamily layer is thinner than
+assumed (segments stubbed); the grammar work stays on the AGXG18G
+kext side (agxk_3d_* symbols) and/or the app-level stream regions
+themselves. Next offline step candidates: (a) disassemble the AGXG18G
+TRAP0 handler chain (agxk_3d_command) to see how stream regions are
+consumed; (b) decode the NEW_RESOURCE heap/view objects to author
+attachment size/format (the ROADMAP's resource-management layer —
+needed regardless of which submit path wins).
