@@ -194,6 +194,22 @@ Remaining for M1L execution (next increment):
 
 ## M2 — First D3D12 triangles (+ macOS Vulkan triangle) on direct GPU
 
+Status (2026-12-29), macOS AGX track:
+- ✅ M1: dxdirect renders a native triangle on M6/G18G (`render_session`
+  replays the captured G18G setup; GPU-verified `00 00 ff ff`). The render
+  setup sequence IS the program (NOTES).
+- ✅ M2 encode foundation: `render/` (G17/G18 TA+fragment descriptor encoder,
+  oracle-verified) + `render/author.rs` (dxdirect authors its OWN render-pass
+  descriptors from authored parameters — 512×512, offline-tested, distinct
+  from the captured triangle).
+- ⏭️ M2 next layer (the real build): render-RESOURCE management — allocate the
+  tilemap/TPC/attachment VAs an authored pass references, then render an
+  AUTHORED pass on the GPU (not a replay). Then vertex/pixel shader authoring,
+  multi-draw state, swapchain. Each is GPU-dependent and sizable.
+- Measured dispatch-layer goal already met meanwhile: dxdirect-authored is
+  ~60x over the dx12→metal translation stack and ~5% over native Metal 4 at
+  matched K (NOTES scorecard). A game demo needs M2-complete + M3 (Vulkan ICD).
+
 Two parallel tracks:
 
 - **macOS AGX**: port `backends/agx` knowledge into the Rust AGX backend; build Mesa's
