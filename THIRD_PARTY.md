@@ -62,6 +62,24 @@ streams):
   observations of a proprietary interface; the files are kept for
   interoperability research, consistent with the notes' position.
 
+## Toolchain dependencies (built out-of-tree, MIT)
+
+The shader-compile path (`tools/agx3c`) links, at build time, static
+libraries from out-of-tree checkouts — nothing is vendored into this repo:
+
+- **Mesa** (MIT), `gitlab.freedesktop.org/mesa/mesa`, checked out at
+  `ref-repos/mesa`. NIR, the SPIR-V frontend (vtn), and utility libraries.
+- **aurora-silicon/mesa** (MIT, a Mesa fork), branch `aurora-wip`, the
+  same checkout's `aurora` remote. The AGX3 compiler
+  (`src/aurora/compiler`: isel/pack/compose/encode for G15–G18) and the
+  AGX2/AGX3b/AGX3c/AGX3d ISA tables. Their G17G/G18G native witness corpus
+  (`src/aurora/compiler/test/native/g18g`, Apple-compiler machine code) is
+  used as an offline decode oracle only; it is not redistributed here.
+
+Both are MIT and compatible with this tree. When dxdirect later adapts
+code from either (e.g. descriptor lowering for the Vulkan ICD), the copied
+files will carry their MIT headers and be listed here with provenance.
+
 ## Excluded proprietary artifacts
 
 | Artifact | Status |
