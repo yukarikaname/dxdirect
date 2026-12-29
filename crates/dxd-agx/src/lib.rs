@@ -777,6 +777,7 @@ pub mod cap;
 /// host-independent (template + per-dispatch parameter rule; see
 /// `batch_stream.rs`).
 pub mod batch_stream;
+pub mod render_stream;
 
 /// Native render replay: executes a parsed G18G capture's setup sequence +
 /// TRAP0 submit through dxdirect's own IOKit path (the M1 triangle proof).

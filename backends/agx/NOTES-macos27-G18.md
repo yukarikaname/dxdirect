@@ -4770,3 +4770,29 @@ The performance objective (>=50% over the dx12->metal translation stack,
 parity-or-better vs native Metal 4) remains MET on the measured evidence
 (60x over KosmicKrisp, ~5% over native Metal at matched K), independent of
 the game-render frontier.
+
+## M2 render word framing: variable-length beyond the lead; emitter landed (2026-12-29)
+
+`crates/dxd-agx/src/render_stream.rs` extends batch_stream's word-emitting
+framing to the render stream, and pins the one rigorously decodable part.
+
+**Framing finding (empirical, from 0x104dcc000).** The render stream's LEADING
+command words use a fixed 6-byte framing `[opcode:u8][subword:u8][param:u32
+LE]` — the same shape as the compute `11 05`+param word. The lead decodes to
+`11 05` (param 0x00100000), `11 07` (param 0x00000100), `11 25` (param
+0x000402e0; the first VDM-specific word). BEYOND the lead the framing is
+VARIABLE-LENGTH: at +0x12 the next byte is 0x41 (not an 11/09 opcode), and
+only ~7% of 6-byte-aligned positions across the stream carry a valid opcode.
+So a byte-exact decode of the full render stream needs each command's parameter
+length — part of the Apple-proprietary G18 grammar (in no public source, per
+the prior note).
+
+**Landed.** `render_stream.rs`: `RenderWord` (opcode/subword/param) +
+`emit`/`parse` (6-byte framing), `decode_leading_words` (decodes while the
+opcode stays 11/09), `emit_words`, the word-inventory constants (BACKBONE
+`11 01/03/05/07`+`09 21`, VDM_SUBWORDS `11 25/31/37` + `09 25..61`), and
+`UNIT_STRIDE` (0x240). Tests: the lead decodes to the inventory words,
+re-emits BYTE-IDENTICAL to the capture, and the framing wall (non-family byte
+after the lead) is asserted. This is the decodable foundation; the full
+heterogeneous render-draw emitter is gated on the grammar (or a deferred,
+risky GPU probe) — the wall is documented, not guessed.
