@@ -4434,3 +4434,52 @@ Metal 4, consistently, with a tight spread (0.510-0.516, ~1%).
 **Bottom line: both objective bars are met on fresh dxdirect-authored
 evidence — >=50% over the translation stack (60x) AND better than native
 Metal 4 (~5% faster sustained, robust across 7 warm runs at matched K).**
+
+## M2 DIAGNOSTIC: the G18G firmware render descriptors are kext-internal, not in user memory (2026-12-29)
+
+Before building M2's GPU render path on the `render/` encoder, a decisive
+check: does the captured G18G triangle (`refs/tri_m6.cap`) contain the
+firmware TA/fragment descriptors the encoder builds?
+
+**Method.** Searched every captured memory region (26 kind=1 resource
+regions + aux + expected) for the encoder's distinctive TA register numbers
+(0x01748, 0x10141, 0x1c039, 0x1c9c8, 0x1c0a1, 0x1c031, 0x1c9c0, 0x1c051,
+0x1c061) and FRG numbers (0x01739, 0x10009, 0x15379, 0x15381, 0x15369,
+0x15371, 0x15131), as little-endian u32.
+
+**Result: ZERO hits for every register number.** Together with the earlier
+findings (the trap-aux desc+0x20 command-content VA is in no captured region;
+"the kext rebuilds the execution records from the setup sequence"), this is
+conclusive: **the G18G kext constructs the firmware TA/fragment register
+programs internally from the app-level setup (resources + queue + render
+state); the firmware descriptors never appear in user-visible memory.**
+
+**Consequence for M2 (reshapes the approach).** The `render/` encoder
+(ported from the asahi M5 LINUX KMD, where USERSPACE builds the firmware
+descriptors) targets the firmware layer. On macOS G18G the app does NOT
+supply firmware descriptors — the kext derives them. So there are two
+possible architectures, and the encoder only fits one:
+
+  (A) dxdirect acts like the asahi KMD: build firmware descriptors with
+      `render/` and submit them directly. REQUIRES the macOS kext/TRAP0 to
+      accept firmware descriptors in place of the app-level setup — UNVERIFIED
+      (M1 replays app-level setup, never firmware descriptors).
+  (B) dxdirect acts like the Metal driver: author the APP-LEVEL render input
+      (render state/commands/shaders) the kext translates. REQUIRES RE of the
+      macOS app-level render-command interface — what the 26 captured regions
+      actually hold and how the kext parses them.
+
+M1's render_session is architecture (B) via REPLAY (it replays what Metal
+wrote). The `render/` encoder is architecture (A) tooling. The zero-hit
+result means (A) is unproven and (B)'s app-level interface is un-RE'd.
+
+**Next M2 step (the real bottleneck):** determine which architecture the
+G18G kext/TRAP0 accepts. Concretely: (1) decode what the 26 captured memory
+regions actually hold (render state? shader code? uniforms? an app-level
+render command?) to map architecture (B)'s interface; OR (2) probe whether
+TRAP0 will execute firmware descriptors supplied by `render/` (architecture
+A) — a GPU experiment. Until one is resolved, the `render/` encoder +
+`author.rs` + `resource.rs` offline foundation stands, but wiring an authored
+pass to actual G18G pixels is blocked on this interface question.
+
+This is recorded so M2 does not build the GPU path on the wrong layer.
