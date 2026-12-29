@@ -37,6 +37,7 @@ pub mod author;
 pub mod desc;
 pub mod m5;
 pub mod profile;
+pub mod resource;
 
 pub use desc::{
     FRAGMENT_DESCRIPTOR_SIZE, G17pFragmentRegisters, G17pRenderParameters, RegisterWrite,
