@@ -5464,3 +5464,39 @@ that contains none of them.
 Graphics compile = next compiler milestone. Then: GPU execution of
 authored programs (container/ABI contract for the captured batch path is
 still open RE), then the Vulkan ICD itself (M2.5), then the game.
+
+## agx3c: fragment shaders compile to decode-verified G18G AGX3d (2026-12-29)
+
+The FS epilog gap is closed. `agx3c --stage fragment` now compiles a
+flat-color Vulkan fragment shader to **126 bytes of G18G AGX3d machine
+code that decodes clean** (11 instructions, 0 unknown opcodes, ends in
+`end`; the text shows the f32interp/f32 colour-op families with the four
+component indices and a 2-byte `end`).
+
+How libasahi_lib was reached without Linux DRM headers: the device
+backends (agx_device*.c) need xf86drm.h, but the NIR-pass TUs do not.
+build.sh now compiles eight fork TUs with the lib's own meson flags
+(extracted from build.ninja) and links them into the shim:
+agx_nir_prolog_epilog, agx_nir_legacy_epilog, agx_nir_lower_msaa,
+agx_nir_lower_tilebuffer, agx_tilebuffer, agx_nir_lower_vbo,
+agx_bg_eot_key, layout/formats. Six libpoly software-tessellation
+symbols are stubbed fail-loud (v1 models flat/passthrough graphics).
+
+FS lowering chain (agx3c.c): nir_lower_io(shader_in|out) ->
+nir_lower_io_to_scalar -> agx_nir_lower_interpolation(true) ->
+**agx_nir_lower_fs_output_to_epilog_for_device(chip, &key)** (the fork's
+device epilog lowering; store_output has no AGX emitter case) ->
+gather_info -> nir_lower_io_vars_to_temporaries(shader_out) ->
+global_vars_to_local -> split_struct_vars. The epilog key came back
+loc_written=0x1 size_32=0x1 for the test shader (RT0, 32-bit).
+
+**VS gap (next graphics sub-milestone):** vertex store_output (varyings +
+position) needs the UVS subsystem — `agx_nir_lower_uvs(s,
+struct agx_unlinked_uvs_layout*, ...)` with the 88-byte packed layout
+(vdm state + output selects + group offsets) produced by
+`agx_assign_uvs()` from the VS+FS pair. io_vars_to_temporaries is
+currently fragment-only (VS struct-member outputs assert).
+
+Status: compute PROVEN, fragment PROVEN (decode-verified), vertex = UVS
+layout work remaining. Then: graphics program assembly (agx3_graphics_
+program_generate for launch), GPU execution, ICD.

@@ -50,6 +50,84 @@ dxdirect_glsl_type_size(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
+/* Minimal mirror of the fork's struct agx_fs_epilog_link_info
+ * (src/aurora/lib/agx_linker.h; 8 bytes packed). Duplicated here to avoid
+ * pulling agx_linker.h's heavy include closure (agx_bo/tilebuffer/pack)
+ * into the shim; the static_assert pins the layout against divergence. */
+struct agx_fs_epilog_link_info {
+   uint8_t rt_spill_base;
+   uint8_t size_32;
+   uint8_t loc_written;
+   unsigned sample_shading : 1;
+   unsigned broadcast_rt0 : 1;
+   unsigned loc0_w_1 : 1;
+   unsigned write_z : 1;
+   unsigned write_s : 1;
+   unsigned already_ran_zs : 1;
+   bool sample_mask_after_force_early : 1;
+   unsigned packed_colour : 1;
+   uint32_t colour_comps;
+};
+_Static_assert(sizeof(struct agx_fs_epilog_link_info) == 8, "packed");
+
+/* Provided by the fork's agx_nir_prolog_epilog.c TU (linked via build.sh;
+ * libasahi_lib itself needs Linux DRM headers for its device backends). */
+bool agx_nir_lower_fs_output_to_epilog_for_device(
+   nir_shader *s, enum agx_chip chip,
+   struct agx_fs_epilog_link_info *out);
+
+/* libpoly software-tessellation/VS entry points referenced by the fork's
+ * prolog/epilog TU. agx3c v1 models flat/passthrough graphics only; these
+ * fail loudly if ever reached. */
+static void
+agx3c_poly_unsupported(const char *what)
+{
+   fprintf(stderr, "agx3c: %s is not supported (v1 graphics)\n", what);
+   abort();
+}
+
+nir_def *
+poly_map_to_line_adj(nir_builder *b, nir_def *id)
+{
+   (void)b; (void)id;
+   agx3c_poly_unsupported("poly_map_to_line_adj");
+}
+
+nir_def *
+poly_map_to_line_strip_adj(nir_builder *b, nir_def *id)
+{
+   (void)b; (void)id;
+   agx3c_poly_unsupported("poly_map_to_line_strip_adj");
+}
+
+nir_def *
+poly_map_to_tri_strip_adj(nir_builder *b, nir_def *id, nir_def *flatshade_first)
+{
+   (void)b; (void)id; (void)flatshade_first;
+   agx3c_poly_unsupported("poly_map_to_tri_strip_adj");
+}
+
+nir_def *
+poly_nir_load_vertex_id(struct nir_builder *b, nir_def *id)
+{
+   (void)b; (void)id;
+   agx3c_poly_unsupported("poly_nir_load_vertex_id");
+}
+
+nir_def *
+poly_nir_load_instance_offset(struct nir_builder *b)
+{
+   (void)b;
+   agx3c_poly_unsupported("poly_nir_load_instance_offset");
+}
+
+bool
+poly_nir_lower_sw_vs(struct nir_shader *s)
+{
+   (void)s;
+   agx3c_poly_unsupported("poly_nir_lower_sw_vs");
+}
+
 static enum agx_chip
 target_chip(const char *target)
 {
@@ -563,10 +641,30 @@ main(int argc, char **argv)
                   nir_lower_io_use_interpolated_input_intrinsics);
       NIR_PASS(_, nir, nir_lower_io_to_scalar,
                nir_var_shader_in | nir_var_shader_out, NULL, NULL);
-      NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
+      if (stage == MESA_SHADER_FRAGMENT) {
+         NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
+         /* FS colour output -> epilog form: the fork's device epilog
+          * lowering (store_output has no AGX emitter case; the epilog part
+          * writes the tilebuffer colour registers). v1: no ZS/sample-mask
+          * epilog. */
+         struct agx_fs_epilog_link_info epilog_key;
+         memset(&epilog_key, 0, sizeof(epilog_key));
+         bool epi = agx_nir_lower_fs_output_to_epilog_for_device(
+            nir, target_chip(target), &epilog_key);
+         if (getenv("AGX3C_DUMP_INTRINSICS"))
+            fprintf(stderr,
+                    "agx3c: fs epilog lowering=%d loc_written=%#x "
+                    "size_32=%#x\n",
+                    epi, epilog_key.loc_written, epilog_key.size_32);
+      }
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
-               nir_shader_get_entrypoint(nir), nir_var_shader_out);
+      /* Shader-out temporaries: the FS epilog flow needs them; the VS path
+       * asserts on struct-member outputs we do not model yet, so v1 runs
+       * this for fragment only. */
+      if (stage == MESA_SHADER_FRAGMENT) {
+         NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
+                  nir_shader_get_entrypoint(nir), nir_var_shader_out);
+      }
       NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
    }
