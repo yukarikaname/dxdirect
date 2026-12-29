@@ -5269,10 +5269,25 @@ the captured setup template accepts, which unlocks authored colors/shaders
 and is the prerequisite for every game-facing milestone (M2.5 Vulkan ICD,
 M3 D3D12, M4 games).
 
-**Game-target reality check.** Minecraft *Java* on macOS renders through
-**OpenGL** (LWJGL), not Vulkan/D3D12 — running it natively via dxdirect
-would require a full OpenGL-3.2-core driver on direct AGX (a much larger
-effort than the Vulkan ICD / D3D12 frontend in the ROADMAP). A "game like
-Minecraft" is more directly served by the ROADMAP's Vulkan-title path (M2.5
-ICD → M4) or a D3D12 title under Wine (M4.5). The shader compiler above is
-the prerequisite for all of them.
+**Game-target reality check (CORRECTED 2026-12-29).** Minecraft *Java* is
+moving to **Vulkan**: Java Edition 26.2-snapshot-1 (2026-04-07) shipped an
+experimental Vulkan renderer, Mojang announced the OpenGL→Vulkan switch for
+summer 2026, and 26.3 (2026-06-16) added a "graphic API" option (default =
+OpenGL, Vulkan selectable/experimental). So a "game like Minecraft" now sits
+DIRECTLY on the ROADMAP's Vulkan path: Minecraft's Vulkan renderer emits
+**SPIR-V** shaders, which is exactly the M2.5 ICD → M4 target. The chain to
+make it run on dxdirect is:
+
+```
+Minecraft (Vulkan, SPIR-V)
+  -> dxdirect Vulkan ICD (M2.5, libdxdirect_vk)
+  -> SPIR-V -> NIR -> AGX machine code   (the shader compiler below)
+  -> direct AGX submission (TRAP0, proven)
+```
+
+This makes the NIR→AGX compiler (option 3, the asahi Mesa path) the single
+critical prerequisite: asahi already has the open SPIR-V frontend + NIR +
+AGX backend. The official Minecraft article notes macOS Vulkan "can be
+supported by applying a translation layer" (MoltenVK/KosmicKrisp) — dxdirect's
+direct path skips that layer entirely. (D3D12-under-Wine, M4.5, remains an
+alternative but is no longer the primary target.)

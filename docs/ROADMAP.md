@@ -264,6 +264,12 @@ does too via the ICD — no Metal, no Vulkan runtime in the D3D path (verified v
   caching, shader cache for DXIL).
 - First real games: a D3D12 title on Linux NVIDIA and macOS AGX; a
   Vulkan title on macOS via the ICD.
+- **Primary macOS target (2026-12-29): Minecraft Java Edition.** Mojang is
+  moving Java from OpenGL to **Vulkan** (26.2-snapshot-1 experimental renderer,
+  26.3 "graphic API" option, summer-2026 switch). Its Vulkan renderer emits
+  SPIR-V, so the chain is Minecraft → `libdxdirect_vk` ICD → SPIR-V→NIR→AGX →
+  direct AGX submit. This makes the NIR→AGX shader compiler (M2 prerequisite)
+  the critical path; see NOTES "shader-authoring frontier".
 
 ## M4.5 — Wine game validation (gated on M2/M3)
 
