@@ -25,3 +25,12 @@ frontend/test_d3d12_entry
 
 # Apple proprietary extracted machine code — local research evidence only, never distributed
 backends/agx/refs/g18g-metallib/*.bin
+
+# Tool build outputs (built by tools/*/build.sh, never committed)
+/tools/agx3c/agx3c
+/tools/agx3c/agx3c_asan
+/tools/agx3c/build/
+/tools/dxd-vk-icd/build/
+/tools/dxd-vk-icd/compute_selftest
+/tools/dxd-vk-icd/icd_compute_selftest
+/tools/*/*.log
