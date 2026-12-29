@@ -11,8 +11,15 @@ if [ ! -f "$VH/vulkan/vulkan.h" ]; then
    echo "dxd-vk: vulkan/vulkan.h not found (brew install vulkan-headers)" >&2
    exit 1
 fi
+# Baked-in defaults for the libdxd compute ABI and the agx3c compiler
+# (both overridable at runtime via DXD_LIB / DXD_AGX3C).
+DXD_LIB_DEFAULT="${DXD_LIB:-$HERE/../../target/debug/libdxd.dylib}"
+DXD_AGX3C_DEFAULT="${DXD_AGX3C:-$HERE/../agx3c/agx3c}"
+
 clang -dynamiclib -O2 -Wall -Wextra -o "$HERE/libdxd_vk.dylib" \
    "$HERE/dxd_vk_icd.c" -I"$VH" \
+   "-DDD_LIB_DEFAULT=\"$DXD_LIB_DEFAULT\"" \
+   "-DDD_AGX3C_DEFAULT=\"$DXD_AGX3C_DEFAULT\"" \
    -framework IOKit -framework CoreFoundation \
    -install_name "@rpath/libdxd_vk.dylib"
 

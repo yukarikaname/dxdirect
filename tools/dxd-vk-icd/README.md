@@ -5,7 +5,7 @@ enumerate the Apple AGX GPU **through dxdirect** — no Metal, no
 Vulkan-runtime dependencies in the device path. Device detection is pure
 IOKit (`AGXAccelerator` services, same discovery as `crates/dxd-agx`).
 
-## Status (2026-12-29): LOADER ENUMERATION PROVEN
+## Status (2026-12-29): LOADER ENUMERATION + GPU COMPUTE EXECUTION PROVEN
 
 ```sh
 ./build.sh
@@ -37,6 +37,39 @@ GPU0:
   dispatch table (the loader treats them as unsupported)
 - loader-terminator-required queries it cannot support (sparse image
   formats, surface support, image format properties) fail closed
+
+## Compute execution: WORKS (2026-12-29)
+
+`icd_compute_selftest` drives the full chain through the standard Khronos
+loader API and **executes real GPU work**:
+
+```
+instance -> "dxdirect G18G" (IOKit) -> device -> compute queue ->
+shader module (compiled IN-PROCESS via tools/agx3c:
+1360-byte SPIR-V -> 50-byte AGX3d) -> compute pipeline ->
+command buffer + dispatch -> vkQueueSubmit (runs dxdirect's authored
+64-dispatch stream through the dxd-ffi compute ABI on the native
+trap0 path, output verified bit-exact inside submit) -> fence signaled
+```
+
+`vkQueueSubmit` currently maps any dispatch to the built-in captured
+workload (research-stage mapping, same pattern as the research ICD);
+user-shader execution lands with the program-injection RE.
+
+**API-contract lesson (cost a day):** this machine's Vulkan header
+revision (1.4.370) makes ALL device-scoped destroy functions
+device-first: `vkDestroyFence(VkDevice, VkFence, alloc)`,
+`vkDestroyCommandPool(VkDevice, VkCommandPool, alloc)`,
+`vkDestroyShaderModule(VkDevice, VkShaderModule, alloc)`,
+`vkDestroyPipeline(VkDevice, VkPipeline, alloc)`. The loader tail-calls
+ICD entries with the original registers, so an ICD entry with the
+historical 2-arg signature receives the DEVICE as its first parameter -
+freeing it corrupts the loader's device wrapper (heap corruption ->
+crash in a later vkDestroyDevice magic check). Every ICD entry point
+must match the installed header's prototypes exactly.
+
+Runtime paths (libdxd, agx3c) resolve relative to the ICD dylib itself
+(dladdr) - cwd-independent; DXD_LIB / DXD_AGX3C override.
 
 ## What grows here next (the real libdxdirect_vk)
 

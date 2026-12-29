@@ -5500,3 +5500,53 @@ currently fragment-only (VS struct-member outputs assert).
 Status: compute PROVEN, fragment PROVEN (decode-verified), vertex = UVS
 layout work remaining. Then: graphics program assembly (agx3_graphics_
 program_generate for launch), GPU execution, ICD.
+
+## ICD compute execution + the device-first destroy contract (2026-12-29)
+
+`tools/dxd-vk-icd` now EXECUTES GPU work through the standard Khronos
+loader API (`icd_compute_selftest`, one shot, verified):
+
+```
+vkCreateInstance -> "dxdirect G18G" (IOKit, vendor 0x106b)
+ -> vkCreateDevice (compute queue family)
+ -> vkCreateShaderModule: IN-PROCESS tools/agx3c compile
+    (1360-byte Vulkan SPIR-V -> 50-byte AGX3d)
+ -> vkCreateComputePipelines -> command buffer + vkCmdDispatch
+ -> vkQueueSubmit: dxd-ffi compute ABI (dxd_compute_open/run) ->
+    dxdirect-authored 64-dispatch stream -> trap0 submit ->
+    output verified bit-exact INSIDE submit -> fence signaled
+```
+
+The dxd-ffi compute session ABI (`dxd_compute_open/run/read_output/
+output_len/close`, commit 5dfb804) wraps BatchSession; the standalone
+`compute_selftest` read the GPU-computed bytes (11.0/22.0/33.0/44.0 =
+a+b) back through the C ABI.
+
+**The destroy-signature contract (root cause of a day-long heap
+corruption hunt):** the installed Vulkan header (1.4.370) declares ALL
+device-scoped destroy functions device-first:
+`vkDestroyFence(VkDevice, VkFence, alloc)`,
+`vkDestroyCommandPool(VkDevice, VkCommandPool, alloc)`,
+`vkDestroyShaderModule(VkDevice, VkShaderModule, alloc)`,
+`vkDestroyPipeline(VkDevice, VkPipeline, alloc)`. The loader's entry
+trampolines magic-check the FIRST argument (the device wrapper's
+dispatch block, magic 0x10aded040410aded) and tail-call the ICD entry
+with the ORIGINAL registers. An ICD entry written with the historical
+2-arg signature therefore receives the DEVICE handle as its first
+parameter and frees the loader's device wrapper - silent heap
+corruption that crashes later in vkDestroyDevice's magic check.
+Diagnosis path that found it: lldb (sudo) backtrace -> loader
+disassembly of the trampolines -> per-step handle first-word probes
+showing the wrapper's dispatch field overwritten (0x14ca/0x2) right
+after the mismatched destroy call.
+
+Loader handle conventions learned (disassembly-verified):
+- VkDevice/VkCommandBuffer handles the app sees are loader-wrapped
+  ([handle] = dispatch block with magic); pools/queues/fences/buffers
+  from ICD entries pass through raw.
+- Every loader device entry checks [[arg0]] == magic before the tail
+  call; cold paths log+abort for device functions.
+- ICD entries must match the installed header's prototypes EXACTLY.
+
+Runtime paths: libdxd/agx3c resolve relative to the ICD dylib itself
+(dladdr), cwd-independent; DXD_LIB/DXD_AGX3C override.

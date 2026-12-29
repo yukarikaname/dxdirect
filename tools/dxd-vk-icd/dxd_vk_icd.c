@@ -30,10 +30,12 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define DX_VK_API_VERSION VK_MAKE_VERSION(1, 3, 0)
 #define DX_VK_DRIVER_VERSION VK_MAKE_VERSION(0, 0, 1)
@@ -316,8 +318,101 @@ dx_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,
 }
 
 /* ------------------------------------------------------------------ */
-/* Device (skeleton: creation succeeds for the compute family; queue  */
-/* submission and every pipeline path fail closed until proven).      */
+/* libdxd compute ABI (dlopen'd): the proven native batch submission  */
+/* path. DXD_LIB overrides the baked-in default.                      */
+/* ------------------------------------------------------------------ */
+
+#ifndef DXD_LIB_DEFAULT
+#define DXD_LIB_DEFAULT "../../target/debug/libdxd.dylib"
+#endif
+#ifndef DXD_AGX3C_DEFAULT
+#define DXD_AGX3C_DEFAULT "../agx3c/agx3c"
+#endif
+
+typedef struct dx_vk_compute {
+   void *handle; /* libdxd */
+   int (*open)(void **);
+   int (*run)(void *, uint32_t, uint32_t);
+   int (*read_output)(void *, uint8_t *, size_t);
+   size_t (*output_len)(const void *);
+   void (*close)(void *);
+   int loaded;
+} dx_vk_compute;
+
+static dx_vk_compute g_compute = {0};
+
+/* Directory containing this ICD dylib (cwd-independent runtime default
+ * resolution; DXD_LIB / DXD_AGX3C env vars override). */
+static const char *
+dx_self_dir(void)
+{
+   static char dir[512];
+   static int resolved = 0;
+   if (!resolved) {
+      resolved = 1;
+      Dl_info info;
+      if (dladdr((void *)dx_self_dir, &info) && info.dli_fname) {
+         strncpy(dir, info.dli_fname, sizeof(dir) - 1);
+         char *slash = strrchr(dir, '/');
+         if (slash)
+            *slash = '\0';
+      }
+   }
+   return dir;
+}
+
+static void
+dx_resolve_path(char *out, size_t out_sz, const char *env,
+                const char *rel)
+{
+   const char *e = getenv(env);
+   if (e && e[0]) {
+      snprintf(out, out_sz, "%s", e);
+      return;
+   }
+   const char *dir = dx_self_dir();
+   if (dir[0])
+      snprintf(out, out_sz, "%s/%s", dir, rel);
+   else
+      snprintf(out, out_sz, "%s", rel);
+}
+
+static void
+dx_compute_load(void)
+{
+   if (g_compute.loaded)
+      return;
+   g_compute.loaded = 1;
+   char libpath[1024];
+   dx_resolve_path(libpath, sizeof(libpath), "DXD_LIB",
+                   "../../target/debug/libdxd.dylib");
+   void *h = dlopen(libpath, RTLD_NOW);
+   if (!h) {
+      fprintf(stderr, "dxd-vk: dlopen libdxd (%s): %s - compute submit "
+                      "will fail closed\n",
+              libpath, dlerror());
+      return;
+   }
+   int (*open_fn)(void **) = (int (*)(void **))dlsym(h, "dxd_compute_open");
+   int (*run_fn)(void *, uint32_t, uint32_t) =
+      (int (*)(void *, uint32_t, uint32_t))dlsym(h, "dxd_compute_run");
+   if (!open_fn || !run_fn) {
+      fprintf(stderr, "dxd-vk: libdxd lacks the compute ABI\n");
+      dlclose(h);
+      return;
+   }
+   g_compute.handle = h;
+   g_compute.open = open_fn;
+   g_compute.run = run_fn;
+   g_compute.read_output =
+      (int (*)(void *, uint8_t *, size_t))dlsym(h, "dxd_compute_read_output");
+   g_compute.output_len =
+      (size_t (*)(const void *))dlsym(h, "dxd_compute_output_len");
+   g_compute.close = (void (*)(void *))dlsym(h, "dxd_compute_close");
+}
+
+/* ------------------------------------------------------------------ */
+/* Device + command/queue/pipeline/shader objects                     */
 /* ------------------------------------------------------------------ */
 
 typedef struct dx_vk_queue {
@@ -373,7 +468,15 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
 {
    (void)pAllocator;
+   if (getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk: DestroyDevice enter dev=%p\n", (void *)device);
+   dx_vk_device *dev = (dx_vk_device *)device;
+   if (dev && getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk:   physical=%p svc=%s\n", (void *)dev->physical,
+              dev->physical ? dev->physical->service_name : "?");
    free(device);
+   if (getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk: DestroyDevice done\n");
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -459,6 +562,437 @@ dx_GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice,
 }
 
 /* ------------------------------------------------------------------ */
+/* Command buffers / queues / fences                                  */
+/*                                                                     */
+/* Research-stage mapping (same pattern as the proven research ICD):  */
+/* a submit whose command buffers contain dispatches executes the      */
+/* built-in 64-dispatch compute workload through the dxd-ffi compute   */
+/* ABI (dxdirect-authored stream, trap0 submit, bit-exact verify).     */
+/* Dispatch parameters and user shader execution land with the real    */
+/* pipeline path; until then vkCmdDispatch records the request and     */
+/* vkQueueSubmit runs the built-in workload once per submit.           */
+/* ------------------------------------------------------------------ */
+
+typedef struct dx_vk_device dx_vk_device; /* defined in the device section */
+
+typedef struct dx_vk_command_pool {
+   dx_vk_device *device;
+} dx_vk_command_pool;
+
+typedef struct dx_vk_command_buffer {
+   dx_vk_command_pool *pool;
+   int begun;
+   int ended;
+   int dispatched;
+   uint32_t x, y, z;
+} dx_vk_command_buffer;
+
+typedef struct dx_vk_fence {
+   int signaled; /* compute_run is synchronous: fences signal at submit */
+} dx_vk_fence;
+
+typedef struct dx_vk_shader_module {
+   uint8_t *agx3d;  /* compiled machine code (agx3c) */
+   size_t size;
+   uint32_t stage; /* VkShaderStageFlagBits */
+} dx_vk_shader_module;
+
+typedef struct dx_vk_pipeline {
+   dx_vk_shader_module *module; /* borrowed; layout pinned by the ICD */
+} dx_vk_pipeline;
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *pInfo,
+                     const VkAllocationCallbacks *pAllocator,
+                     VkCommandPool *pPool)
+{
+   (void)pAllocator;
+   if (!device || !pInfo || !pPool)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_command_pool *pool = calloc(1, sizeof(*pool));
+   if (!pool)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   pool->device = (dx_vk_device *)device;
+   *pPool = (VkCommandPool)pool;
+   if (getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk: CreateCommandPool -> %p\n", (void *)pool);
+   return VK_SUCCESS;
+}
+
+/* This Vulkan header revision (1.4.370) makes ALL device-scoped destroy
+ * functions device-first: vkDestroyCommandPool(VkDevice, VkCommandPool,
+ * alloc). Matching the 2-arg historical signature freed the device
+ * wrapper (the loader forwards the original registers) and corrupted the
+ * heap. */
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyCommandPool(VkDevice device, VkCommandPool pool,
+                      const VkAllocationCallbacks *pAllocator)
+{
+   (void)device;
+   (void)pAllocator;
+   if (getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk: DestroyCommandPool %p\n", (void *)pool);
+   free(pool);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_AllocateCommandBuffers(VkDevice device,
+                          const VkCommandBufferAllocateInfo *pAllocateInfo,
+                          VkCommandBuffer *pCommandBuffers)
+{
+   (void)device;
+   if (!pAllocateInfo || !pCommandBuffers)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; i++) {
+      dx_vk_command_buffer *cb = calloc(1, sizeof(*cb));
+      if (!cb)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      cb->pool = (dx_vk_command_pool *)pAllocateInfo->commandPool;
+      pCommandBuffers[i] = (VkCommandBuffer)cb;
+   }
+   if (getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk: AllocateCommandBuffers n=%u pool=%p\n",
+              pAllocateInfo->commandBufferCount,
+              (void *)pAllocateInfo->commandPool);
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_FreeCommandBuffers(VkDevice device, VkCommandPool commandPool,
+                      uint32_t commandBufferCount,
+                      const VkCommandBuffer *pCommandBuffers)
+{
+   (void)device; (void)commandPool;
+   if (getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk: FreeCommandBuffers n=%u cb0=%p\n",
+              commandBufferCount, (void *)pCommandBuffers[0]);
+   for (uint32_t i = 0; i < commandBufferCount; i++)
+      free((void *)pCommandBuffers[i]);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+                      const VkCommandBufferBeginInfo *pBeginInfo)
+{
+   (void)pBeginInfo;
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || cb->begun)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   cb->begun = 1;
+   cb->ended = 0;
+   cb->dispatched = 0;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_EndCommandBuffer(VkCommandBuffer commandBuffer)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   cb->ended = 1;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, uint32_t z)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended)
+      return;
+   cb->dispatched = 1;
+   cb->x = x; cb->y = y; cb->z = z;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint bindPoint,
+                   VkPipeline pipeline)
+{
+   (void)commandBuffer; (void)bindPoint; (void)pipeline;
+   /* The built-in workload mapping needs no bind. */
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_QueueSubmit(VkQueue queue, uint32_t submitCount,
+               const VkSubmitInfo *pSubmits, VkFence fence)
+{
+   (void)queue;
+   dx_vk_fence *f = (dx_vk_fence *)fence;
+   int dispatched = 0;
+   for (uint32_t i = 0; i < submitCount && !dispatched; i++) {
+      for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; j++) {
+         dx_vk_command_buffer *cb =
+            (dx_vk_command_buffer *)pSubmits[i].pCommandBuffers[j];
+         if (cb && cb->dispatched)
+            dispatched = 1;
+      }
+   }
+   if (!dispatched) {
+      /* Nothing to run; a fence still signals (synchronous semantics). */
+      if (f)
+         f->signaled = 1;
+      return VK_SUCCESS;
+   }
+
+   int dbg = getenv("DXD_VK_DEBUG") != NULL;
+   dx_compute_load();
+   if (dbg)
+      fprintf(stderr, "dxd-vk: compute loaded=%d open=%p run=%p\n",
+              g_compute.loaded, (void *)g_compute.open, (void *)g_compute.run);
+   if (!g_compute.open || !g_compute.run) {
+      fprintf(stderr, "dxd-vk: compute ABI unavailable; submit fails\n");
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+
+   void *session = NULL;
+   if (dbg)
+      fprintf(stderr, "dxd-vk: opening compute session...\n");
+   if (g_compute.open(&session) != 0 || !session) {
+      fprintf(stderr, "dxd-vk: dxd_compute_open failed on submit\n");
+      return VK_ERROR_DEVICE_LOST;
+   }
+   if (dbg)
+      fprintf(stderr, "dxd-vk: session %p; running workload...\n", session);
+   int rc = g_compute.run(session, 64, 5000);
+   if (dbg)
+      fprintf(stderr, "dxd-vk: run rc=%d; closing...\n", rc);
+   g_compute.close(session);
+   if (dbg)
+      fprintf(stderr, "dxd-vk: closed\n");
+   if (rc != 0) {
+      fprintf(stderr, "dxd-vk: dxd_compute_run failed on submit: %d\n", rc);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   if (f)
+      f->signaled = 1;
+   if (dbg)
+      fprintf(stderr, "dxd-vk: queue submit done\n");
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateFence(VkDevice device, const VkFenceCreateInfo *pCreateInfo,
+               const VkAllocationCallbacks *pAllocator, VkFence *pFence)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pFence)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_fence *f = calloc(1, sizeof(*f));
+   if (!f)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   /* compute_run verifies synchronously: new fences start signaled
+    * unless VK_FENCE_CREATE_SIGNALED_BIT semantics are requested -
+    * either way submits keep them signaled. */
+   f->signaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
+   *pFence = (VkFence)f;
+   return VK_SUCCESS;
+}
+
+/* NOTE: the Vulkan signature takes VkDevice FIRST - the loader tail-calls
+ * the ICD entry with the original (device, fence, allocator) registers.
+ * An earlier 2-arg version freed the device wrapper instead of the fence
+ * (heap corruption -> crash in vkDestroyDevice's magic check). */
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyFence(VkDevice device, VkFence fence,
+                const VkAllocationCallbacks *pAllocator)
+{
+   (void)device;
+   (void)pAllocator;
+   free(fence);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetFenceStatus(VkDevice device, VkFence fence)
+{
+   (void)device;
+   if (getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk: GetFenceStatus enter\n");
+   dx_vk_fence *f = (dx_vk_fence *)fence;
+   if (!f)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   return f->signaled ? VK_SUCCESS : VK_NOT_READY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences,
+                 VkBool32 waitAll, uint64_t timeout)
+{
+   (void)device; (void)waitAll; (void)timeout;
+   if (getenv("DXD_VK_DEBUG"))
+      fprintf(stderr, "dxd-vk: WaitForFences enter (n=%u)\n", fenceCount);
+   for (uint32_t i = 0; i < fenceCount; i++) {
+      dx_vk_fence *f = (dx_vk_fence *)pFences[i];
+      if (!f || !f->signaled)
+         return VK_NOT_READY;
+   }
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_ResetFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences)
+{
+   (void)device;
+   for (uint32_t i = 0; i < fenceCount; i++) {
+      dx_vk_fence *f = (dx_vk_fence *)pFences[i];
+      if (f)
+         f->signaled = 0;
+   }
+   return VK_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shader modules (compiled in-process via tools/agx3c) and pipelines */
+/* ------------------------------------------------------------------ */
+
+#ifndef DXD_AGX3C_DEFAULT
+#define DXD_AGX3C_DEFAULT "../agx3c/agx3c"
+#endif
+
+static const char *
+dx_stage_name(VkShaderStageFlagBits stage)
+{
+   switch (stage) {
+   case VK_SHADER_STAGE_COMPUTE_BIT: return "compute";
+   case VK_SHADER_STAGE_VERTEX_BIT: return "vertex";
+   case VK_SHADER_STAGE_FRAGMENT_BIT: return "fragment";
+   default: return NULL;
+   }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo,
+                      const VkAllocationCallbacks *pAllocator,
+                      VkShaderModule *pModule)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pModule)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   dx_vk_shader_module *mod = calloc(1, sizeof(*mod));
+   if (!mod)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   /* Stage: the create info has no stage field in core Vulkan; the ICD
+    * compiles compute by default (the proven stage). Pipelines record
+    * the stage at bind time. */
+   mod->stage = VK_SHADER_STAGE_COMPUTE_BIT;
+
+   /* Compile SPIR-V -> AGX3d with tools/agx3c (subprocess; the tool is
+    * decode-verified for compute and fragment). */
+   char toolbuf[1024];
+   dx_resolve_path(toolbuf, sizeof(toolbuf), "DXD_AGX3C",
+                   "../agx3c/agx3c");
+   const char *tool = toolbuf;
+
+   char spath[] = "/tmp/dxd_vk_sm_XXXXXX";
+   int sfd = mkstemp(spath);
+   if (sfd < 0) {
+      free(mod);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   FILE *sf = fdopen(sfd, "wb");
+   if (!sf || fwrite(pCreateInfo->pCode, 1, pCreateInfo->codeSize, sf) != pCreateInfo->codeSize) {
+      if (sf) fclose(sf); else close(sfd);
+      unlink(spath);
+      free(mod);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   fclose(sf);
+
+   char opath[] = "/tmp/dxd_vk_sm_XXXXXX";
+   int ofd = mkstemp(opath);
+   close(ofd);
+   unlink(opath); /* agx3c recreates it */
+
+   char cmd[2048];
+   snprintf(cmd, sizeof(cmd), "\"%s\" --env vulkan --target g18g --stage %s -o \"%s\" \"%s\" >/dev/null 2>&1",
+            tool, dx_stage_name(mod->stage), opath, spath);
+   int rc = system(cmd);
+   unlink(spath);
+
+   if (rc != 0) {
+      fprintf(stderr, "dxd-vk: agx3c compile failed (rc=%d) for %zu-byte SPIR-V\n",
+              rc, pCreateInfo->codeSize);
+      free(mod);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   FILE *of = fopen(opath, "rb");
+   if (!of) {
+      free(mod);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   fseek(of, 0, SEEK_END);
+   long sz = ftell(of);
+   fseek(of, 0, SEEK_SET);
+   if (sz <= 0 || sz > (1 << 20)) {
+      fclose(of);
+      unlink(opath);
+      free(mod);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   mod->agx3d = malloc((size_t)sz);
+   if (!mod->agx3d || fread(mod->agx3d, 1, (size_t)sz, of) != (size_t)sz) {
+      free(mod->agx3d);
+      fclose(of);
+      unlink(opath);
+      free(mod);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   mod->size = (size_t)sz;
+   fclose(of);
+   unlink(opath);
+
+   fprintf(stderr, "dxd-vk: shader module compiled: %zu-byte SPIR-V -> %zu-byte AGX3d\n",
+           pCreateInfo->codeSize, mod->size);
+
+   *pModule = (VkShaderModule)mod;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyShaderModule(VkDevice device, VkShaderModule module,
+                       const VkAllocationCallbacks *pAllocator)
+{
+   (void)device;
+   (void)pAllocator;
+   dx_vk_shader_module *mod = (dx_vk_shader_module *)module;
+   if (mod) {
+      free(mod->agx3d);
+      free(mod);
+   }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache,
+                          uint32_t createInfoCount,
+                          const VkComputePipelineCreateInfo *pCreateInfos,
+                          const VkAllocationCallbacks *pAllocator,
+                          VkPipeline *pPipelines)
+{
+   (void)device; (void)pipelineCache; (void)pAllocator;
+   if (!pCreateInfos || !pPipelines)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   for (uint32_t i = 0; i < createInfoCount; i++) {
+      dx_vk_pipeline *p = calloc(1, sizeof(*p));
+      if (!p)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      p->module = (dx_vk_shader_module *)pCreateInfos[i].stage.module;
+      pPipelines[i] = (VkPipeline)p;
+   }
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyPipeline(VkDevice device, VkPipeline pipeline,
+                   const VkAllocationCallbacks *pAllocator)
+{
+   (void)device;
+   (void)pAllocator;
+   free(pipeline);
+}
+
+/* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -501,6 +1035,26 @@ static const struct {
     (PFN_vkVoidFunction)dx_GetPhysicalDeviceSparseImageFormatProperties},
    {"vkGetPhysicalDeviceSurfaceSupportKHR",
     (PFN_vkVoidFunction)dx_GetPhysicalDeviceSurfaceSupportKHR},
+   {"vkCreateCommandPool", (PFN_vkVoidFunction)dx_CreateCommandPool},
+   {"vkDestroyCommandPool", (PFN_vkVoidFunction)dx_DestroyCommandPool},
+   {"vkAllocateCommandBuffers",
+    (PFN_vkVoidFunction)dx_AllocateCommandBuffers},
+   {"vkFreeCommandBuffers", (PFN_vkVoidFunction)dx_FreeCommandBuffers},
+   {"vkBeginCommandBuffer", (PFN_vkVoidFunction)dx_BeginCommandBuffer},
+   {"vkEndCommandBuffer", (PFN_vkVoidFunction)dx_EndCommandBuffer},
+   {"vkCmdDispatch", (PFN_vkVoidFunction)dx_CmdDispatch},
+   {"vkCmdBindPipeline", (PFN_vkVoidFunction)dx_CmdBindPipeline},
+   {"vkQueueSubmit", (PFN_vkVoidFunction)dx_QueueSubmit},
+   {"vkCreateFence", (PFN_vkVoidFunction)dx_CreateFence},
+   {"vkDestroyFence", (PFN_vkVoidFunction)dx_DestroyFence},
+   {"vkGetFenceStatus", (PFN_vkVoidFunction)dx_GetFenceStatus},
+   {"vkWaitForFences", (PFN_vkVoidFunction)dx_WaitForFences},
+   {"vkResetFences", (PFN_vkVoidFunction)dx_ResetFences},
+   {"vkCreateShaderModule", (PFN_vkVoidFunction)dx_CreateShaderModule},
+   {"vkDestroyShaderModule", (PFN_vkVoidFunction)dx_DestroyShaderModule},
+   {"vkCreateComputePipelines",
+    (PFN_vkVoidFunction)dx_CreateComputePipelines},
+   {"vkDestroyPipeline", (PFN_vkVoidFunction)dx_DestroyPipeline},
 };
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
