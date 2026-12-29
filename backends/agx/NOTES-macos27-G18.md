@@ -4667,3 +4667,38 @@ structure, the shared compute backbone, and batch_stream's word-emitting
 framing. The decode from "structure" to "an authored, renderable draw stream"
 is the remaining RE, and it is gated on grammar knowledge no local reference
 provides.
+
+## M2 semantics: freedesktop confirms VDM=state+draw / CDM=state+dispatch; tentative word map (2026-12-29)
+
+Web-reference check (evidence for the frontier): the public AGX RE sources do
+NOT carry the macOS G18 `11/09` grammar —
+- ADevWithAnIdea/agx-re is "Apple G16 and G17 clean room reverse
+  engineering ... created entirely via llm driven live probing" — G16/G17,
+  NOT G18 (our target is G18G/M6), and self-described elsewhere as "a horrible
+  pile of LLM slop, but functional." Wrong generation + unreliable.
+- The command grammar is generation-specific (the M1/G13 decoder in
+  reference/asahi-gpu uses entirely different opcodes), so a G16/G17 grammar
+  would not safely transfer to G18 `11/09` without per-word verification.
+
+Conceptual confirmation (freedesktop AGX slides): **CDM = "commands to set
+state and dispatch" (compute); VDM = "state setting and draw commands ...
+inside of a render pass" (graphics).** This validates the inventory split:
+the shared `11 01/03/05/07` words are common state-setting (used by both CDM
+and VDM); the render-specific `09 2x..6x` + `11 25/31/37` are VDM
+state/draw commands; the `0x302080XX` fields are VDM state parameters.
+
+Tentative word map (HYPOTHESIS from inventory + the VDM/CDM model, NOT yet
+per-word verified — verification needs the G18 grammar or GPU probes):
+- `11 01/03/05/07` — common state setup (CDM+VDM shared backbone).
+- `09 21` — shared state word.
+- `09 25/31/37/39/45/47/53/55/61` — VDM state/draw-specific (the x2 pairs are
+  likely buffer/VA reference pairs for a draw).
+- `11 25/31/37` — VDM-specific state.
+- `0x302080XX` — VDM state parameter values (low byte = register/slot index).
+
+This is the honest frontier: the LAYER, the word INVENTORY, the 0x240-stride
+UNIT structure, the shared compute backbone, and now the VDM/CDM CONCEPTUAL
+model + a tentative word map are all established. What remains — verifying
+each word's exact semantics and emitting a renderable authored draw — is
+gated on the Apple-proprietary G18 grammar (no local/public source for G18;
+agx-re is G16/G17) or controlled GPU probes, and is multi-session RE.
