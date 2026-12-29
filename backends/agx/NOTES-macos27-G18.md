@@ -4796,3 +4796,58 @@ re-emits BYTE-IDENTICAL to the capture, and the framing wall (non-family byte
 after the lead) is asserted. This is the decodable foundation; the full
 heterogeneous render-draw emitter is gated on the grammar (or a deferred,
 risky GPU probe) — the wall is documented, not guessed.
+
+## M2 render wall DECOMPOSED: header rules + byte-verified core-chain emitter (2026-12-29)
+
+Second RE pass on the wall region (0x104dcc000 + 0x104dc4000). The
+"variable-length wall" past the 3-word lead is NOT random: it decomposes
+into a header with arithmetic rules, phase preambles, and a CORE CHAIN
+whose fields are arithmetic chains. Landed in
+`crates/dxd-agx/src/render_stream.rs`; 13 tests enforce every claim
+(workspace 136 passed / 0 failed).
+
+**1. Four-word header, universal.** Every observed lead (long u0/u1/u2,
+short) is `[11 05 P1][11 07 P2][11 S Q][41 T ...]`:
+- P1 (word-1 param) = 0x00100000 + 0x300*i per unit i (0x100000 /
+  0x100300 / 0x100600 for i=0,1,2) — the render analogue of compute's
+  param rule; the stream's per-unit degree of freedom.
+- P2 = 0x100 constant (word 2, `11 07`), every unit + short stream.
+- S (word-3 subword) phase-dependent: 0x25 (u0/u1), 0x1f (u2), 0x19
+  (short). Q: 0x402e0 / 0x403e0 / 0x40060.
+- Word-4 opcode 0x41 CONSTANT across all four leads (outside the 11/09
+  family — this is the old "wall byte", now identified as the header's
+  4th word). T: u0/u1 `27 00 01 29 1d`, u2 `21 00 01 29 19`, short
+  `1b 00 01 09 15`.
+
+**2. Wall = state-write cluster.** Past the header, state handles
+`0x302080XX` (LE `XX 80 20 30`) at fixed intra-unit offsets, each
+preceded by `[op][subword]`:
+- PREAMBLES: 2x state 0x30208004 (+ a `09 15` word; trails vary: u0
+  0x7000/0x5000, u2-core2 0x6020/0x5000); u0 adds a `29 65` command
+  (trail 0x5000). Preambles vary per phase — observed, not emitted.
+- CORE CHAIN: 8 commands = 4x10B `0x29` + 4x8B `0x09`; layout
+  `[op][sub][XX 80 20 30][trail u16 LE][00 00 if 29]`;
+  `sub(i) = (XX+0x39) - 8i`; `trail(i) = 0x7070 - 16i` (0x7070..0x7000);
+  XX constant per block.
+- Byte-exact against THREE captured cores: u0 (XX=0x24) @0x32, u2 core 1
+  (XX=0x1e) @0x4a8, u2 core 2 @0x628. `emit_core_chain(xx)` (72 bytes)
+  reproduces all three — tests enforce.
+
+**3. Structure.** Units are fixed 0x240 zero-padded slots (u0's content
+ends at 0x202); stream = 3 units + 270B non-unit tail (no header;
+repeating `c3 XX (XX+0x14) 10` at stride 4). u0 vs u1: 1 byte (@+3, the
+param rule). u2 = different phase (454B diff; TWO core blocks). No
+region VAs anywhere in either stream (8B/4B-low32 scan vs 5 known
+regions: zero hits) — bindings are external, as in compute (trap-aux).
+
+**4. Short stream** (0x104dc4000, ext 138): same four-word header
+(S=0x19, P1=0x000f00a0), same 0x41 wall byte, then `04|state04`,
+`09 19|0x30208018`, diverges — not 6-byte framed past the header.
+
+**Frontier, sharpened.** The wall is no longer "unknown variable-length
+framing": its SHAPE is decoded and partially emittable (header rules +
+core chain, byte-verified against 3 cores). Gated on the proprietary G18
+grammar / deferred GPU probes: (a) SEMANTICS of handle/sub/trail (what
+state they set), (b) the preamble generation rule, (c) post-chain unit
+body + unit ordering + tail semantics. A renderable authored draw needs
+(a)-(c); the unknown is now sharply localized — not stream-wide.
