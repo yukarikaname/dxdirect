@@ -4912,3 +4912,143 @@ the `11/09` grammar. The earlier conclusion "no public source for the macOS G18
 **License:** aurora linux = "GPL-2.0-only OR MIT" (per render_command.rs
 header); Mesa = MIT. Knowledge-only: do NOT copy GPL code into the MIT tree
 (same rule as reference/).
+
+## M2 template rewrite (method 1): setup map + payload map + no-VA invariant (2026-12-29)
+
+Method 1 (template rewrite) chosen earlier: treat `tri_m6.cap`'s setup
+sequence as the template, rewrite only semantically known payload bytes,
+keep unknown state bytes and all bindings verbatim. This pass decoded the
+full 44-call setup sequence and mapped all 26 memory regions to roles.
+Landed offline in `crates/dxd-agx/src/render_template.rs` (7 tests;
+workspace 143 passed, 0 failed). No GPU involved.
+
+### 1. All 44 setup calls decoded
+
+- 39 `NEW_RESOURCE` (#0-9, #13-23, #26-43).
+- #10 `SEL_QUEUE_CREATE` (sel 0x07): struct_in 0x410 bytes, starts with
+  the path string `/Volumes/Lenovo/Developer/wayremote/applegpu/...`.
+- #11 `SEL_NOTIF_QUEUE` (sel 0x10): scal_in `0x100, 0x28`; reply u64@0 =
+  VA `0x104d70000` (region 0x4000, ext 0x2).
+- #12 `SEL_QUEUE_FINALIZE` (sel 0x1c): scal_in `1, 1`.
+- #24/#25 `SEL_SHMEM` (sel 0x0e): scal_in `0x4000, 0/1`; replies u64@0 =
+  0x104d94000 / 0x104d98000, u32@8 = 0x4000, u32@0xc = 1/2.
+- 1 `TRAP0` (p1=1, p2=64, p3 = snap base, p4 = p3+0x84); snap 64 B with
+  callback pointers -> trap-aux blocks `0x7968cbc6f0` / `0x7968cbc6c0`
+  (0x30 B each; snap references trap-aux, not resource regions).
+- 29 memory events: 26 kind-1 regions (= 23 root NEW_RESOURCE regions +
+  notif queue + 2 shmem), 2 kind-2 trap-aux, 1 kind-3 expected at
+  `0x104d30290` = `00 00 ff ff`.
+
+### 2. NEW_RESOURCE request (0x68 B) / reply (0x58 B) decode
+
+Request fields (all other bytes are zero across all 39 calls; the
+`encode(decode(x)) == x` byte-identity is a test):
+
+| offset | width | field | meaning |
+|--------|-------|-------|---------|
+| 0x00 | u32 | `w0` | 0 = allocation, 0x80 = child VIEW of a heap |
+| 0x08 | u32 | internal size | 0x10001 / 0x10000 / 0x18000 / 0x1ab40 |
+| 0x0c | u32 | constant | 1 |
+| 0x10 | u32 | constant | 0x01000101 |
+| 0x14 | u32 | type code | 0x430 program/table, 0x470 heap, 0xc30 view, 0x8430 table, 0x4430 buffer, 0xc430 scratch |
+| 0x30 | u64 | owner marker | 1 on the two heaps with child views (#01, #22) |
+| 0x38 | u64 | child VA | parent base + offset (0 for roots) |
+| 0x40 | u64 | parent VA | heap base (0 for roots) |
+| 0x48 | u64 | size | region allocation size (bytes) |
+| 0x50 | u64 | parent id | parent's reply id (#02..#21 -> 2, #23 -> 20) |
+| 0x58 | u64 | config | per-resource config word (see roles) |
+| 0x60 | u64 | aux | opaque CPU-side pointer-ish value |
+
+Reply fields: `@0x00` handle `(tag<<32)|offset` (tag 0x100 for heap-backed
+tagged allocs, 0 for scratch offsets), `@0x08` GPU VA (**0 for child
+views** — they live inside their parent heap at `request.child_va`),
+`@0x10` CPU map, `@0x24` creation-order id 1..39 (high word of u64@0x20),
+`@0x28` size, `@0x30` seq, `@0x38` counter, `@0x50` tail = parent size -
+child offset (= size for roots).
+
+Child views: 16 total. Fifteen are views of heap `0x104d30000` (parent id
+2) at offsets 0x0 (#02), 0x200 (#05), 0x300 (#06), 0x500 (#07), 0x700
+(#08), 0x800 (#09), 0x900 (#13), 0xa00 (#14), 0xb00 (#15), 0x1b00 (#16),
+0x1c00 (#17), 0x1d00 (#18), 0x1e00 (#19), 0x2e00 (#20), 0x2f00 (#21);
+one is a view of heap `0x104d74000` (parent id 20) at 0x0 (#23). Views
+have no memory region of their own — the parent heap buffer carries all
+child payloads.
+
+### 3. No in-memory binding table (u64 scan) — u32 low-half caveat
+
+- Rigorous scan: all 26 kind-1 regions, every 4-byte-aligned u64 against
+  the 26 bound ranges (23 root VA ranges + notif + 2 shmem) = **0 hits**.
+  Trap-aux and expected regions: 0 hits too.
+- CORRECTION to the earlier "u32-low32 scan = zero hits": a low-32-bit VA
+  scan is NOT clean. It yields 72 hits, ALL inside the two high-entropy
+  program blobs (#00: 6, #26: 66), e.g. `0x04d30000` (low32 of heap #01),
+  `0x0f9a0506`/`0x0fa08b2b` (inside uniform region low32 range), `0x04d44941`
+  (inside output-heap low32 range). Contexts are dense machine-code runs
+  (e.g. #26 `c970: 7a 85 03 21 17 22 00 90 6d 45 01 00 00 00 22 01 00 00
+  d3 04 01 00 27 01 ...`), consistent with instruction/immediate words
+  overlapping the wide low32 windows by chance (the same instruction motif
+  recurs with different bytes: `7a 81 05 21`, `7a 85 03 21`, ...). Zero
+  hits in streams / state / vertex / uniform / heap / scratch / pool
+  regions. (The earlier zero came from a scan condition bug that skipped
+  every range with base >= 2^32.)
+- Conclusion stands: resource bindings and VAs are built by the kext from
+  the setup call sequence; captured memory carries no 64-bit cross-region
+  VA references.
+
+### 4. Region role map (26 kind-1 regions)
+
+| address | size | ext | role | signature |
+|---------|------|-----|------|-----------|
+| 0x104d0c000 | 0x10000 | 0xb842 | ProgramBlob | head u32 0x640; 08 00 pairs from 0x40; code from ~0x1000 |
+| 0x10f8a0000 | 0x6c000 | 0x69882 | ProgramBlob | head u32 0x69880; +0x40 `00 7a a0 10` + 08 00 pairs; code from 0x100 |
+| 0x104d50000 | 0x10000 | 0x5c2 | MetadataTable | size-prefixed records: heads 0x40, later 0x80/0x100 (`00 00 00 60 5b 07 00` payload) |
+| 0x104d60000 | 0x10000 | 0x302 | MetadataTable | records of 0x80 (`00 00 10 10` at +0x42) |
+| 0x104d30000 | 0x20000 | 0x4efd | OutputHeap | expected pixel at +0x290; vertex positions at +0x800; 46 B state blocks at +0x300 (#06) and +0x500 (#07) |
+| 0x104d74000 | 0x20000 | 0 | EmptyHeap | all zero; child view #23 at +0 |
+| 0x104db4000 | 0x8000 | 0xa6 | VertexData | config 0x4808000000; f32 0.5,0.5 at +0x40/+0x44; u32 0x5c000 at +8/+0xc; 0x19c00/0x19b00 at +0x30/+0x38 |
+| 0x104dbc000 | 0x8000 | 0xb9b | PipelineState | u32 0x100020, 0x100, 0x100120, 0x100; +0x20 `02 0a 0a 76 00 38 00 00 20 18 00 00 10 40 00 00` |
+| 0x104dc4000 | 0x8000 | 0x8a | StreamShort | `11 05`, P1 0x000f00a0, S 0x19, 138 effective bytes |
+| 0x104dcc000 | 0x8000 | 0x7ce | StreamLong | `11 05`, P1 0x00100000.., 1998 effective bytes |
+| 0x10f90c000 | 0x100000 | 0x10 | UniformBlock | u32 8, 8, 0, f32 1.0 |
+| 0x104d9c000, 0x104da4000, 0x104dac000, 0x104dd4000, 0x105164000, 0x10516c000 | 0x8000 / 0xc000 | 0xa4, 0, 0, 0xb, 0x1ae, 0x2c28 | ScratchPool | type 0xc430, config 0x38000000 / 0x48000000 |
+| 0x104ddc000, 0x104de4000, 0x104dec000, 0x104df4000, 0x10515c000, 0x10fa0c000 | 0x8000 / 0xc0000 | 0x886, 0, 0, 0, 0, 0 | PoolBuffer | type 0x4430, no other signature; config 0x18000000 / 0x8000000 |
+| 0x104d70000 | 0x4000 | 0x2 | NotifQueue | SEL_NOTIF_QUEUE reply |
+| 0x104d94000 | 0x4000 | 0x187 | Shmem | SEL_SHMEM #24 reply (id list 0x17..0x28) |
+| 0x104d98000 | 0x4000 | 0xb6c | Shmem | SEL_SHMEM #25 reply (0xac/0xbc0 values) |
+
+OutputHeap children in detail:
+- +0x000 (#02): 3 bytes at 0x23..0x26 = `60 5b 07`.
+- +0x200 (#05): zero; expected pixel at +0x290 (inside this view).
+- +0x300 (#06): `19 00 6d 0b 00 00 00 00 00 58 00 00 10` + +0x20 state
+  block `02 0a 0a 76 00 38 00 00 20 18 00 00 10 40`.
+- +0x500 (#07): `19 00 00 00 00 00 00 10 74 77 3c 07 00 00 00 80 00 00 00
+  00 00 20 02 00 00 01 ...` + +0x20 `02 0a c6 07 80 03 00 00 20 18 00 00
+  10 10`.
+- +0x800 (#09): six little-endian f32 `(-1,-1), (3,-1), (-1,3)` — the
+  classic fullscreen triangle vertex positions (`HEAP_VERTEX_POSITIONS`).
+- +0x1b00 (#16) `00 03 ab 01`; +0x1c00 (#17) `00 04 ab 01`.
+- +0x2f00 (#21): 0x1ffd bytes of (u32 value, u32 index) pairs, values like
+  0xffffffff / 0x7fffffff / 0xaaaaaaaa / 0xcccccccc / 0x92492492 — opaque
+  generated table (not needed for the triangle).
+
+### 5. Method-1 rewrite model (what dxdirect does with this)
+
+- Template = setup calls (verbatim, the binding carrier) + classified
+  regions + trap-aux + TRAP0 + expected output.
+- Rewrite points: StreamShort / StreamLong whole payloads, heap vertex
+  positions (+0x800, 24 B = 6 f32), UniformBlock, VertexData / PipelineState
+  schema buffers, ProgramBlob. Replacing a payload zero-fills the fixed
+  allocation (sizes are baked into the setup calls and cannot grow);
+  unknown state bytes are copied verbatim.
+- `render_template.rs` API: `NewResourceRequest` / `NewResourceReply`
+  encode/decode (39 byte-verified requests, ids 1..39, child tail rule),
+  `RenderTemplate::from_capture`, `region` / `region_mut` / `regions_of`,
+  `expected_offset`, `replace_payload` / `patch_bytes`, `bound_ranges` /
+  `cross_region_va_refs` (no-VA invariant), `to_events` (rebuilds the
+  capture event stream with rewritten payloads; round-trip tested).
+- Deferred/gated: the stream-word SEMANTICS (handle/sub/trail meaning,
+  preamble and post-chain rules) are still unknown; template rewrite
+  deliberately sidesteps them for the triangle. Swapping a payload (e.g.
+  vertex positions or a color uniform) on the known-good setup is the
+  first end-to-end method-1 test once GPU probes are authorized; no GPU
+  work was done or is proposed for this increment.
