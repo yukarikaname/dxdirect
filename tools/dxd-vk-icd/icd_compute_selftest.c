@@ -192,6 +192,44 @@ main(int argc, char **argv)
    vkCmdDispatch(cmd, 1, 1, 1);
    CHECK(vkEndCommandBuffer(cmd));
 
+   /* Memory/buffer object round-trip (host-side mmap backing; GPU
+    * visibility through the AGX kext lands with the BO allocator). */
+   VkBuffer buffer = VK_NULL_HANDLE;
+   CHECK(vkCreateBuffer(dev, &(VkBufferCreateInfo){
+             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+             .size = 1024,
+             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+         },
+         NULL, &buffer));
+   VkMemoryRequirements reqs;
+   vkGetBufferMemoryRequirements(dev, buffer, &reqs);
+   printf("buffer requirements: size=%llu align=%llu types=%#x\n",
+          (unsigned long long)reqs.size, reqs.alignment,
+          reqs.memoryTypeBits);
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   CHECK(vkAllocateMemory(dev, &(VkMemoryAllocateInfo){
+             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+             .allocationSize = reqs.size,
+             .memoryTypeIndex = 0,
+         },
+         NULL, &mem));
+   CHECK(vkBindBufferMemory(dev, buffer, mem, 0));
+   void *mapped = NULL;
+   CHECK(vkMapMemory(dev, mem, 0, reqs.size, 0, &mapped));
+   unsigned char *bytes = (unsigned char *)mapped;
+   memset(bytes, 0xAB, 64);
+   int roundtrip = bytes[0] == 0xAB && bytes[63] == 0xAB;
+   printf("buffer map/write/read roundtrip: %s\n",
+          roundtrip ? "OK" : "FAIL");
+   vkUnmapMemory(dev, mem);
+   vkFreeMemory(dev, mem, NULL);
+   vkDestroyBuffer(dev, buffer, NULL);
+   if (!roundtrip) {
+      fprintf(stderr, "buffer roundtrip FAILED\n");
+      return 1;
+   }
+
    VkFence fence = VK_NULL_HANDLE;
    CHECK(vkCreateFence(dev, &(VkFenceCreateInfo){
              .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,

@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define DX_VK_API_VERSION VK_MAKE_VERSION(1, 3, 0)
@@ -993,6 +994,182 @@ dx_DestroyPipeline(VkDevice device, VkPipeline pipeline,
 }
 
 /* ------------------------------------------------------------------ */
+/* Memory + buffer objects (skeleton: host-side mmap backing)         */
+/*                                                                     */
+/* Apple silicon unified memory: the backing is host mmap, which the  */
+/* app may read/write. GPU visibility through the AGX kext (dxd-agx   */
+/* BO allocation / IOSurface) is NOT wired yet - binding these buffers*/
+/* into real GPU work is the next increment; until then vkQueueSubmit */
+/* runs the built-in captured workload regardless of buffer contents. */
+/*                                                                     */
+/* All signatures are device-first per the installed 1.4.370 header.  */
+/* ------------------------------------------------------------------ */
+
+#define DX_MEM_ALIGN 256u
+
+typedef struct dx_vk_device_memory {
+   uint8_t *base;    /* mmap'd host backing */
+   size_t size;
+   int mapped;
+   void *map_ptr;
+   uint32_t memory_type;
+} dx_vk_device_memory;
+
+typedef struct dx_vk_buffer {
+   uint64_t size;
+   VkBufferUsageFlags usage;
+   dx_vk_device_memory *memory;
+   uint64_t mem_offset;
+   int bound;
+} dx_vk_buffer;
+
+static uint64_t
+dx_round_up(uint64_t v, uint64_t a)
+{
+   return (v + a - 1) & ~((uint64_t)a - 1);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+                  const VkAllocationCallbacks *pAllocator,
+                  VkDeviceMemory *pMemory)
+{
+   (void)device;
+   (void)pAllocator;
+   if (!pAllocateInfo || !pMemory)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   /* The skeleton reports exactly one memory type (index 0). */
+   if (pAllocateInfo->memoryTypeIndex != 0)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (pAllocateInfo->allocationSize == 0)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   dx_vk_device_memory *mem = calloc(1, sizeof(*mem));
+   if (!mem)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   mem->size = (size_t)pAllocateInfo->allocationSize;
+   mem->memory_type = 0;
+   /* Host backing, page-aligned. */
+   void *p = mmap(NULL, mem->size, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   if (p == MAP_FAILED) {
+      free(mem);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   mem->base = (uint8_t *)p;
+   *pMemory = (VkDeviceMemory)mem;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_FreeMemory(VkDevice device, VkDeviceMemory memory,
+              const VkAllocationCallbacks *pAllocator)
+{
+   (void)device;
+   (void)pAllocator;
+   dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
+   if (!mem)
+      return;
+   if (mem->mapped && mem->base)
+      munmap(mem->base, mem->size);
+   free(mem);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_MapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
+             VkDeviceSize size, VkMemoryMapFlags flags, void **ppData)
+{
+   (void)device;
+   (void)flags;
+   dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
+   if (!mem || !ppData)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (offset + size > mem->size)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   if (mem->mapped) {
+      /* Already mapped: hand back the existing mapping (apps must not
+       * map twice; be forgiving rather than corrupt). */
+      *ppData = mem->map_ptr;
+      return VK_SUCCESS;
+   }
+   mem->mapped = 1;
+   mem->map_ptr = mem->base + (size_t)offset;
+   *ppData = mem->map_ptr;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_UnmapMemory(VkDevice device, VkDeviceMemory memory)
+{
+   (void)device;
+   dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
+   if (mem) {
+      mem->mapped = 0;
+      mem->map_ptr = NULL;
+   }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
+                const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer)
+{
+   (void)device;
+   (void)pAllocator;
+   if (!pCreateInfo || !pBuffer)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_buffer *buf = calloc(1, sizeof(*buf));
+   if (!buf)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   buf->size = pCreateInfo->size;
+   buf->usage = pCreateInfo->usage;
+   *pBuffer = (VkBuffer)buf;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyBuffer(VkDevice device, VkBuffer buffer,
+                 const VkAllocationCallbacks *pAllocator)
+{
+   (void)device;
+   (void)pAllocator;
+   free(buffer);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetBufferMemoryRequirements(VkDevice device, VkBuffer buffer,
+                               VkMemoryRequirements *pMemoryRequirements)
+{
+   (void)device;
+   dx_vk_buffer *buf = (dx_vk_buffer *)buffer;
+   if (!pMemoryRequirements)
+      return;
+   memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
+   pMemoryRequirements->size = dx_round_up(buf ? buf->size : DX_MEM_ALIGN,
+                                           DX_MEM_ALIGN);
+   pMemoryRequirements->alignment = DX_MEM_ALIGN;
+   pMemoryRequirements->memoryTypeBits = 1u; /* type 0 only */
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_BindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+                    VkDeviceSize memoryOffset)
+{
+   (void)device;
+   dx_vk_buffer *buf = (dx_vk_buffer *)buffer;
+   dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
+   if (!buf || !mem)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (buf->bound)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   if (memoryOffset + dx_round_up(buf->size, DX_MEM_ALIGN) > mem->size)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   buf->memory = mem;
+   buf->mem_offset = (uint64_t)memoryOffset;
+   buf->bound = 1;
+   return VK_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -1055,6 +1232,15 @@ static const struct {
    {"vkCreateComputePipelines",
     (PFN_vkVoidFunction)dx_CreateComputePipelines},
    {"vkDestroyPipeline", (PFN_vkVoidFunction)dx_DestroyPipeline},
+   {"vkAllocateMemory", (PFN_vkVoidFunction)dx_AllocateMemory},
+   {"vkFreeMemory", (PFN_vkVoidFunction)dx_FreeMemory},
+   {"vkMapMemory", (PFN_vkVoidFunction)dx_MapMemory},
+   {"vkUnmapMemory", (PFN_vkVoidFunction)dx_UnmapMemory},
+   {"vkCreateBuffer", (PFN_vkVoidFunction)dx_CreateBuffer},
+   {"vkDestroyBuffer", (PFN_vkVoidFunction)dx_DestroyBuffer},
+   {"vkGetBufferMemoryRequirements",
+    (PFN_vkVoidFunction)dx_GetBufferMemoryRequirements},
+   {"vkBindBufferMemory", (PFN_vkVoidFunction)dx_BindBufferMemory},
 };
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
