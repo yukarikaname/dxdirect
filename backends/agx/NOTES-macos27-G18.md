@@ -4596,3 +4596,33 @@ reference for the G17/G18 render command lowering) — the decode that turns
 the word inventory into an authored draw stream. Until then M2 has the
 backbone (shared grammar + batch_stream authoring + resource plan) and the
 word inventory, but not the per-word render semantics.
+
+## M2 correction: render streams are HETEROGENEOUS command sequences, not N-draw batches (2026-12-29)
+
+Diffing consecutive command groups in the long render stream (0x104dcc000)
+refutes the "render = compute batch × N" assumption. Compute's 64 blocks are
+IDENTICAL except the +32 parameter; render B's 9 groups are NOT — consecutive
+groups differ across many bytes and start with different command words
+(group0 `11 05…` vs group1 `11 03…` vs group2 `11 05…`; diffs at +1,+3,+4,
++6,+7,+8,+9,+11..16). The `09 xx` x2 pairs and the shared `11 01/03/05/07`
++ `09 21` backbone still hold, but the stream is a heterogeneous
+setup/state/draw/buffer-reference SEQUENCE, not a repeated dispatch block.
+
+**Consequence for authoring.** batch_stream's "one template block × N + param
+stride" model does NOT extend to render. Render draw authoring must EMIT a
+heterogeneous command sequence: the shared setup words (`11 01/03/05/07`,
+`09 21`), then render-specific state/draw words (`11 25/31/37`, the `09 2x..6x`
+family) with the paired `09` buffer/VA references, in the per-draw group
+cadence. The reusable part is batch_stream's word-EMITTING framing (the
+`11/09` DMA_INCR-style header), not its block-repetition composition.
+
+**Frontier (unchanged, multi-session).** The per-word render SEMANTICS still
+require the AGX VDM/tiler command grammar — no local reference exists (the
+asahi `translate_render_command` layer was not ported; only the firmware
+`render/` layer is in-tree). Decoding which `11 xx`/`09 xx` word is draw vs
+vertex-fetch vs state vs attachment-binding, and how the paired `09` words
+encode buffer VAs, needs that grammar (agx-re, or Apple's AGX command-stream
+docs, or controlled GPU probes). Until then M2 has: the correct layer
+(app-level `11/09` streams + shaders), the word inventory, the group cadence,
+and the reusable word-emitting framing — but not the per-word semantics that
+turn it into an authored, renderable draw stream.
