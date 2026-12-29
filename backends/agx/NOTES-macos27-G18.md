@@ -4532,3 +4532,30 @@ leveraging batch_stream's `11 05` authoring and the g18g shader extraction.
 Next M2 step: decode the render draw-block grammar from the `0x104dcc000`
 stream (the `11 05` render command words), the render analogue of the
 compute 192B block decode already banked.
+
+## M2 render draw-stream grammar: same `11/09` command family as compute (2026-12-29)
+
+First pass at the render draw streams located in `refs/tri_m6.cap`:
+
+- `0x104dc4000` (ext 138): opens `11 05 a0 00 0f 00 | 11 07 00 01 00 00 |
+  11 19 60 00 ...` — the compute batch block opens `11 05 a0 1b 0e 00 |
+  11 07 00 01 00 00 | 11 21 20 80 ...`. The `11 05 a0 ..` + `11 07 00 01
+  00 00` prefix is IDENTICAL; the parameter bytes (a0 00 0f vs a0 1b 0e)
+  and the third command word (11 19 vs 11 21) are render-specific.
+- `0x104dcc000` (ext 1998): `11`-headed command words at a 6-byte sub-pitch
+  in groups (0,6,12 / 154,168,182 / 576,582,588 / ...), `09`-headed words
+  interleaved (32,90,98,...) — a longer render command sequence, same
+  `11 xx` / `09 xx` opcode family as the compute CDM stream.
+
+**Conclusion.** The render draw commands are the SAME command-word grammar
+family as the compute batches (`11 xx` / `09 xx`, DMA_INCR-style framing).
+Render draw-stream authoring can build directly on `batch_stream`'s template
++ parameter machinery — the render blocks are compute blocks with render
+opcodes/parameters. The next RE step is the SEMANTIC decode: which `11 xx` /
+`09 xx` words are draw, vertex-fetch, state-setup, and how the render
+parameters (the `a0 ..` field, buffer/VA references) map — the render
+analogue of the compute 192B parameter decode already banked.
+
+This keeps M2 on one authoring backbone: batch_stream's `11/09` grammar
+authoring serves both compute (proven, 60x over translation) and, once the
+render word semantics are decoded, draw calls toward an authored triangle.
