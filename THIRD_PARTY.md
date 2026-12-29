@@ -80,6 +80,13 @@ Both are MIT and compatible with this tree. When dxdirect later adapts
 code from either (e.g. descriptor lowering for the Vulkan ICD), the copied
 files will carry their MIT headers and be listed here with provenance.
 
+Full license texts for every linked third-party component live in
+[`THIRD_PARTY_LICENSES/`](THIRD_PARTY_LICENSES/): `mesa-mit.txt` (Mesa +
+aurora-silicon fork, with component copyright notes),
+`spirv-tools-khronos.txt` (Apache-2.0), `zstd.txt` (BSD terms of the
+BSD/GPL dual license). Any distributed dxdirect binary that statically
+links these must ship that directory alongside it.
+
 ## Excluded proprietary artifacts
 
 | Artifact | Status |

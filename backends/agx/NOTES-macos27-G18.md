@@ -5395,3 +5395,72 @@ encoder (their corpus used toolchain 27.2.47.0; ours is 27.3.47.0, and
    SPIR-V->NIR->agx3 graphics pipeline (lowering passes + graphics program
    encoder agx3_graphics_program.c); compute is proven, graphics encoding
    is the remaining compiler-side work.
+
+## agx3c: Vulkan SPIR-V -> G18G AGX3d WORKS (compute) + graphics gap map (2026-12-29)
+
+`tools/agx3c` (dxdirect's shader-compile shim) now compiles **Vulkan
+environment SPIR-V compute shaders to decode-verified G18G AGX3d machine
+code** on this host:
+
+```
+glslang (Vulkan GLSL) -> .spv -> agx3c --env vulkan --target g18g
+  -> spirv_to_nir(VULKAN) -> dxdirect lowering -> agx3 encode -> .bin
+```
+
+Verified for a float-add std430 SSBO kernel: 50-byte g18g output decodes
+clean under the AGX3d tables (6 instrs, 0 unknown, ends in `end`) and is
+structurally isomorphic to the fork's Apple-compiler oracle for the same
+algorithm (identical 6/16/10/8/8/2 instruction framing; same 0x21
+prologue / 0xe5 fadd / 0x09 stdev opcodes at the same offsets).
+
+**dxdirect lowering chain (all in agx3c.c, fail-closed on unmodelled
+shapes):**
+1. `nir_lower_system_values` + fold `load_base_global_invocation_id` /
+   `load_base_workgroup_id` to zero (Borealis does the same; no
+   vkCmdDispatchBase in v1).
+2. SSBO deref fold: vtn shape `deref_cast(load_vulkan_descriptor) ->
+   deref_struct -> deref_array` folds to `load_global/store_global`
+   (base = descriptor GPU VA, byte offset = field_off + idx*stride; the
+   stride lives on the PARENT array type — deref_array's own type is the
+   element type). `agx_nir_lower_address` (inside the compiler) then
+   converts those to `load_agx/store_agx`, the AGX-emittable device-load
+   form. `load_ssbo`/`load_push_constant` have NO AGX emitter case.
+3. Descriptor ABI v1: each `load_vulkan_descriptor` becomes
+   `load_preamble(.base = binding*4)` — a u64 GPU VA in the shader's
+   preamble/uniform word table (key.reserved_preamble = 256 halfwords =
+   64 slots). The dispatch layer fills those words with buffer VAs
+   (Apple unified memory) before submit — the same mechanism the captured
+   G18G batch kernel uses for its per-dispatch parameter table.
+
+**BUILD-CRITICAL LESSON (cost a day to find):** the shim MUST compile
+with Mesa's exact `-D` set (build.sh now extracts it from build.ninja).
+`-DHAVE_FUNC_ATTRIBUTE_PACKED` packs `nir_instr_type` (an `enum
+ENUM_PACKED`) to 1 byte, changing `sizeof(nir_instr)` 40->32 and every
+NIR field offset (`offsetof(nir_intrinsic_instr, intrinsic)` 64->56).
+Without it the shim reads garbage intrinsic IDs from library-built NIR —
+this was the root cause of the earlier "Unhandled intrinsic"/"should've
+been lowered"/segfault cascade. Symptom signature: callback sees
+intrinsic ids 0/1/2/16 (abort/accept_ray_intersection/...) for a shader
+that contains none of them.
+
+**Graphics stages (vertex/fragment) — progress + gap map:**
+- WORKS: `nir_lower_io(shader_in|shader_out, glsl_type_size,
+  lower_64bit_to_32|use_interpolated_input_intrinsics)` ->
+  `nir_lower_io_to_scalar` -> `agx_nir_lower_interpolation(true)` ->
+  gather_info -> `nir_lower_io_vars_to_temporaries(shader_out)` ->
+  `nir_lower_global_vars_to_local` -> `nir_split_struct_vars`. Shader
+  inputs now arrive as `load_interpolated_input` (emittable).
+- GAP: `store_output` (shader outputs) has no AGX emitter case; the fork
+  lowers it via `agx_nir_lower_fs_output_to_epilog_for_device`
+  (src/aurora/vulkan/hk_shader.c, device/epilog-key coupled) and
+  `src/aurora/lib/agx_nir_prolog_epilog.c` (libasahi_lib). Porting that
+  (plus ZS/depth, sample-mask, position handling for VS) is the M2.5
+  graphics milestone — the remaining compiler-side work before a
+  graphics-capable ICD.
+- Not modeled (fail-closed): UBO/texture/image paths, nested
+  struct/array derefs, multi-set descriptors (binding-only slots v1).
+
+**Minecraft path status:** SPIR-V->AGX3d compute PROVEN offline.
+Graphics compile = next compiler milestone. Then: GPU execution of
+authored programs (container/ABI contract for the captured batch path is
+still open RE), then the Vulkan ICD itself (M2.5), then the game.

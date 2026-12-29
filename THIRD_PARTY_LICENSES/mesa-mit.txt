@@ -1,0 +1,37 @@
+
+MIT License
+
+Copyright (c) <year> <copyright holders>
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+---
+
+Components linked by dxdirect's tools/agx3c (all under the MIT text above):
+
+- Mesa (gitlab.freedesktop.org/mesa/mesa), branch main / aurora-wip base:
+  NIR, SPIR-V frontend (vtn), utility libraries.
+  Copyrights include (c) 2018-2021 Alyssa Rosenzweig, (c) 2019 Collabora
+  Ltd, (c) 2025 Valve Corporation, and contributors; per-file SPDX tags
+  apply (SPDX-License-Identifier: MIT).
+- aurora-silicon/mesa fork, branch aurora-wip (the AGX3 compiler):
+  Copyright 2026 Aurora Silicon (per-file SPDX tags apply, MIT).
+- spirv-tools: see spirv-tools-khronos.txt (Apache-2.0).
+- zstd: see zstd.txt (BSD; dual-licensed BSD-3-Clause OR GPL-2.0 — dxdirect
+  uses the BSD terms).

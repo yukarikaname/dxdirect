@@ -41,6 +41,15 @@
 #include "util/macros.h"
 #include "util/u_dynarray.h"
 
+/* Attribute-slot size for nir_lower_io (same helper the panfrost/hk
+ * drivers pass). */
+static unsigned
+dxdirect_glsl_type_size(const struct glsl_type *type, bool bindless)
+{
+   (void)bindless;
+   return glsl_count_attribute_slots(type, false);
+}
+
 static enum agx_chip
 target_chip(const char *target)
 {
@@ -533,6 +542,33 @@ main(int argc, char **argv)
             }
          }
       }
+   }
+
+   /* Graphics stages: the upstream asahi Vulkan driver's hk_lower_nir I/O
+    * sequence — shader-out temporaries, derefs -> load_input/store_output
+    * via nir_lower_io, scalarize, then the AGX interpolation/varying
+    * lowering (coefficient registers). The fork's full graphics stack
+    * (ZS/epilog/sample-mask/position) is not ported yet; v1 targets
+    * flat/passthrough varyings. */
+   if (stage != MESA_SHADER_COMPUTE) {
+      /* Driver-level I/O lowering first (upstream hk_lower_nir order):
+       * derefs -> load_input/store_output, scalarize, AGX interpolation.
+       * Then the preprocess-side sequence (upstream hk_preprocess_nir):
+       * gather info, shader-out temporaries, global vars to local, split
+       * struct vars. */
+      NIR_PASS(_, nir, nir_lower_io,
+               nir_var_shader_in | nir_var_shader_out,
+               dxdirect_glsl_type_size,
+               nir_lower_io_lower_64bit_to_32 |
+                  nir_lower_io_use_interpolated_input_intrinsics);
+      NIR_PASS(_, nir, nir_lower_io_to_scalar,
+               nir_var_shader_in | nir_var_shader_out, NULL, NULL);
+      NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
+               nir_shader_get_entrypoint(nir), nir_var_shader_out);
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
    }
 
    if (getenv("AGX3C_DUMP_PREPROCESS")) {
