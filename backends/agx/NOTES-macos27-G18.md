@@ -5291,3 +5291,44 @@ AGX backend. The official Minecraft article notes macOS Vulkan "can be
 supported by applying a translation layer" (MoltenVK/KosmicKrisp) — dxdirect's
 direct path skips that layer entirely. (D3D12-under-Wine, M4.5, remains an
 alternative but is no longer the primary target.)
+
+## M2 shader toolchain: SPIR-V -> AGX machine code compiles on macOS (2026-12-29)
+
+The shader-authoring blocker is SOLVED toolchain-wise. Findings:
+
+**Upstream Mesa (27.0.0-devel) asahi toolchain builds and runs on macOS.**
+- Sparse+full clone of gitlab.freedesktop.org/mesa/mesa at
+  ref-repos/mesa; `meson setup -Dplatforms=macos -Dgallium-drivers=[]
+  -Dvulkan-drivers=[] -Dtools=asahi -Dllvm=enabled` (LLVM 23.1.8,
+  bison 3.8.2 + flex via brew — system bison 2.3 fails vtn_asm.y).
+- One local patch needed: src/asahi/meson.build enters genxml twice when
+  tools=asahi + IOKit found (added `and not with_tools.contains('asahi')`
+  guard to the libwrap branch).
+- Built `asahi_clc` + `libasahi_compiler.a` + `libagx2_disasm.a` (448
+  targets). VERIFIED: OpenCL C -> mesa_clc -> SPIR-V -> asahi_clc ->
+  25-word AGX1 machine code (`add_0_g13g[]`, real AGX opcodes).
+
+**BUT upstream only ENCODES AGX1 (G13/M1).** AGX2.xml upstream is
+disassembly-only (agx2_disassemble); agx_compile.c emits AGX1 encoding.
+G17/G18 (M5/M6) need the AGX2/AGX3 encoder.
+
+**The AGX3 encoder exists: aurora-silicon/mesa fork (Borealis), branch
+aurora-wip.** Public MIT Mesa fork powering the Borealis Vulkan driver
+(M1-M5 + A18 Pro). `src/aurora/compiler/` has the full AGX3 stack:
+agx3_isel/pack/compose/binder, graphics + compute program encoders,
+AGX2/AGX3b/AGX3c/AGX3d ISA XML, plus NATIVE ORACLE BINARIES for
+G17G and G18G (Apple-compiler-generated machine code:
+compiler/test/native/g18g/oracle.*.{vertex,fragment,compute}.g18g.bin).
+Their `asahi_clc` targets g13g/g13x/g15s/g15g/g16g/g17p/g17g/**g18g**
+with `agx_chip_native_agx3` / `agx_encoding_is_agx3` paths — i.e. it
+compiles SPIR-V kernels to **G18G AGX3 machine code on macOS**.
+
+**Plan (dxdirect side):**
+1. Build aurora-wip toolchain (`-Dtools=aurora`), compile kernels for g18g.
+2. Cross-check our encoder output against their G18G oracle bins
+   (disassembly-level comparison; Apple compiler = oracle).
+3. Feed authored AGX3 program blobs into the method-1 template
+   (ProgramBlob regions + USC bind words) -> authored colors/shaders.
+4. That unblocks M2.5: Vulkan ICD compiles Minecraft's SPIR-V the same
+   way (spirv_to_nir -> agx NIR lowers -> agx3 encode).
+Provenance: Mesa is MIT; aurora fork is a Mesa fork (MIT). Nothing GPL.
