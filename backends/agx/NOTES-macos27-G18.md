@@ -4626,3 +4626,44 @@ docs, or controlled GPU probes). Until then M2 has: the correct layer
 (app-level `11/09` streams + shaders), the word inventory, the group cadence,
 and the reusable word-emitting framing — but not the per-word semantics that
 turn it into an authored, renderable draw stream.
+
+## M2 reference availability + empirical render-block structure (2026-12-29)
+
+**Reference availability (evidence).** The named G17/G18 AGX VDM grammar
+sources are NOT locally usable for the macOS `11/09` command words:
+- `agx-re` (wayremote/agx-re): `.git` is BROKEN ("current branch appears to
+  be broken", no valid HEAD) — no working tree, unrecoverable locally.
+- `applegpu/ref/agx-research`: empty working tree (0 files).
+- `reference/asahi-gpu` (M1/G13G era): its command-stream decoder
+  (lib/decode.c) uses G13 opcodes — LAUNCH `02 10 00 00`, BIND_PIPELINE
+  `2E 00 00 40`, DRAW at `map[1]==0xc0 && map[2]==0x61`, RECORD `?? 00 00`,
+  SET_SHADER `4D ..`, BIND_UNIFORM `1D`. NONE of these are the macOS G18
+  `11 xx` / `09 xx` words. The command grammar is generation-specific; the
+  M1 decoder does not map to G18.
+- asahi m5 (`translate_render_command`) decodes drm_asahi UAPI -> G17p
+  RenderParameters (the firmware layer already ported into `render/`), NOT
+  the macOS kext's raw `11/09` command stream.
+
+Conclusion: the macOS G18 `11/09` render command grammar is Apple-proprietary
+and present in NO local reference. The only paths are (a) empirical RE from
+the captures, (b) re-cloning agx-re IF it covers G18/macOS (unknown, and it
+is GPL — knowledge-only), or (c) controlled GPU probes. Proceeding with (a).
+
+**Empirical render-block structure (refines the "heterogeneous" note).** The
+long render stream (0x104dcc000) is NOT purely heterogeneous: its `09 xx`
+command words repeat at a ~0x240 (576-byte) stride. Each unit carries a
+`09 15` + `0x30208004` word and a 4-word group `09 3d / 09 35 / 09 2d /
+09 25`, each followed by `0x302080 24`-style values (the low byte varies:
+04/24/1e). The `0x302080XX` fields are STRUCTURED STATE PARAMETERS, not
+region VAs (they fall in no captured region). So the render stream is a
+sequence of similar 0x240-stride command UNITS (closer to the compute batch
+model than the earlier group-diff suggested), each unit a state/draw setup.
+
+**Frontier (honest).** Per-word SEMANTICS (which `11 xx`/`09 xx` is draw vs
+vertex-fetch vs state vs attachment; how `0x302080XX` encodes state) still
+require the Apple G18 grammar or controlled GPU probes — multi-session. M2
+holds: the correct layer, the word inventory, the 0x240-stride unit
+structure, the shared compute backbone, and batch_stream's word-emitting
+framing. The decode from "structure" to "an authored, renderable draw stream"
+is the remaining RE, and it is gated on grammar knowledge no local reference
+provides.
