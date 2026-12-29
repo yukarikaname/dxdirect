@@ -5833,3 +5833,88 @@ client's method set offline).
 
 Tooling: testdata/{color,half,center}.{vert,frag} + compiled fixtures;
 render_probe --patch swaps both FS slot (0x6c0) and VS unit (0x780).
+
+## The complete macOS GPU user-client API surface, decoded offline (2026-12-30)
+
+Static RE of the extracted kernel cache (backends/agx/tools/kcache_extract.py;
+tools/kcache holds the decoded images — /tmp is volatile, re-extract with
+`python3 backends/agx/tools/kcache_extract.py extract com.apple.AGXG18G` /
+`... com.apple.iokit.IOGPUFamily`). No GPU probes; knowledge-only.
+
+### Dispatch topology
+
+- AGXG18G's `AGXDeviceUserClient::externalMethod` is a TRAMPOLINE: selector
+  0x107 gets special dispatch (setDeviceNotificationPortDispatch @
+  0x7f8ed98), everything else tail-calls through a PAC-signed function
+  pointer. `getTargetAndMethodForIndex` covers selectors 0x100..0x112
+  (19 x 0x30B entries, kAGXDeviceMethods @ 0x7f8ea08; entry = {u64 0,
+  PAC fp, u32 0, u32 3, u32 0, u64 size} — AGX's own device-info methods:
+  getDeviceInfo/getDriverInfo/getDeviceConfig/getFrameDumpInfo/
+  getVerbosityInfo/invalidateICache/getSettingsFromKMD/getDeviceUserVARange/
+  getSPTMEventCounters/createDeadlineProfile/getDeviceUMAPoolSizes/
+  destroyDeadlineProfile/performanceStateControl/registerNotificationPort/
+  consistentPerfStateControl/set_display_params_for_gpu/perfCounterSampler).
+- The REAL selector dispatch lives in IOGPUFamily:
+  `IOGPUDeviceUserClient::externalMethod` (0xad1ad0c): selectors 0..0x3b
+  (60) index a 24B IOExternalMethodDispatch table — {PAC fp, scalarIn,
+  structIn, scalarOut, structOut} — unrestricted clients use
+  sDeviceMethods @ 0x865c4a0; restricted clients (byte +0x103 bit0) use
+  @ 0x865bf00. In the unrestricted table, selectors 0x1f..0x3a all point
+  at ONE collapsing stub (privileged methods); 0x0d/0x13/0x14 are empty.
+  structureInput must be NULL for every method (checked up front).
+- `getTargetAndTrapForIndex` (0xad1adc4): 14 traps, tables @ 0x865cb90
+  (unrestricted) / 0x865ca40 (restricted); entries = PAC thunks (trap0
+  handler 0x8030bcad03d13dbc — adjacent to the sel-0x00 thunk; the
+  thunks are 8B veneers, real functions elsewhere).
+
+### Selector map (unrestricted client = what Metal/dxdirect can call)
+
+Counts from the table; names where signatures match IOGPUDevice methods
+(the family's exported symbols):
+
+| sel | in (s, st) | out (s, st) | likely identity |
+|-----|-----------|-------------|-----------------|
+| 0x00-0x06 | - | st 64/64/536/16/8/32/16 | info getters (getMemoryData/get_surface_info/get_shared_info family) |
+| 0x07 | 0, any | 0, 16 | **QUEUE_CREATE** (capture: 0x410B args struct) |
+| 0x08 | 1, - | - | scalar setter (retainResource?) |
+| 0x09 | 0, any | 0, any | **NEW_RESOURCE** (capture: 0x68B -> 0x58B) |
+| 0x0a | 1, - | - | delete_resource(uint)? |
+| 0x0b | 2, - | - | pair-scalar method |
+| 0x0c | 2, - | 1, - | get_app_gpu_role(int, role*)? |
+| 0x0e | 2, - | 0, 16 | **SHMEM / create_shmem** (capture: 0x4000, type -> VA) |
+| 0x0f | 1, - | - | destroy_shmem(uint)? |
+| 0x10 | 2, - | 0, 16 | **NOTIF_QUEUE** |
+| 0x11 | 1, - | - | notif-queue destroy? |
+| 0x12 | - | 0, 8 | get_allocated_size(u64*)? |
+| 0x15 | - | 0, 4 | 4B getter |
+| 0x16 | 1, - | - | set_resource_purgeable? |
+| 0x17 | 1, - | 0, 24 | getMemoryData-like |
+| 0x18 | 1, - | - | scalar method |
+| 0x19 | - | 0, 48 | 48B getter |
+| 0x1a | - | 0, any | copyResourceArray/get_shared_info? |
+| 0x1b | - | 1, - | scalar getter |
+| 0x1c | 2, - | - | **QUEUE_FINALIZE** |
+| 0x1d | 4, any | 1, - | submitMappingDescriptor-like (multi-scalar + struct!) |
+| 0x1e | 1, 12 | 1, - | 12B-struct method |
+| 0x1f-0x3a | - | - | PRIVILEGED (collapsed for unrestricted clients) |
+| 0x3b | - | - | no-arg method (clientClose/register_device?) |
+
+The proven capture set (0x07/0x09/0x0e/0x10/0x1c + TRAP0) is exactly this
+client's resource/queue lifecycle surface. **No selector accepts render
+commands directly** — the render path stays TRAP0 + the kext-parsed
+segment/11-09 stream grammar (the M2 wall, unchanged). sel 0x1d
+(4 scalars + struct in, scalar out) is the most command-like method and
+the first candidate to probe (with the usual one-shot/watchdog protocol)
+if the stream grammar ever stalls.
+
+### Where this leaves M2
+
+Architecture (B) (act like the Metal driver: author app-level render
+input) is confirmed as the only non-privileged path: the kext derives
+firmware descriptors internally (zero-hit scan), and the full method
+surface offers no render-command selector to unprivileged clients. The
+remaining unknowns are the segment/snap wiring (how TRAP0's envelope
+references the 11/09 stream regions) and the stream grammar itself —
+both already localized in earlier sections. Next offline step:
+disassemble IOGPUCommandQueue::parseSegmentList/processSegment (symbols
+exist) to pin the segment format the TRAP0 snap carries.
