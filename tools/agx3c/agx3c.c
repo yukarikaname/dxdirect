@@ -17,6 +17,8 @@
  *   --target <g13g|g13x|g15s|g15g|g16g|g17p|g17g|g18g>  default g18g
  *   --stage  <compute|vertex|fragment|tesc|tese|geom|mesh|task>
  *   --env    <opencl|vulkan>   SPIR-V environment; default vulkan
+ *   --fs-epilog          fragment: link the colour epilog part into the
+ *                        output (monolithic program, G18G v1)
  *   -o       <out.bin>         raw machine code (default stdout is skipped)
  *   --meta   <out.json>        metadata sidecar
  *
@@ -30,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aurora/compiler/agx3_pixel_core.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_chip.h"
@@ -51,31 +54,74 @@ dxdirect_glsl_type_size(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
-/* Minimal mirror of the fork's struct agx_fs_epilog_link_info
- * (src/aurora/lib/agx_linker.h; 8 bytes packed). Duplicated here to avoid
- * pulling agx_linker.h's heavy include closure (agx_bo/tilebuffer/pack)
- * into the shim; the static_assert pins the layout against divergence. */
-struct agx_fs_epilog_link_info {
-   uint8_t rt_spill_base;
-   uint8_t size_32;
-   uint8_t loc_written;
-   unsigned sample_shading : 1;
-   unsigned broadcast_rt0 : 1;
-   unsigned loc0_w_1 : 1;
-   unsigned write_z : 1;
-   unsigned write_s : 1;
-   unsigned already_ran_zs : 1;
-   bool sample_mask_after_force_early : 1;
-   unsigned packed_colour : 1;
-   uint32_t colour_comps;
-};
-_Static_assert(sizeof(struct agx_fs_epilog_link_info) == 8, "packed");
+/* The fork's real fragment-epilog structs and declarations
+ * (src/aurora/lib/agx_linker.h). agx3c links the fork's
+ * agx_nir_prolog_epilog.c TU, which defines agx_nir_fs_epilog() and
+ * agx_nir_lower_fs_output_to_epilog_for_device(); the header's include
+ * closure (agx_bo/tilebuffer/pack, genxml agx_pack.h, util/blend.h)
+ * resolves through build.sh's -I set. libasahi_lib's device backends
+ * still need Linux DRM headers, so agx3c takes declarations from here
+ * but never links agx_linker.c itself. */
+#include "aurora/lib/agx_linker.h"
 
 /* Provided by the fork's agx_nir_prolog_epilog.c TU (linked via build.sh;
- * libasahi_lib itself needs Linux DRM headers for its device backends). */
+ * not declared by agx_linker.h). */
 bool agx_nir_lower_fs_output_to_epilog_for_device(
    nir_shader *s, enum agx_chip chip,
    struct agx_fs_epilog_link_info *out);
+
+/* Verbatim copy of the fork's agx_fs_epilog_apply_device_policy
+ * (src/aurora/lib/agx_linker.c:45, aurora-wip MIT, 2026). agx3c cannot
+ * link agx_linker.c (its agx_fast_link drags in the whole Gallium
+ * device/BO backend), but the epilog must compile under the exact device
+ * policy or its wait/format fields diverge from the driver's. Pure key
+ * manipulation; every helper is a static inline in agx_chip.h. */
+static void
+agx3c_fs_epilog_apply_device_policy(enum agx_chip chip,
+                                    struct agx_fs_epilog_key *key)
+{
+   if (!key)
+      return;
+
+   const bool g17p = agx_chip_native_agx3(chip);
+   /* G18 coverage also dirties color during depth-only or fully masked draws.
+    * Preserve the previous tile value while executing the other side effects.
+    */
+   key->preserve_zero_mask = g17p || agx_chip_hal300_path(chip);
+   /* A tile load returns one value however many samples its mask names, so a
+    * preserving load/store pair for the whole pixel gives every covered sample
+    * the colour of one. Go sample by sample wherever a colour is preserved,
+    * unless one covered sample of one target is enough
+    * (agx_nir_lower_tilebuffer.c). */
+   key->sample_loop_mrt = key->preserve_zero_mask && key->nr_samples > 1;
+   /* G18G: both AGX3 tile interfaces move packed bytes. The RGB transfer
+    * function belongs around blending; alpha remains linear. R11G11B10 is
+    * explicitly packed into one raw tile word, and the end-of-tile PBE stores
+    * that word in the format's own class (agx_rt0_pbe_format()). */
+   key->lower_srgb = agx_chip_is_agx3d(chip);
+   key->lower_r11g11b10 = agx_chip_is_agx3d(chip);
+   key->ms_whole_sample = agx_chip_is_agx3d(chip);
+   key->native_epilog = agx_chip_is_agx3d(chip);
+   if (agx_chip_is_agx3d(chip) &&
+       (key->nr_samples == 1 || key->nr_samples == 2 || key->nr_samples == 4)) {
+      /* Match the render-pass layout when the caller leaves tile budgets unset.
+       * Native G18's 48-byte MS samples retain 32x32 at 2x and 32x16 at 4x:
+       * 96 KiB and 2048 raster samples. Single-sample MRT defaults to 32 KiB
+       * and 1024 samples, while Gallium's 2-8 RGBA32 MRT layout supplies
+       * 128 KiB and must not be overwritten. */
+      if (!key->max_bytes_per_tile)
+         key->max_bytes_per_tile = key->nr_samples == 1 ? 32768 : 98304;
+      if (!key->max_samples_per_tile)
+         key->max_samples_per_tile = key->nr_samples == 1 ? 1024 : 2048;
+   }
+   key->m5_coverage = agx_chip_g17_m5(chip);
+   key->g17p_tile_formats = g17p || agx_chip_g17_m5(chip);
+   /* Without a constant program the source products are computed per pixel;
+    * writing the destination term first keeps them off the dependency chain
+    * of the tile load (agx3_hoist_pixel_independent()). */
+   key->blend_dst_first =
+      agx_chip_native_agx3(chip) && !agx_chip_native_preamble(chip);
+}
 
 /* libpoly software-tessellation/VS entry points referenced by the fork's
  * prolog/epilog TU. agx3c v1 models flat/passthrough graphics only; these
@@ -441,9 +487,15 @@ main(int argc, char **argv)
    const char *entry = "main";
    const char *outfile = NULL, *metafile = NULL;
    const char *infile = NULL;
+   bool fs_epilog = false;
+   bool no_promote = false;
 
    for (int i = 1; i < argc; i++) {
-      if (!strcmp(argv[i], "--target") && i + 1 < argc)
+      if (!strcmp(argv[i], "--fs-epilog"))
+         fs_epilog = true;
+      else if (!strcmp(argv[i], "--no-promote"))
+         no_promote = true;
+      else if (!strcmp(argv[i], "--target") && i + 1 < argc)
          target = argv[++i];
       else if (!strcmp(argv[i], "--stage") && i + 1 < argc)
          stage_s = argv[++i];
@@ -626,9 +678,17 @@ main(int argc, char **argv)
    /* Graphics stages: the upstream asahi Vulkan driver's hk_lower_nir I/O
     * sequence — shader-out temporaries, derefs -> load_input/store_output
     * via nir_lower_io, scalarize, then the AGX interpolation/varying
-    * lowering (coefficient registers). The fork's full graphics stack
-    * (ZS/epilog/sample-mask/position) is not ported yet; v1 targets
-    * flat/passthrough varyings. */
+    * lowering (coefficient registers). The fork's colour epilog is linked
+    * post-compile with --fs-epilog (G18G v1); ZS/sample-mask/position are
+    * not ported yet; v1 targets flat/passthrough varyings. */
+   /* Fragment-epilog plumbing: the lowering below records where the main
+    * part writes its colour exports; with --fs-epilog the epilog part is
+    * built from that record after the main compiles and the two are linked
+    * into one monolithic program (the shape Apple's captured shaders have). */
+   struct agx_fs_epilog_link_info fs_epilog_link;
+   memset(&fs_epilog_link, 0, sizeof(fs_epilog_link));
+   bool fs_epilog_ready = false;
+
    if (stage != MESA_SHADER_COMPUTE) {
       /* Driver-level I/O lowering first (upstream hk_lower_nir order):
        * derefs -> load_input/store_output, scalarize, AGX interpolation.
@@ -660,15 +720,14 @@ main(int argc, char **argv)
           * lowering (store_output has no AGX emitter case; the epilog part
           * writes the tilebuffer colour registers). v1: no ZS/sample-mask
           * epilog. */
-         struct agx_fs_epilog_link_info epilog_key;
-         memset(&epilog_key, 0, sizeof(epilog_key));
          bool epi = agx_nir_lower_fs_output_to_epilog_for_device(
-            nir, target_chip(target), &epilog_key);
+            nir, target_chip(target), &fs_epilog_link);
+         fs_epilog_ready = epi;
          if (getenv("AGX3C_DUMP_INTRINSICS"))
             fprintf(stderr,
                     "agx3c: fs epilog lowering=%d loc_written=%#x "
                     "size_32=%#x\n",
-                    epi, epilog_key.loc_written, epilog_key.size_32);
+                    epi, fs_epilog_link.loc_written, fs_epilog_link.size_32);
       }
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       /* Shader-out temporaries: the FS epilog flow needs them; the VS path
@@ -722,8 +781,14 @@ main(int argc, char **argv)
    }
 
    struct agx_shader_key key = {
-      .promote_constants = true,
-      .promote_textures = true,
+      /* --no-promote: inline literals as ldimm instructions instead of
+       * promoting them to uniform slots. The capture-injection tests need
+       * this: the tri_m6.cap render state supplies uniforms for the
+       * captured shaders' layout, so promoted reads land on slots the
+       * capture never wrote (reads back as zero). The ICD path controls
+       * its own uniform memory and keeps promotion on. */
+      .promote_constants = !no_promote,
+      .promote_textures = !no_promote,
       /* dxdirect descriptor table: 256 preamble halfwords = 64 u64 GPU-VA
        * slots at halfword offsets slot*4 (see lower_descriptor_cb). */
       .reserved_preamble = 256,
@@ -731,6 +796,14 @@ main(int argc, char **argv)
       .has_scratch = target_is_agx3(target),
    };
    agx_device_key_set_target(&key.dev, target_chip(target));
+   /* --fs-epilog: the main part must fall through into the linked epilog,
+    * so suppress its terminal stop -- the driver compiles split fragment
+    * mains the same way (hk_shader.c: .no_stop = stage == FRAGMENT).
+    * Without this the main's `end` halts the program before the epilog's
+    * pixel-entry gate, and a pixel program that exits without ever opening
+    * a tile transaction leaves the resolve unwritten. */
+   if (stage == MESA_SHADER_FRAGMENT && fs_epilog && fs_epilog_ready)
+      key.no_stop = true;
 
    struct agx_shader_part part;
    memset(&part, 0, sizeof(part));
@@ -741,17 +814,195 @@ main(int argc, char **argv)
       return 1;
    }
 
+   /* --fs-epilog (fragment, G18G): build the colour epilog from the
+    * lowering's link record, compile it as a secondary no-preamble part,
+    * and link main+epilog into one monolithic program -- the shape Apple's
+    * captured fragment shaders have (main reads/packs, epilog stores the
+    * tilebuffer). Recipe from the fork's test-agx3b-srgb-epilog.c plus the
+    * split-link byte accounting of agx_fast_link (src/aurora/lib/
+    * agx_linker.c), reduced to the simple case: no prolog, one sample, no
+    * sample loop, colour store only. */
+   const uint8_t *out_bytes = part.binary;
+   uint32_t out_size = part.info.binary_size;
+   uint32_t out_epi_size = 0;
+   uint8_t *linked = NULL;
+
+   if (stage == MESA_SHADER_FRAGMENT && fs_epilog) {
+      if (!fs_epilog_ready) {
+         fprintf(stderr,
+                 "agx3c: --fs-epilog: FS output epilog lowering did not run\n");
+         return 1;
+      }
+      if (target_chip(target) != AGX_CHIP_G18G) {
+         fprintf(stderr,
+                 "agx3c: --fs-epilog v1 supports G18G only (target %s)\n",
+                 target);
+         return 1;
+      }
+      if (fs_epilog_link.write_z || fs_epilog_link.write_s ||
+          fs_epilog_link.sample_shading) {
+         fprintf(stderr,
+                 "agx3c: --fs-epilog v1: ZS/sample-shading outputs are not "
+                 "supported\n");
+         return 1;
+      }
+
+      /* Epilog key: one BGRA8 UNORM target, remapped API location 0 ->
+       * attachment 0, no blending (add ONE/ZERO both terms), matching the
+       * tri_m6.cap output view's format. The device policy copy fills the
+       * G18G tile-format/native-epilog fields exactly as the driver would. */
+      struct agx_fs_epilog_key ekey = {0};
+      ekey.link = fs_epilog_link;
+      ekey.nr_samples = 1;
+      memset(ekey.remap, -1, sizeof(ekey.remap));
+      ekey.remap[0] = 0;
+      ekey.rt_formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      ekey.blend.rt[0].colormask = 0xf;
+      ekey.blend.rt[0].mode = agx_pack_blend_standard(
+         PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+         PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+      ekey.main_pixel_held = part.info.agx3_pixel_held;
+      agx3c_fs_epilog_apply_device_policy(target_chip(target), &ekey);
+
+      nir_builder eb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "dxdirect fs epilog");
+      agx_nir_fs_epilog(&eb, &ekey);
+      agx_preprocess_nir_g18g(eb.shader);
+
+      struct agx_shader_key ebackend = key;
+      ebackend.secondary = true;
+      ebackend.no_preamble = true;
+      /* The epilog is the linked program's last part: it keeps its terminal
+       * stop even when the main was compiled no_stop. */
+      ebackend.no_stop = false;
+      ebackend.fs.main_pixel_held = part.info.agx3_pixel_held;
+      struct agx_shader_part epart;
+      memset(&epart, 0, sizeof(epart));
+      if (!agx_compile_shader_nir(eb.shader, &ebackend, &epart) ||
+          !epart.info.binary_size) {
+         fprintf(stderr, "agx3c: epilog compile failed\n");
+         free(part.binary);
+         return 1;
+      }
+
+      const struct agx_shader_part *mp = &part;
+      const struct agx_shader_part *ep = &epart;
+      const uint8_t *m_code = mp->binary + mp->info.main_offset;
+      const uint8_t *e_code = ep->binary + ep->info.main_offset;
+      const size_t m_sz = mp->info.main_size;
+      const size_t e_sz = ep->info.main_size;
+      const struct agx3_colour_link_info *mlink = &mp->info.agx3_colour_link;
+      const struct agx3_colour_link_info *elin = &ep->info.agx3_colour_link;
+
+      if (elin->interlock_class1_from_main) {
+         fprintf(stderr,
+                 "agx3c: --fs-epilog v1: interlock class-1 epilog is not "
+                 "supported\n");
+         free(part.binary);
+         free(epart.binary);
+         return 1;
+      }
+
+      /* Entry-gate accounting, as agx_fast_link does for this shape: the
+       * first part emitting a native pixel-entry gate (pixwait512) keeps
+       * it; a later gate is replaced by NOPs in place (size-preserving, so
+       * relative branches stay valid) or dropped when provably unspanned. */
+      bool e_drop = false, e_nop = false;
+      if (mlink->entry_emitted && elin->entry_emitted) {
+         e_drop = elin->entry_offset == 0 || elin->entry_unspanned;
+         e_nop = !e_drop;
+      }
+      static const uint8_t g18_gate[AGX3_PIXEL_MAX_LENGTH] = {
+         0x07, 0x30, 0x00, 0x05, 0x00, 0x00};
+      bool gate_ok = true;
+      if (mlink->entry_emitted)
+         gate_ok &= mlink->entry_offset % 2 == 0 &&
+                    mlink->entry_offset <= m_sz &&
+                    m_sz - mlink->entry_offset >= AGX3_PIXEL_MAX_LENGTH &&
+                    !memcmp(m_code + mlink->entry_offset, g18_gate,
+                            AGX3_PIXEL_MAX_LENGTH);
+      if (elin->entry_emitted)
+         gate_ok &= elin->entry_offset % 2 == 0 &&
+                    elin->entry_offset <= e_sz &&
+                    e_sz - elin->entry_offset >= AGX3_PIXEL_MAX_LENGTH &&
+                    !memcmp(e_code + elin->entry_offset, g18_gate,
+                            AGX3_PIXEL_MAX_LENGTH);
+      if (!gate_ok) {
+         fprintf(stderr, "agx3c: --fs-epilog: part entry mismatch\n");
+         free(part.binary);
+         free(epart.binary);
+         return 1;
+      }
+
+      const size_t linked_size =
+         m_sz + e_sz - (e_drop ? AGX3_PIXEL_MAX_LENGTH : 0);
+      linked = malloc(linked_size);
+      if (!linked) {
+         fprintf(stderr, "agx3c: out of memory\n");
+         free(part.binary);
+         free(epart.binary);
+         return 1;
+      }
+      memcpy(linked, m_code, m_sz);
+      const size_t e_off = m_sz;
+      if (e_drop) {
+         memcpy(linked + e_off, e_code, elin->entry_offset);
+         memcpy(linked + e_off + elin->entry_offset,
+                e_code + elin->entry_offset + AGX3_PIXEL_MAX_LENGTH,
+                e_sz - elin->entry_offset - AGX3_PIXEL_MAX_LENGTH);
+      } else {
+         memcpy(linked + e_off, e_code, e_sz);
+         if (e_nop) {
+            uint8_t *gate = linked + e_off + elin->entry_offset;
+            for (unsigned h = 0; h < AGX3_PIXEL_MAX_LENGTH; h += 2) {
+               gate[h] = 0x08;
+               gate[h + 1] = 0x00;
+            }
+         }
+      }
+      /* Relocate each part's compiler-proven fltnorm start marker to its
+       * linked offset (same calls as agx_fast_link). G18G keeps the
+       * epilog's own waits, so no wait rewriting is needed here. */
+      if (!agx3_fltnorm_relocate_start(linked, m_sz,
+                                       mp->info.agx3_fltnorm_start, 0) ||
+          !agx3_fltnorm_relocate_start(linked + e_off, e_sz,
+                                       ep->info.agx3_fltnorm_start, e_off)) {
+         fprintf(stderr, "agx3c: fltnorm start relocation failed\n");
+         free(linked);
+         linked = NULL;
+         free(part.binary);
+         free(epart.binary);
+         return 1;
+      }
+      out_bytes = linked;
+      out_size = (uint32_t)linked_size;
+      out_epi_size = (uint32_t)e_sz;
+      fprintf(stderr,
+              "agx3c: fs epilog linked: main %zu + epilog %zu -> %zu bytes "
+              "(epilog gate %s)\n",
+              m_sz, e_sz, linked_size,
+              e_drop ? "dropped" : (e_nop ? "nopped" : "kept"));
+      free(epart.binary);
+   } else if (stage == MESA_SHADER_FRAGMENT && fs_epilog_ready &&
+              getenv("AGX3C_DUMP_INTRINSICS")) {
+      fprintf(stderr,
+              "agx3c: fs epilog lowering available; pass --fs-epilog to "
+              "link the epilog part\n");
+   }
+
    if (outfile) {
       FILE *of = fopen(outfile, "wb");
       if (!of) {
          fprintf(stderr, "agx3c: cannot write %s: %s\n", outfile,
                  strerror(errno));
+         free(part.binary);
+         free(linked);
          return 1;
       }
-      fwrite(part.binary, 1, part.info.binary_size, of);
+      fwrite(out_bytes, 1, out_size, of);
       fclose(of);
       fprintf(stderr, "agx3c: %s -> %s (%u bytes, target %s)\n", infile,
-              outfile, part.info.binary_size, target);
+              outfile, out_size, target);
    }
 
    if (metafile) {
@@ -773,20 +1024,23 @@ main(int argc, char **argv)
                  "  \"has_preamble\": %s,\n"
                  "  \"preamble_offset\": %u,\n"
                  "  \"main_offset\": %u,\n"
-                 "  \"reads_tib\": %s\n"
+                 "  \"reads_tib\": %s,\n"
+                 "  \"fs_epilog_size\": %u\n"
                  "}\n",
-                 infile, target, stage_s, env_s, part.info.binary_size,
+                 infile, target, stage_s, env_s, out_size,
                  part.info.push_count, part.info.local_size,
                  part.info.imageblock_stride, part.info.scratch_size,
                  part.info.preamble_scratch_size, part.info.main_size,
                  part.info.has_preamble ? "true" : "false",
                  part.info.preamble_offset, part.info.main_offset,
-                 part.info.reads_tib ? "true" : "false");
+                 part.info.reads_tib ? "true" : "false",
+                 out_epi_size);
          fclose(mf);
          fprintf(stderr, "agx3c: metadata -> %s\n", metafile);
       }
    }
 
    free(part.binary);
+   free(linked);
    return 0;
 }

@@ -5688,3 +5688,94 @@ the tri_m6.cap shader-library region (0x104d0c000) before render:
 Tooling landed: `crates/dxd-agx/examples/render_probe.rs`
 (--patch OFF=HEXBYTES[,...] against the library region; renders and
 prints the 8x8 view). Fixtures: tools/agx3c/testdata/{swap,fcoord}.*.
+
+## AUTHORED FRAGMENT SHADER PAINTS THE GPU RENDER PATH (2026-12-30)
+
+The full chain now executes end-to-end on the M6: GLSL --glslang--> SPIR-V
+--agx3c--> NIR --fork compiler--> main+epilog AGX3d --> byte-link -->
+tri_m6.cap library slot 0x6c0 --> GPU render --> BGRA8 view.
+
+GPU proofs (render_probe, one-shot, 70s watchdog, no wedge):
+
+| injected FS (SPIR-V source) | output 8x8 view |
+|---|---|
+| const.frag: vec4(0,1,0,1) | **GREEN 64/64 (00ff00ff)** - exact authored colour |
+| fcoord.frag: vec4(x,y,x,y) | spatial pattern: (0,0)=0, row0=ff00ff00, col0=00ff00ff, interior=ffffffff - hardware gl_FragCoord (0-based integer coords) flows through the authored FS |
+| capture FS bytes re-injected | red 64/64 (control, still passing) |
+
+### agx3c --fs-epilog (the epilog assembly, path (a))
+
+Recipe from the fork's test-agx3b-srgb-epilog.c + agx_fast_link's split
+path reduced to the simple case (no prolog, 1 sample, colour only):
+1. agx_nir_lower_fs_output_to_epilog_for_device fills the link record
+   (loc_written/size_32/colour_comps) - already ran in v1.
+2. struct agx_fs_epilog_key: link=record, nr_samples=1, remap[0]=0,
+   rt_formats[0]=R8G8B8A8_UNORM, blend add ONE/ZERO (no blending),
+   main_pixel_held from the compiled main, then the device policy
+   (verbatim copy of agx_fs_epilog_apply_device_policy - agx_linker.c
+   cannot be linked, its agx_fast_link drags in the Gallium backend).
+3. agx_nir_fs_epilog(&b, &key) builds the epilog NIR (defined in
+   agx_nir_prolog_epilog.c - already linked), agx_preprocess_nir_g18g,
+   compile with {secondary=true, no_preamble=true, no_stop=false} under
+   the same G17G-key/emit_agx3d target as main.
+4. Byte link: first part emitting the native pixel-entry gate
+   (pixwait512 = 07 30 00 05 00 00) keeps it; a later gate is NOPed
+   (08 00 x3, size-preserving) or dropped when unspanned; copy main then
+   epilog slices; agx3_fltnorm_relocate_start per part. G18G keeps the
+   epilog's own waits (no wait rewriting).
+
+Structural isomorphism with the Apple oracle: our epilog's lstcol
+(270105082101ad020000615c0000), pixrel (671000040000) and end (0804)
+words are BYTE-IDENTICAL to the captured 58B FS's tail, and the captured
+"FS" is essentially epilog-shaped (fltnorm x2 + pixwait x2 + store).
+
+### Root cause of the earlier "authored FS paints nothing" / all-zero views
+
+Two stacked bugs, both now fixed:
+1. **main kept its terminal `end`**: the linked program halted at main's
+   `08 04` before reaching the epilog. The driver compiles split fragment
+   mains with no_stop=true (hk_shader.c:21336); agx3c now does the same
+   when --fs-epilog links (epilog keeps no_stop=false - it is the last
+   part and carries the program's terminal end).
+2. **a pixel program that exits without opening a tile transaction poisons
+   the resolve**: injecting just `08 04` (2 bytes) at the FS slot zeroes
+   the whole 8x8 view - not the clear colour 000000ff. The tile never
+   resolves (no pixwait-512 entry gate ever ran), so the output heap is
+   read back in its allocation-time zero state. This retroactively
+   explains every "swap in authored FS -> red gone, nothing painted"
+   observation: the swapped program never opened a transaction.
+
+Also: --no-promote (promote_constants/textures=false) is required for
+capture injection - the capture render state supplies uniforms for the
+CAPTURED shaders' layout, so promoted constant reads land on slots the
+capture never wrote (read back as zero). The ICD path controls its own
+uniform memory and keeps promotion on.
+
+### Shader-library region structure (tri_m6.cap, 0x104d0c000, 47170B)
+
+- Region starts with dword 0x640 (1600) at +0x00, then zeros.
+- VS containers (5 in 0..0x3000 + 0xb700): `a3 00 01 00 | 10 00 00 00 |
+  30 00` header, then `08 04` + NOP sled to +0x40, where the live code
+  starts: 6B unit prefix (`21 01 5d 00 00 00`), **declaration at code+6**
+  (`29 01 00 01 2c 08 80 50 01 00 00 0f 00 00 68 00` - same
+  declaration-at-+6 layout as the compute add kernel), then instructions
+  (lddev/copy/clr/ldimm/uvsw x4/end). The declaration matches the
+  compute-kernel lesson: the host parses it from the program bytes.
+- FS slot 0x6c0: raw code, NO unit prefix, NO declaration (58B);
+  preceded by `08 04`+NOP sled (0x680..0x6bf), `c0 00 00 00`+zeros
+  (0x640..0x67f), `00 01 00 00`+zeros (0x6fb..0x73f). Slot gap to the
+  VS container = 128B (0x6c0..0x73f): fits FS programs up to 128B.
+- The FS executes from the slot the render stream's bind word
+  (stream+0x78c = 0x6c0) names; modifying those bytes changes execution
+  (proven by the 2-byte end-only injection).
+
+### Still open
+
+- color.frag (varying passthrough vec4) = 184B linked, does not fit the
+  128B slot; testing the VS->FS varying ABI against the capture needs a
+  free region + repointing the bind word (render_probe --patch by region
+  address). The ICD path compiles its own VS+FS together, so the ABI is
+  compiler-consistent there; this capture test is optional.
+- gl_FragCoord on this path reads as 0-based integer pixel coords (no
+  half-texel offset observed); re-verify on the ICD path with a real
+  viewport state.
