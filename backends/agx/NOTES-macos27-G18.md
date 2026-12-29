@@ -5332,3 +5332,66 @@ compiles SPIR-V kernels to **G18G AGX3 machine code on macOS**.
 4. That unblocks M2.5: Vulkan ICD compiles Minecraft's SPIR-V the same
    way (spirv_to_nir -> agx NIR lowers -> agx3 encode).
 Provenance: Mesa is MIT; aurora fork is a Mesa fork (MIT). Nothing GPL.
+
+## M2 shader toolchain LANDED: SPIR-V -> G18G AGX3d machine code on macOS (2026-12-29)
+
+The shader-authoring blocker is broken end to end. Chain now works and is
+decode-verified on this M6/G18G host:
+
+```
+OpenCL C / (later: SPIR-V from Vulkan)
+  -> mesa_clc            (SPIR-V out)
+  -> asahi_clc           (aurora-wip fork build)
+  -> agx3 encode         (AGX3d for G18G)
+  -> decode-verified AGX3d machine code
+```
+
+**What was built** (ref-repos/mesa, branch aurora-wip from the public MIT
+aurora-silicon/mesa fork; LLVM 23.1.8, brew bison 3.8.2/flex, mako via uv
+venv; `-Dplatforms=macos -Dtools=aurora`):
+- `src/aurora/clc/asahi_clc` + `libasahi_compiler.a` + `libagx3_compose.a`
+  (647 targets) + `libagx3d_disasm.a` / `libagx3c_disasm.a` (ISA tables
+  generated from AGX3d.xml / AGX3c.xml).
+- Upstream Mesa (27.0.0-devel) asahi toolchain also builds+runs on macOS
+  but only ENCODES AGX1 (G13); its AGX2.xml is disassembly-only.
+
+**asahi_clc target support**: g13g/g13x (AGX1), g15s/g15g/g16g/g17p (AGX2),
+g17g (AGX3c), **g18g (AGX3d)**. One local patch: `target_supports_program`
+whitelists internal libagx kernels only; added a `user_*` pass-through so
+user kernels compile for every target (dxdirect local patch, not upstream).
+
+**Verification (all offline, CPU-only, no GPU submits):**
+1. Their own corpus harness `test-agx3-native-corpus` PASSES on macOS:
+   136 G18G texts (5980 instrs, agx3d) + 136 G17G texts (5943 instrs,
+   agx3c) — Apple-compiler witness binaries from
+   compiler/test/native/g18g (sha256-matched against manifest.json; the
+   G18G oracle texts are device-witnessed against M6 captures).
+2. Our compiler's output for a float-add kernel (`user_add`, workgroup 64)
+   compiles for all 8 targets with per-ISA-distinct encodings; the g18g
+   text (29 words) decodes under agx3d: program body [0x20,0x72) =
+   15 instructions, 0 unknown opcodes, ends in `end` — contains
+   rld/lddev/f32add/stdev exactly as an add kernel should. Header = first
+   8 words (program metadata), trailing 2 bytes padding after `end`.
+
+**Apple oracle also available offline on this machine**: the Metal
+toolchain cryptex ships `metal-nt` + `applegpu-nt` (AIR-NT 32023.928,
+`-archs` includes applegpu_g18g/g17g/g17p/g16g/g15*/g14*/g13p/g11p/g9g).
+The fork's build-reference.py recipe (metal -> metallib ->
+`metal-nt -arch applegpu_g18g -platform_version macos 27.0 27.0 -N
+pipeline.mtlp-json ... -save-temps -o out.gpubin`, then extract
+`__TEXT,__text`; constant_program at 0, `_agc.main` at 0x40) reproduces
+Apple G18G machine code offline — a second, Apple-side oracle for our
+encoder (their corpus used toolchain 27.2.47.0; ours is 27.3.47.0, and
+128/136 of their texts are toolchain-stable).
+
+**What this unlocks (next steps)**:
+1. dxdirect shader-compile shim: link `libasahi_compiler.a` (+ NIR/SPIR-V
+   libs) behind a small C ABI (`dxd_agx3_compile_spirv`), called from the
+   Rust ICD — Minecraft's SPIR-V goes through the same path.
+2. Authored program blobs: replace the captured ProgramBlob regions in the
+   method-1 template with authored AGX3d code (+ USC bind words) to change
+   colors/shaders, validated against the oracle corpus.
+3. Graphics stages: the fork's vulkan driver (hk_shader.c) shows the full
+   SPIR-V->NIR->agx3 graphics pipeline (lowering passes + graphics program
+   encoder agx3_graphics_program.c); compute is proven, graphics encoding
+   is the remaining compiler-side work.
