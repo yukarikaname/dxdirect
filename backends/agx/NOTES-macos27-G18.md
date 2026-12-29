@@ -4483,3 +4483,52 @@ A) — a GPU experiment. Until one is resolved, the `render/` encoder +
 pass to actual G18G pixels is blocked on this interface question.
 
 This is recorded so M2 does not build the GPU path on the wrong layer.
+
+## M2 region characterization: the capture holds the APP-LEVEL render interface (2026-12-29)
+
+Characterizing the 29 captured regions of `refs/tri_m6.cap` (size / nonzero
+extent / entropy / float-fraction) locates what the Metal driver actually
+supplies — the app-level render interface the kext translates:
+
+- **Shader code** (high entropy ~4.9, dense): `0x10f8a0000` (0x6c000, ext
+  432258) and `0x104d0c000` (0x10000, ext 47170) — compiled G18G machine
+  code (vertex/fragment), the same family the binary-archive extraction
+  (g18g_compile.m/g18g_extract.py) produces.
+- **Draw/command streams** (`0x11 05`-headed, the SAME command-word grammar
+  family as the compute CDM batches): `0x104dc4000` (ext 138 — one draw
+  block) and `0x104dcc000` (ext 1998). Headers `11 05 a0 ..` / `11 05 .. ..`
+  mirror the compute `11 05` block header, render-specific parameter bytes.
+- **Output**: `0x104d30290` (kind=3, 4 B = `00 00 ff ff`, the red center
+  pixel the render must produce).
+- The rest are zero/low-extent (render-target scratch, tiler metadata,
+  state buffers).
+
+**Conclusion.** The macOS G18G render path is architecture (B): the app
+supplies SHADER CODE + DRAW COMMAND STREAMS (app-level), and the kext
+translates them into the internal firmware TA/fragment records (which is why
+those records are absent from user memory — the prior diagnostic). The
+`render/` encoder (firmware descriptors, asahi-Linux-KMD layer) is
+architecture (A) tooling and is NOT what the macOS kext consumes from the
+app.
+
+**Redirect for M2.** To render an authored pass on G18G, dxdirect must author
+the APP-LEVEL interface, not firmware descriptors:
+  1. shader code — the g18g_compile.m/g18g_extract.py pipeline already
+     produces extractable, format-compatible G18G machine code (NOTES
+     "FORMAT MATCH PROVEN"); place it in the shader region.
+  2. draw command streams — the `11 05` grammar. This CONNECTS to the
+     compute batch_stream authoring (template + per-dispatch parameter): the
+     render draw blocks are the same command-word family with render
+     parameters. Decoding the render draw-block grammar (the `11 05` stream
+     at 0x104dcc000) is the next concrete RE step.
+  3. output/attachment buffer at the expected VA.
+
+The `render/` + `author.rs` + `resource.rs` offline foundation still has
+value for architecture (A) IF TRAP0 ever accepts firmware descriptors, but
+the macOS path that M1 proves (replay of app-level setup) is (B) — so M2's
+GPU render work should target the app-level draw-command + shader interface,
+leveraging batch_stream's `11 05` authoring and the g18g shader extraction.
+
+Next M2 step: decode the render draw-block grammar from the `0x104dcc000`
+stream (the `11 05` render command words), the render analogue of the
+compute 192B block decode already banked.
