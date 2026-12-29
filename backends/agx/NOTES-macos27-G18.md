@@ -5596,3 +5596,49 @@ the render stream need consistent updates) is now a concrete, bounded
 RE task: the program slot, its container, and its decode are all
 located. VS slot: among the other five containers (main text at
 container+0x40 by convention; not yet individually decoded).
+
+## FS injection GPU experiment: mechanism PROVEN, colour pending epilog assembly (2026-12-29)
+
+One-shot GPU runs (60s watchdog, no wedge) on the M6, replacing the
+captured triangle FS program at shader-library region 0x104d0c000
++0x6c0 (58B) via the render_session memory-event patch:
+
+| injected program | output 8x8 view | verdict |
+|---|---|---|
+| captured 58B FS, byte-identical re-injection | **red 64/64** (0000ffff) | sanity: slot/patch/pipeline mechanism EXACT |
+| agx3c swap-channel FS (126B, main_offset=0) | all zero (00000000) | replacement takes effect; no colour painted |
+| agx3c gl_FragCoord FS (42B, main_offset=0) | all zero | same |
+
+**Conclusions:**
+1. The 0x6c0 slot IS the live fragment program; memory-event patching
+   replaces it exactly (identical-bytes run reproduces red 64/64).
+2. Authored AGX3d programs are accepted by the kext/pipeline (the
+   captured red is gone - no fallback, no hang), but paint no colour.
+3. Root cause (instruction-structure comparison): Apple's captured FS
+   is MONOLITHIC - `f32interp, f32interp, pixwait(07 30), pixwait
+   (67 40), lstcol(27 01 05 08 21 01 ad), pixrel(61 5c), pixrel(67 10),
+   end`. The agx3c FS outputs lack the pixwait/lstcol/pixrel colour-write
+   sequence: the fork compiles FS as **main + EPILOG parts** (the epilog
+   carries the tilebuffer colour-write synchronization/export; the fork's
+   pipeline links them - agx_fast_link / hk pipeline), and agx3c emits
+   the main part only. (The green-constant FS additionally carries a
+   128-byte static TPS frame at main_offset=128 - constants need the
+   frame the kernel loads at dispatch.)
+
+**Two paths to authored-FS-on-GPU (both viable, next increment):**
+a. **Epilog assembly**: compile the epilog part (agx_nir_prolog_epilog
+   generates it) and link main+epilog into one monolithic program like
+   Apple's, or use agx3_g18g_graphics_program_generate (canonical GPU1
+   -> agx3d re-encode) with the capture's uniform ranges.
+b. **Opcode surgery on the captured VS** (the PROVEN batch-capture
+   class): the triangle's red comes from the VS's colour constant
+   (1,0,0,1) written to the UVS; locate the VS container among the
+   region's six a3000100 units, find the constant bytes (00 00 80 3f =
+   1.0f R), patch to green (0,1,0,1) - changes the rendered colour with
+   Apple's programs untouched. This is the fadd->fmul trick on the
+   render path.
+
+Test `method2_authored_fs_renders_on_gpu` (ignored, GPU): asserts the
+PROVEN part (captured red gone after injection) and soft-reports the
+pending part (authored FS paints). Fixtures: tools/agx3c/testdata/
+{swap,fcoord}.{frag,spv} + *_agx3d.bin (agx3c outputs).
