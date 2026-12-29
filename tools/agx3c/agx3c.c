@@ -85,6 +85,246 @@ parse_stage(const char *s)
    exit(2);
 }
 
+/* dxdirect descriptor ABI v1: each Vulkan descriptor becomes an 8-byte GPU
+ * VA in a push-constant "descriptor table" at offset = binding * 8 (set 0
+ * assumed for v1). The ICD fills the table with buffer VAs (Apple unified
+ * memory: GPU VA == the mapped pointer). Replaces every
+ * load_vulkan_descriptor with a 64-bit load_push_constant. */
+static bool
+lower_descriptor_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)data;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_vulkan_descriptor)
+      return false;
+
+   /* The pass hands us a builder with an UNSET cursor: position it before
+    * the instruction we are replacing. */
+   b->cursor = nir_before_instr(instr);
+
+   /* Binding via the vulkan_resource_index/vulkan_resource_reindex that
+    * produces the descriptor handle (src[0]); otherwise slot 0. */
+   unsigned slot = 0;
+   nir_instr *def_instr =
+      intr->src[0].ssa ? nir_def_instr(intr->src[0].ssa) : NULL;
+   if (def_instr && def_instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *idx = nir_instr_as_intrinsic(def_instr);
+      if (idx->intrinsic == nir_intrinsic_vulkan_resource_index ||
+          idx->intrinsic == nir_intrinsic_vulkan_resource_reindex)
+         slot = nir_intrinsic_binding(idx);
+   }
+
+   /* dxdirect descriptor ABI v1: the descriptor handle becomes a 64-bit
+    * GPU VA read from the shader's preamble/uniform word table at halfword
+    * offset slot*4 (8 bytes per descriptor). The dispatch layer fills those
+    * uniform words with buffer VAs before submit — the same mechanism the
+    * captured G18G batch kernel uses for its per-dispatch parameter table.
+    * load_preamble is what the AGX emitter natively supports (the clc
+    * kernel-argument path); load_push_constant is not an AGX-emittable
+    * intrinsic. */
+   nir_def *addr = nir_load_preamble(b, 1, 64, .base = slot * 4);
+   nir_def_rewrite_uses(&intr->def, addr);
+   nir_instr_remove(instr);
+   return true;
+}
+
+static bool
+lower_vulkan_descriptors_to_preamble(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, lower_descriptor_cb,
+                                       nir_metadata_control_flow, NULL);
+}
+
+/* nir_lower_system_values() adds base_global/base_workgroup invocation ids
+ * (OpenCL-style global offsets). dxdirect v1 has no vkCmdDispatchBase
+ * semantics: fold both to zero, exactly like the fork's Borealis driver
+ * does before agx_preprocess_nir. */
+static bool
+lower_base_ids_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (getenv("AGX3C_DUMP_INTRINSICS"))
+      fprintf(stderr, "agx3c: base-id cb saw intrinsic %d (%s), want %d (%s)\n",
+              intr->intrinsic, nir_intrinsic_infos[intr->intrinsic].name,
+              (int)nir_intrinsic_load_base_global_invocation_id,
+              nir_intrinsic_infos[nir_intrinsic_load_base_global_invocation_id].name);
+   if (intr->intrinsic != nir_intrinsic_load_base_global_invocation_id &&
+       intr->intrinsic != nir_intrinsic_load_base_workgroup_id)
+      return false;
+   if (getenv("AGX3C_DUMP_INTRINSICS"))
+      fprintf(stderr, "agx3c: folding base id intrinsic %d\n",
+              intr->intrinsic);
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_imm_zero(b, intr->def.num_components,
+                                intr->def.bit_size));
+   return true;
+}
+
+/* dxdirect SSBO lowering v1: fold the vtn deref shape
+ *
+ *   %d = vulkan_resource_index (set, binding)
+ *   %h = load_vulkan_descriptor (%d)
+ *   %c = deref_cast (T *)%h
+ *   %s = deref_struct &%c->field        (optional, single level)
+ *   %a = deref_array &(*%s)[%idx]       (optional, single level)
+ *   %v = load_deref (%a)  /  store_deref (%a, %val)
+ *
+ * into
+ *
+ *   off = field_offset + idx * explicit_stride
+ *   %v = load_ssbo (%h, off)  /  store_ssbo (%val, %h, off)
+ *
+ * so the descriptor handle flows straight into the AGX lddev address and
+ * lower_descriptor_cb can swap it for the push-constant table. Fail-closed
+ * on anything this v1 does not model (nested structs/arrays, non-SSBO roots,
+ * missing explicit strides): the tool errors out instead of miscompiling.
+ */
+struct ssbo_fold_data {
+   bool unsupported;
+   const char *reason;
+};
+
+static bool
+ssbo_fold_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   struct ssbo_fold_data *fd = data;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_deref &&
+       intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   if (!nir_src_is_deref(intr->src[0]))
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is(deref, nir_var_mem_ssbo))
+      return false;
+
+   /* The pass hands us a builder with an UNSET cursor. */
+   b->cursor = nir_before_instr(instr);
+
+   /* Walk the chain outward, accumulating the byte offset. */
+   nir_def *off = NULL;
+   nir_def *base = NULL;
+   bool saw_array = false, saw_struct = false;
+   for (nir_deref_instr *d = deref; d; d = nir_src_is_deref(d->parent)
+                                                      ? nir_src_as_deref(d->parent)
+                                                      : NULL) {
+      switch (d->deref_type) {
+      case nir_deref_type_array: {
+         if (saw_array || saw_struct) {
+            fd->unsupported = true;
+            fd->reason = "nested array/struct deref";
+            return false;
+         }
+         /* d->type is the ELEMENT type; the ArrayStride lives on the array
+          * type, which is the parent deref's type (e.g. float[] for a
+          * deref_array of float). */
+         if (!nir_src_is_deref(d->parent)) {
+            fd->unsupported = true;
+            fd->reason = "array deref without deref parent";
+            return false;
+         }
+         nir_deref_instr *ap = nir_src_as_deref(d->parent);
+         if (!glsl_type_is_array(ap->type)) {
+            fd->unsupported = true;
+            fd->reason = "array deref parent is not an array type";
+            return false;
+         }
+         unsigned stride = glsl_get_explicit_stride(ap->type);
+         if (stride == 0) {
+            fd->unsupported = true;
+            fd->reason = "array explicit stride == 0";
+            return false;
+         }
+         nir_def *idx = nir_u2u64(b, d->arr.index.ssa);
+         nir_def *bytes = nir_imul(b, idx, nir_imm_int64(b, stride));
+         off = off ? nir_iadd(b, off, bytes) : bytes;
+         saw_array = true;
+         break;
+      }
+      case nir_deref_type_struct: {
+         if (saw_struct) {
+            fd->unsupported = true;
+            fd->reason = "second struct deref";
+            return false;
+         }
+         if (!nir_src_is_deref(d->parent)) {
+            fd->unsupported = true;
+            fd->reason = "struct deref without deref parent";
+            return false;
+         }
+         nir_deref_instr *parent = nir_src_as_deref(d->parent);
+         unsigned field_off =
+            glsl_get_struct_field_offset(parent->type, d->strct.index);
+         nir_def *fo = nir_imm_int64(b, field_off);
+         off = off ? nir_iadd(b, off, fo) : fo;
+         saw_struct = true;
+         break;
+      }
+      case nir_deref_type_cast:
+         /* The cast's parent is the descriptor handle load (or another
+          * non-deref def): that def is the buffer base. */
+         if (nir_src_is_deref(d->parent)) {
+            fd->unsupported = true;
+            fd->reason = "cast rooted at another deref";
+            return false;
+         }
+         base = d->parent.ssa;
+         break;
+      default:
+         fd->unsupported = true;
+         fd->reason = "unexpected deref type";
+         return false;
+      }
+   }
+
+   if (!base) {
+      fd->unsupported = true;
+      fd->reason = "no descriptor root found";
+      return false;
+   }
+   if (!off)
+      off = nir_imm_int64(b, 0);
+
+   /* Emit load_global/store_global: this Mesa's load_global carries ONE
+    * src (the address scalar; base+offset live in the scalar chain), and
+    * agx_nir_lower_address — run inside agx_compile_shader_nir — chases
+    * that chain into load_agx/store_agx, the AGX-emittable device-load
+    * form (the same path the clc OpenCL kernels take). load_ssbo itself
+    * has no AGX emitter case. */
+   nir_def *addr = nir_iadd(b, base, off);
+   if (intr->intrinsic == nir_intrinsic_load_deref) {
+      nir_def *val = nir_load_global(b, intr->def.num_components,
+                                     intr->def.bit_size, addr,
+                                     .access = nir_intrinsic_access(intr));
+      nir_def_replace(&intr->def, val);
+   } else {
+      nir_store_global(b, intr->src[1].ssa, addr,
+                       .write_mask = nir_intrinsic_write_mask(intr),
+                       .access = nir_intrinsic_access(intr));
+      nir_instr_remove(instr);
+   }
+   return true;
+}
+
+static struct ssbo_fold_data g_ssbo_fold;
+
+static bool
+lower_ssbo_derefs_dxdirect(nir_shader *nir)
+{
+   g_ssbo_fold = (struct ssbo_fold_data){0};
+   bool progress = nir_shader_instructions_pass(
+      nir, ssbo_fold_cb, nir_metadata_control_flow, &g_ssbo_fold);
+   if (g_ssbo_fold.unsupported)
+      return false; /* caller reports the error */
+   return progress;
+}
+
 static void
 optimize(nir_shader *nir)
 {
@@ -202,10 +442,55 @@ main(int argc, char **argv)
 
    if (getenv("AGX3C_DUMP_INTRINSICS")) {
       nir_print_shader(nir, stderr);
+      fprintf(stderr, "agx3c: layout sizeof(nir_instr)=%zu "
+                      "sizeof(nir_def)=%zu offsetof(intrinsic)=%zu "
+                      "enum: load_deref=%d base_gid=%d\n",
+              sizeof(nir_instr), sizeof(nir_def),
+              offsetof(nir_intrinsic_instr, intrinsic),
+              (int)nir_intrinsic_load_deref,
+              (int)nir_intrinsic_load_base_global_invocation_id);
+      unsigned n_all = 0, n_intr = 0;
+      nir_foreach_function_impl(impl, nir) {
+         fprintf(stderr, "agx3c: impl %p func %p\n", (void *)impl,
+                 (void *)impl->function);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               n_all++;
+               if (instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+                  n_intr++;
+                  if (n_intr == 1) {
+                     const unsigned char *p = (const unsigned char *)instr;
+                     fprintf(stderr, "agx3c: first intrinsic %p hex:\n",
+                             (void *)instr);
+                     for (unsigned r = 0; r < 12; r++) {
+                        fprintf(stderr, "  +%02zx: ", (size_t)(r * 8));
+                        for (unsigned c = 0; c < 8; c++)
+                           fprintf(stderr, "%02x ", p[r * 8 + c]);
+                        fprintf(stderr, " | u32@%zu=%u\n", (size_t)(r * 8),
+                                *(const unsigned *)(p + r * 8));
+                     }
+                  }
+                  if (n_intr <= 4)
+                     fprintf(stderr,
+                             "agx3c: instr %p type=%d id=%d name=%s\n",
+                             (void *)instr, (int)instr->type, ii->intrinsic,
+                             nir_intrinsic_infos[ii->intrinsic].name);
+               } else if (n_all <= 6) {
+                  fprintf(stderr, "agx3c: instr %p type=%d (non-intrinsic)\n",
+                          (void *)instr, (int)instr->type);
+               }
+            }
+         }
+      }
+      fprintf(stderr, "agx3c: walked %u instrs, %u intrinsic-typed\n", n_all,
+              n_intr);
    }
 
    /* Lowering sequence mirrors the fork's asahi_clc compile path. */
    NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_base_ids_cb,
+            nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
             nir_var_shader_temp | nir_var_function_temp,
             glsl_get_cl_type_size_align);
@@ -213,6 +498,47 @@ main(int argc, char **argv)
             glsl_get_cl_type_size_align);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
             nir_address_format_62bit_generic);
+
+   if (vulkan) {
+      /* Fold the vtn SSBO deref shape into load_global/store_global with
+       * the descriptor handle as the base, then swap the descriptor handle
+       * for a preamble/uniform-table load. UBO/texture paths are not
+       * modeled yet: fail closed. */
+      bool ok = lower_ssbo_derefs_dxdirect(nir);
+      NIR_PASS(_, nir, lower_vulkan_descriptors_to_preamble);
+      if (!ok && g_ssbo_fold.unsupported)
+         fprintf(stderr, "agx3c: ssbo fold unmodelled shape: %s\n",
+                 g_ssbo_fold.reason ? g_ssbo_fold.reason : "?");
+      /* Any leftover descriptor-rooted UBO derefs would reach the compiler
+       * unlowered; refuse rather than miscompile. */
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+               if (ii->intrinsic == nir_intrinsic_load_deref ||
+                   ii->intrinsic == nir_intrinsic_store_deref) {
+                  if (nir_src_is_deref(ii->src[0])) {
+                     nir_deref_instr *dd = nir_src_as_deref(ii->src[0]);
+                     if (nir_deref_mode_is(dd, nir_var_mem_ubo) ||
+                         nir_deref_mode_is(dd, nir_var_mem_constant)) {
+                        fprintf(stderr,
+                                "agx3c: UBO/constant-buffer derefs are not "
+                                "supported yet (fail closed)\n");
+                        return 1;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   if (getenv("AGX3C_DUMP_PREPROCESS")) {
+      nir_print_shader(nir, stderr);
+      fprintf(stderr, "--- end pre-preprocess dump ---\n");
+   }
 
    agx_preprocess_nir(nir);
 
@@ -251,6 +577,9 @@ main(int argc, char **argv)
    struct agx_shader_key key = {
       .promote_constants = true,
       .promote_textures = true,
+      /* dxdirect descriptor table: 256 preamble halfwords = 64 u64 GPU-VA
+       * slots at halfword offsets slot*4 (see lower_descriptor_cb). */
+      .reserved_preamble = 256,
       .no_preamble = target_is_agx3(target),
       .has_scratch = target_is_agx3(target),
    };

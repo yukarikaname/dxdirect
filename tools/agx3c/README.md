@@ -17,16 +17,29 @@ code → program blob → direct AGX submission.
   the fork's own `asahi_clc` (which handles its libagx precomp machinery);
   use that tool today for OpenCL-environment SPIR-V. `agx3c --env opencl`
   here does not yet replicate the precomp variant expansion.
-- **`--env vulkan` is the integration target and is WIP**: simple SSBO
-  compute shaders get through `spirv_to_nir` + system-value + temp lowering
-  but stall at the SSBO descriptor deref chain
-  (`load_vulkan_descriptor` + `deref_cast/struct/array`). Lowering those
-  requires the fork's `hk_nir_lower_descriptors`
-  (`src/aurora/vulkan/hk_nir_lower_descriptors.c`, ~4100 lines, coupled to
-  the Vulkan device/descriptor-set layout). Porting/extracting that is the
-  M2.5 ICD integration step; dxdirect's ICD will own the descriptor-set
-  layout, so the lowering will be adapted to dxdirect's binding model
-  rather than copied verbatim.
+- **`--env vulkan` compute WORKS (2026-12-29)**: glslang Vulkan SPIR-V
+  (std430 SSBOs) -> `spirv_to_nir` -> dxdirect lowering (system values,
+  base-id folding, SSBO deref fold to `load_global`/`store_global`,
+  descriptor handles -> `load_preamble` uniform-word table) -> AGX3d
+  machine code. Verified: the 50-byte g18g output for a float-add compute
+  kernel decodes clean under the AGX3d tables (6 instructions, 0 unknown,
+  ends in `end`) and is structurally isomorphic to the fork's Apple-compiler
+  oracle for the same algorithm (same 6/16/10/8/8/2 instruction framing,
+  same `0x21` prologue / `0xe5` fadd / `0x09` stdev opcodes at the same
+  offsets).
+- **Build-critical lesson**: the shim MUST compile with Mesa's exact `-D`
+  set (extracted from build.ninja by build.sh). `-DHAVE_FUNC_ATTRIBUTE_PACKED`
+  packs `nir_instr_type` to 1 byte and changes `sizeof(nir_instr)` (32 vs
+  40) — i.e. every NIR field offset. Without it the shim reads garbage
+  intrinsic IDs from library-built NIR.
+- Descriptor ABI v1: each descriptor = one u64 GPU VA in the shader's
+  preamble/uniform word table at halfword offset `binding * 4`
+  (`reserved_preamble = 256` halfwords = 64 slots). The dispatch layer
+  fills those words with buffer VAs (Apple unified memory) before submit —
+  the same mechanism the captured G18G batch kernel uses for its
+  per-dispatch parameter table.
+- Not yet modeled (fail-closed): UBO/texture/image paths, nested
+  struct/array derefs, multiple descriptor sets (binding-only slots).
 
 ## What is proven elsewhere (see backends/agx/NOTES-macos27-G18.md)
 

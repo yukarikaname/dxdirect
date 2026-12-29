@@ -34,9 +34,33 @@ INCLUDES="-I$MESA_SRC/include
    -I$MESA_BUILD/src/compiler/nir -I$MESA_BUILD/src/util
    -I$MESA_BUILD/src/util/format -I$MESA_BUILD/src/c11/include"
 
+# CRITICAL: the shim must see the SAME struct layouts as the prebuilt Mesa
+# libraries. Mesa's build defines HAVE_FUNC_ATTRIBUTE_PACKED (among others),
+# which packs enums like nir_instr_type to 1 byte and changes sizeof(nir_instr)
+# (32 vs 40) — i.e. every NIR field offset. Extract the exact -D set from
+# build.ninja (the libnir compile line) and reuse it verbatim.
+MESON_DEFS="$(python3 - "$MESA_BUILD/build.ninja" <<'PY'
+import re, shlex, sys
+txt = open(sys.argv[1]).read()
+m = re.search(r'build src/compiler/nir/libnir\.a\.p/nir\.c\.o:.*?\n'
+              r'(?:.*?\n)*?\s*ARGS = ([^\n]+)', txt)
+if not m:
+    sys.exit("build.sh: could not find the libnir compile line in build.ninja")
+args = shlex.split(m.group(1))
+defs = [a for a in args if a.startswith('-D')]
+print(' '.join(shlex.quote(d) for d in defs))
+PY
+)"
+if [ -z "$MESON_DEFS" ]; then
+   echo "agx3c: failed to extract Mesa's -D defines" >&2
+   exit 1
+fi
+
 # Compile as C (the shim is C11), link as C++ (libagx.cpp needs libc++).
+# MESON_DEFS is a shell-quoted token string; eval re-parses its quoting.
 # shellcheck disable=SC2086
-clang -std=c11 -g -O1 -DHAVE_STRUCT_TIMESPEC -DHAVE_PTHREAD $INCLUDES \
+eval clang -std=c11 -g -O1 -DHAVE_STRUCT_TIMESPEC -DHAVE_PTHREAD \
+   $MESON_DEFS $INCLUDES \
    -c "$HERE/agx3c.c" -o "$HERE/agx3c.o"
 
 # shellcheck disable=SC2086
