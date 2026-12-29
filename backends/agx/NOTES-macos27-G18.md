@@ -5642,3 +5642,49 @@ Test `method2_authored_fs_renders_on_gpu` (ignored, GPU): asserts the
 PROVEN part (captured red gone after injection) and soft-reports the
 pending part (authored FS paints). Fixtures: tools/agx3c/testdata/
 {swap,fcoord}.{frag,spv} + *_agx3d.bin (agx3c outputs).
+
+## VS colour constant surgery: FIRST dxdirect-authored colour on the GPU render path (2026-12-29)
+
+One-shot GPU runs (render_probe example, 70s watchdog, no wedge) patching
+the tri_m6.cap shader-library region (0x104d0c000) before render:
+
+| patch (region offset) | bytes | output 8x8 view |
+|---|---|---|
+| none (baseline) | - | red 64/64 (0000ffff) |
+| 0x7a8 (c740 ldimm imm) | 00 00 00 00 | **BLACK 64/64 (000000ff)** x2 reproducible |
+| 0x7a8 | 80 00 00 00 (128) | BLACK x1 |
+| 0x7a8 | 00 00 00 3f (0.5f) | red (unchanged) x2 |
+| 0x7a8 | 00 00 80 3e (0.25f) / 00 00 00 3e (0.125f) | red (unchanged) |
+| 0x8cc (c840 ldimm imm) alone | 00 00 00 00 | red (unchanged) |
+| 0x7a8 + 0x8cc | both 00 00 00 00 | BLACK |
+| 0x7ba / all 4 uvsw src bytes | 0x11 | red (unchanged) |
+
+**Conclusions:**
+1. **The live triangle VS is container 0x740** (main at 0x780, 74B):
+   `rld, lddev, copy, copy, clr, ldimm 1.0f, uvsw x4, end`. Its
+   `ldimm` immediate at **0x7a8** (bytes 00 00 80 3f = 1.0f) drives the
+   rendered R channel: zeroing it (or setting 128) turns the fullscreen
+   triangle **red -> opaque black**. This is the first dxdirect-authored
+   colour change executed by the GPU on the render path - the byte-surgery
+   class proven for compute (fadd->fmul) now works on rendering.
+2. Container 0x840 (a richer VS-shaped variant: iadd32 x3, lddev x3) is
+   NOT live (patching its constant changes nothing).
+3. The immediate -> output conversion is THRESHOLD-like, not linear:
+   floats >= 0.125 (and the integer 1065353216/128... note 128 -> black)
+   all render R=255; ~0 renders R=0. Exact semantics (fixed-point?
+   predicate? the `00 70 00 00` tail field of the 10-byte ldimm?) are
+   open RE - the instruction is `51 87 [imm 4B] [00 70 00 00]`.
+4. The uvsw source-register guess (byte 4 = 0x11..0x14) is WRONG:
+   forcing all four to 0x11 leaves red. G/B channel authoring needs the
+   real uvsw/clr/copy operand decode (next RE step toward arbitrary
+   authored colours, e.g. green).
+5. Program binding: the long render stream binds the FS by offset word
+   (stream+0x78c = 0x6c0); no VA pointers to library containers exist in
+   the capture structs - VS binding lives in kext-built pipeline state
+   (usc_exec_base + pipeline offset, per the batch NOTES).
+6. The 432KB region 0x10f8a0000 is dense float data (no a3 containers,
+   no code signatures) - not a shader library.
+
+Tooling landed: `crates/dxd-agx/examples/render_probe.rs`
+(--patch OFF=HEXBYTES[,...] against the library region; renders and
+prints the 8x8 view). Fixtures: tools/agx3c/testdata/{swap,fcoord}.*.

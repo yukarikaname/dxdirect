@@ -127,6 +127,10 @@ name = "render_template_rewrite"
 required-features = ["agx-examples"]
 
 [[example]]
+name = "render_probe"
+required-features = ["agx-examples"]
+
+[[example]]
 name = "native_window_diag"
 required-features = ["agx-examples"]
 
