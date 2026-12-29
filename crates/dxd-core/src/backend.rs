@@ -30,6 +30,15 @@ pub enum BackendKind {
     NvidiaRm,
     AmdDrm,
     IntelDrm,
+    /// Qualcomm Adreno through the upstream MSM DRM render node
+    /// (`/dev/dri/renderD*`, freedreno/Turnip kernel ABI).
+    MsmDrm,
+    /// Qualcomm Adreno through the Android KGSL device (`/dev/kgsl-3d0`).
+    AdrenoKgsl,
+    /// ARM Mali through the kbase device (`/dev/mali0`, CSF or JM).
+    MaliKbase,
+    /// PowerVR through the mainline `drm/imagination` render node.
+    PowerVr,
     Mock,
 }
 
@@ -192,7 +201,10 @@ pub enum VertexInputFormat {
 impl VertexInputFormat {
     pub const fn byte_size(self) -> u32 {
         match self {
-            Self::Float32x2 | Self::Uint32x2 | Self::Sint32x2 | Self::Unorm16x2
+            Self::Float32x2
+            | Self::Uint32x2
+            | Self::Sint32x2
+            | Self::Unorm16x2
             | Self::Float16x2 => 8,
             Self::Float32x3 | Self::Uint32x3 | Self::Sint32x3 => 12,
             Self::Float32x4
@@ -369,9 +381,7 @@ impl GraphicsPipelineState {
                     ));
                 }
                 InputClassification::PerInstance if element.instance_step_rate > 0xFFF => {
-                    return Err(Error::InvalidArgument(
-                        "instance step rate out of range",
-                    ));
+                    return Err(Error::InvalidArgument("instance step rate out of range"));
                 }
                 _ => {}
             }
@@ -445,9 +455,7 @@ impl DescriptorSetLayout {
         sorted.sort_by_key(|slot| slot.index);
         for pair in sorted.windows(2) {
             if pair[0].index == pair[1].index {
-                return Err(Error::InvalidArgument(
-                    "duplicate descriptor slot index",
-                ));
+                return Err(Error::InvalidArgument("duplicate descriptor slot index"));
             }
         }
         Ok(Self { slots })
@@ -457,14 +465,8 @@ impl DescriptorSetLayout {
 /// One filled binding of a descriptor set.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DescriptorBinding {
-    Buffer {
-        slot: u32,
-        buffer: BufferId,
-    },
-    Texture {
-        slot: u32,
-        texture: TextureId,
-    },
+    Buffer { slot: u32, buffer: BufferId },
+    Texture { slot: u32, texture: TextureId },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -377,9 +377,9 @@ runtime in the path.
 ### Vendor kernel interfaces (all three have OPEN kernel drivers)
 | Vendor | Kernel interface | Compiler/ISA reference | Status |
 |---|---|---|---|
-| Qualcomm (Adreno) | KGSL — /dev/kgsl-3d0, uapi include/uapi/linux/kgsl-3d0.h (upstream); a6xx+ command streams | Mesa freedreno: ir3 compiler + KGSL submission code (open) | best-documented of the three |
-| PowerVR (Pixel 11) | Imagination open PVR KMD (pvrsrvkm lineage; /dev/pvrsrv*) | PowerVR ISA docs + Imagination open tooling (least public of the three) | owner-designated Pixel 11 target |
-| MediaTek (Mali) | ARM open mali-kbase (/dev/mali0); job-slot submission | Panfrost/PanVK NIR chain (Valhall CSF; NIR is the shared intermediate) | kbase driver open; Valhall-without-Vulkan is the hard part |
+| Qualcomm (Adreno) | KGSL — /dev/kgsl-3d0, uapi lineage include/uapi/linux/kgsl-3d0.h; a6xx+ command streams. Linux kernels with `CONFIG_DRM_MSM=y` expose the upstream MSM DRM render node instead (`dxd-linux::qualcomm`, `BackendKind::MsmDrm`). | Mesa freedreno: ir3 compiler + KGSL/MSM submission code (open) | **KGSL implemented + probed live on Pixel 7 Pro**; MSM DRM implemented code-only; CP stream builder + ir3 compiler pending |
+| PowerVR (Pixel 11) | Mainline `drm/imagination` (`/dev/dri/renderD*`, DRM driver `powervr`): modern Rogue/D-Series VM/HWRT/free-list architecture, **not** legacy SGX/Midgard ioctls. Android stock kernels may still ship the proprietary `pvrsrvkm` driver (`/dev/pvrsrv*`); that shim is a separate later seam. | PowerVR ISA docs + Imagination open tooling (least public of the three) | owner-designated Pixel 11 target; `pvr_drm.h` UAPI encoded, open + GPU-info query wired, VM/BO/service paths pending first-run |
+| MediaTek (Mali) | ARM open mali-kbase (/dev/mali0); CSF command-stream queues (arch >= 10) and JM job slots (arch <= 9) | Panfrost/PanVK NIR chain (Valhall CSF; NIR is the shared intermediate) | `kbase` UAPI encoded + CPU alloc/map wired; CSF/JM stream builder pending first-run |
 
 ### Architecture
 - New crate `crates/dxd-android` (pattern of crates/dxd-linux): vendor
@@ -393,9 +393,36 @@ runtime in the path.
   kernel drivers exist (KGSL upstream, PVR KMD open-sourced by
   Imagination, mali-kbase open-sourced by ARM).
 
+### Implementation status (2026-12-29)
+- `crates/dxd-android` landed: `kgsl.rs`, `kbase.rs`, `pvr.rs` encode the
+  uapis (ioctl numbers + struct sizes C-checked against fetched headers),
+  `KgslDev` / `KbaseDev` / `PvrDev` implement `dxd_linux::vendor::VendorDevice`
+  and share `LinuxBackend`; `dxd-ffi` routes `DXD_BACKEND_ADRENO_KGSL = 6`,
+  `DXD_BACKEND_MALI_KBASE = 7`, `DXD_BACKEND_POWERVR = 8` to
+  `dxd_android::open_backend`, and `DXD_BACKEND_MSM_DRM = 5` to
+  `dxd_linux::open_backend`.
+- Qualcomm Linux MSM DRM (`dxd-linux::qualcomm::msm`): code-only path for
+  kernels enabling `CONFIG_DRM_MSM` (open, params, VM_BIND, submitqueues,
+  GEM_NEW + VM_BIND MAP + GEM_INFO + mmap, GEM_SUBMIT with `MSM_SUBMIT_CMD_BUF`,
+  WAIT_FENCE). Turnip/freedreno is **not** a runtime dependency: it is used
+  only as KGSL ioctl-sequence + ir3 compiler knowledge.
+- Live probe (Pixel 7 Pro `alioth`, SM8250 / Snapdragon 870 / Adreno 650,
+  kernel `4.19.157-perf`, Android userspace, KernelSU root available):
+  `CONFIG_QCOM_KGSL=y`, `# CONFIG_DRM_MSM is not set`; `/dev/kgsl-3d0`
+  `0666`, `/sys/class/kgsl/kgsl-3d0/gpu_model` = `Adreno650v3`;
+  `/dev/dri/renderD128` is driven by `msm_drm` (display KMS node, not a GPU
+  driver; shell open EACCES, root open OK). Raw-syscall probe as uid 2000:
+  KGSL 3.14.3.1, device_id 1, chip_id 0x06050002, MMU 256 KiB pages, GMEM
+  0x120000, DRAWCTXT_CREATE → 13, GPUOBJ_ALLOC(USE_CPU_MAP) + mmap + CPU
+  readback OK, post-mmap GPUOBJ_INFO gpuaddr == user mapping address,
+  GPUOBJ_SYNC / GPUMEM_SYNC_CACHE / GPUOBJ_FREE / READTIMESTAMP /
+  DRAWCTXT_DESTROY all rc 0. `/dev/mali*` absent.
+- Next on-device step (needs the borrowed phone again): build the a6xx CP
+  command stream + ir3 compute path on KGSL, bit-exact readback vs CPU.
+
 ### Verification plan (hardware required)
-- No Android device on hand — same owner directive as the Linux line:
-  code first, verify on borrowed hardware.
+- Probe phone has only KGSL; mali-kbase and PVR remain code-only until
+  borrowed hardware with `/dev/mali0` or a `powervr` render node is on hand.
 - First-run order (documentation density): KGSL (Adreno) -> mali-kbase
   (Mali) -> PVR (PowerVR; least public documentation, highest risk).
 - Bit-exact readback vs CPU model is the acceptance gate, same

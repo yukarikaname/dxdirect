@@ -167,7 +167,10 @@ impl LinuxBackend {
     }
 
     /// Wrap a vendor device and a compiler for its ISA chain.
-    pub fn with_compiler(device: Box<dyn VendorDevice>, compiler: Box<dyn ProgramCompiler>) -> Self {
+    pub fn with_compiler(
+        device: Box<dyn VendorDevice>,
+        compiler: Box<dyn ProgramCompiler>,
+    ) -> Self {
         Self::with_optional_compiler(device, Some(compiler))
     }
 
@@ -213,6 +216,10 @@ fn vendor_backend_kind(vendor: VendorKind) -> BackendKind {
         VendorKind::Nvidia => BackendKind::NvidiaRm,
         VendorKind::Amd => BackendKind::AmdDrm,
         VendorKind::Intel => BackendKind::IntelDrm,
+        VendorKind::Qualcomm => BackendKind::MsmDrm,
+        VendorKind::Adreno => BackendKind::AdrenoKgsl,
+        VendorKind::Mali => BackendKind::MaliKbase,
+        VendorKind::PowerVr => BackendKind::PowerVr,
     }
 }
 
@@ -519,9 +526,7 @@ fn validate_command(inner: &Inner, command: &Command, ctx: &StreamContext) -> Re
                     .get(target)
                     .ok_or(Error::InvalidArgument("render target texture missing"))?;
                 if !tex.desc.usage.render_target {
-                    return Err(Error::InvalidArgument(
-                        "texture lacks render_target usage",
-                    ));
+                    return Err(Error::InvalidArgument("texture lacks render_target usage"));
                 }
             }
             Ok(())
@@ -532,9 +537,7 @@ fn validate_command(inner: &Inner, command: &Command, ctx: &StreamContext) -> Re
                 .get(target)
                 .ok_or(Error::InvalidArgument("clear target texture missing"))?;
             if !tex.desc.usage.render_target {
-                return Err(Error::InvalidArgument(
-                    "texture lacks render_target usage",
-                ));
+                return Err(Error::InvalidArgument("texture lacks render_target usage"));
             }
             Ok(())
         }
@@ -545,9 +548,7 @@ fn validate_command(inner: &Inner, command: &Command, ctx: &StreamContext) -> Re
             stride,
         } => {
             if *slot > 31 {
-                return Err(Error::InvalidArgument(
-                    "vertex buffer slot out of range",
-                ));
+                return Err(Error::InvalidArgument("vertex buffer slot out of range"));
             }
             if let Some(buffer) = buffer {
                 let buf = inner
@@ -555,30 +556,22 @@ fn validate_command(inner: &Inner, command: &Command, ctx: &StreamContext) -> Re
                     .get(buffer)
                     .ok_or(Error::InvalidArgument("vertex buffer missing"))?;
                 if *stride == 0 {
-                    return Err(Error::InvalidArgument(
-                        "vertex buffer stride is zero",
-                    ));
+                    return Err(Error::InvalidArgument("vertex buffer stride is zero"));
                 }
                 if *offset >= buf.logical_size {
-                    return Err(Error::InvalidArgument(
-                        "vertex buffer offset out of range",
-                    ));
+                    return Err(Error::InvalidArgument("vertex buffer offset out of range"));
                 }
             }
             Ok(())
         }
-        Command::BindIndexBuffer {
-            buffer, offset, ..
-        } => {
+        Command::BindIndexBuffer { buffer, offset, .. } => {
             if let Some(buffer) = buffer {
                 let buf = inner
                     .buffers
                     .get(buffer)
                     .ok_or(Error::InvalidArgument("index buffer missing"))?;
                 if *offset >= buf.logical_size {
-                    return Err(Error::InvalidArgument(
-                        "index buffer offset out of range",
-                    ));
+                    return Err(Error::InvalidArgument("index buffer offset out of range"));
                 }
             }
             Ok(())
@@ -788,7 +781,8 @@ fn execute_command(inner: &mut Inner, command: &Command, ctx: &StreamContext) ->
             let Inner {
                 device, buffers, ..
             } = inner;
-            let len = usize::try_from(*size).map_err(|_| Error::InvalidArgument("size too large"))?;
+            let len =
+                usize::try_from(*size).map_err(|_| Error::InvalidArgument("size too large"))?;
             let pat = pattern.to_le_bytes();
             let bytes: Vec<u8> = (0..len).map(|i| pat[i % 4]).collect();
             let dst_buf = buffers
@@ -971,7 +965,9 @@ impl Backend for LinuxBackend {
     fn destroy_buffer(&self, id: BufferId) -> Result<()> {
         let mut inner = self.lock()?;
         {
-            let Inner { device, buffers, .. } = &mut *inner;
+            let Inner {
+                device, buffers, ..
+            } = &mut *inner;
             let entry = buffers
                 .get_mut(&id)
                 .ok_or(Error::InvalidArgument("unknown buffer"))?;
@@ -987,7 +983,9 @@ impl Backend for LinuxBackend {
 
     fn write_buffer(&self, id: BufferId, offset: u64, data: &[u8]) -> Result<()> {
         let mut inner = self.lock()?;
-        let Inner { device, buffers, .. } = &mut *inner;
+        let Inner {
+            device, buffers, ..
+        } = &mut *inner;
         let buf = buffers
             .get_mut(&id)
             .ok_or(Error::InvalidArgument("unknown buffer"))?;
@@ -1006,7 +1004,9 @@ impl Backend for LinuxBackend {
 
     fn read_buffer(&self, id: BufferId, offset: u64, dst: &mut [u8]) -> Result<()> {
         let mut inner = self.lock()?;
-        let Inner { device, buffers, .. } = &mut *inner;
+        let Inner {
+            device, buffers, ..
+        } = &mut *inner;
         let buf = buffers
             .get_mut(&id)
             .ok_or(Error::InvalidArgument("unknown buffer"))?;
@@ -1027,7 +1027,9 @@ impl Backend for LinuxBackend {
 
     fn map_buffer(&self, id: BufferId, offset: u64, len: u64) -> Result<*mut u8> {
         let mut inner = self.lock()?;
-        let Inner { device, buffers, .. } = &mut *inner;
+        let Inner {
+            device, buffers, ..
+        } = &mut *inner;
         let buf = buffers
             .get_mut(&id)
             .ok_or(Error::InvalidArgument("unknown buffer"))?;
@@ -1047,7 +1049,9 @@ impl Backend for LinuxBackend {
             .get(&id)
             .ok_or(Error::InvalidArgument("unknown buffer"))?;
         if buf.mem.gpu_va == 0 {
-            return Err(Error::Unsupported("vendor allocation has no GPU virtual address"));
+            return Err(Error::Unsupported(
+                "vendor allocation has no GPU virtual address",
+            ));
         }
         Ok(buf.mem.gpu_va)
     }
@@ -1059,7 +1063,9 @@ impl Backend for LinuxBackend {
             .get(&id)
             .ok_or(Error::InvalidArgument("unknown texture"))?;
         if tex.mem.gpu_va == 0 {
-            return Err(Error::Unsupported("vendor allocation has no GPU virtual address"));
+            return Err(Error::Unsupported(
+                "vendor allocation has no GPU virtual address",
+            ));
         }
         Ok(tex.mem.gpu_va)
     }
@@ -1118,7 +1124,9 @@ impl Backend for LinuxBackend {
     fn destroy_texture(&self, id: TextureId) -> Result<()> {
         let mut inner = self.lock()?;
         {
-            let Inner { device, textures, .. } = &mut *inner;
+            let Inner {
+                device, textures, ..
+            } = &mut *inner;
             let entry = textures
                 .get_mut(&id)
                 .ok_or(Error::InvalidArgument("unknown texture"))?;
@@ -1140,9 +1148,7 @@ impl Backend for LinuxBackend {
         sorted.sort_by_key(|slot| slot.index);
         for pair in sorted.windows(2) {
             if pair[0].index == pair[1].index {
-                return Err(Error::InvalidArgument(
-                    "duplicate descriptor slot index",
-                ));
+                return Err(Error::InvalidArgument("duplicate descriptor slot index"));
             }
         }
         let mut inner = self.lock()?;
@@ -1184,13 +1190,14 @@ impl Backend for LinuxBackend {
                     inner.textures.contains_key(texture),
                 ),
             };
-            let declared = shape
-                .slots
-                .iter()
-                .find(|s| s.index == slot)
-                .ok_or(Error::InvalidArgument(
-                    "descriptor binding slot is not in the layout",
-                ))?;
+            let declared =
+                shape
+                    .slots
+                    .iter()
+                    .find(|s| s.index == slot)
+                    .ok_or(Error::InvalidArgument(
+                        "descriptor binding slot is not in the layout",
+                    ))?;
             if declared.kind != kind {
                 return Err(Error::InvalidArgument(
                     "descriptor binding kind does not match the layout slot",
@@ -1225,9 +1232,7 @@ impl Backend for LinuxBackend {
     fn create_pipeline(&self, desc: &PipelineDesc) -> Result<PipelineId> {
         let mut inner = self.lock()?;
         if !inner.layouts.contains_key(&desc.layout) {
-            return Err(Error::InvalidArgument(
-                "pipeline descriptor layout missing",
-            ));
+            return Err(Error::InvalidArgument("pipeline descriptor layout missing"));
         }
         match desc.kind {
             PipelineKind::Graphics { vertex, pixel } => {
@@ -1281,9 +1286,7 @@ impl Backend for LinuxBackend {
         }
         let mut inner = self.lock()?;
         if !inner.layouts.contains_key(&desc.base.layout) {
-            return Err(Error::InvalidArgument(
-                "pipeline descriptor layout missing",
-            ));
+            return Err(Error::InvalidArgument("pipeline descriptor layout missing"));
         }
         if let PipelineKind::Graphics { vertex, pixel } = desc.base.kind {
             let entry = inner

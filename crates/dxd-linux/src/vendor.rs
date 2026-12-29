@@ -20,6 +20,15 @@ pub enum VendorKind {
     Amd,
     Intel,
     Nvidia,
+    /// Qualcomm Adreno through the upstream MSM DRM kernel interface
+    /// (Linux desktop / aarch64 Linux with CONFIG_DRM_MSM).
+    Qualcomm,
+    /// Qualcomm Adreno through KGSL (/dev/kgsl-3d0, Android vendor kernels).
+    Adreno,
+    /// ARM Mali through kbase (/dev/mali0).
+    Mali,
+    /// PowerVR through mainline drm/imagination.
+    PowerVr,
 }
 
 impl VendorKind {
@@ -28,6 +37,10 @@ impl VendorKind {
             VendorKind::Amd => "amd",
             VendorKind::Intel => "intel",
             VendorKind::Nvidia => "nvidia",
+            VendorKind::Qualcomm => "qualcomm",
+            VendorKind::Adreno => "adreno",
+            VendorKind::Mali => "mali",
+            VendorKind::PowerVr => "powervr",
         }
     }
 }

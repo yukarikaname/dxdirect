@@ -12,6 +12,15 @@ to it.
 | `third_party/directx-headers/` | [microsoft/DirectX-Headers](https://github.com/microsoft/DirectX-Headers) @ `364a2f4` | MIT (own `LICENSE` + `PROVENANCE.md`) | Vendored, compliant as-is |
 | `backends/agx/refs/asahi_drm.h` | asahi Linux UAPI (`aurora-silicon/linux`, `include/uapi/drm/asahi_drm.h`) | MIT **or** GPL-2.0-only (dual; SPDX header in file) | Reference copy, dual-licensed → MIT-compatible; not compiled into dxdirect |
 
+## Encode-only uapi references (no header text vendored)
+
+| Path | Origin | License | Status |
+|---|---|---|---|
+| `crates/dxd-linux/src/qualcomm/msm.rs` | `include/uapi/drm/msm_drm.h` + `drm.h` (torvalds/linux), Mesa freedreno KGSL/MSM knowledge | MIT (msm_drm.h, drm.h) | Structs/ioctls re-encoded in own Rust (ABI facts); no header text copied |
+| `crates/dxd-android/src/kgsl.rs` | `msm_kgsl.h` from `tinygrad/tinygrad` (`extra/qcom_gpu_driver/`, KGSL uapi lineage), tinygrad `ops_qcom.py` sequence knowledge | MIT repo (uapi header lineage) | Structs/ioctls re-encoded; no header text copied; probe-verified on Pixel 7 Pro |
+| `crates/dxd-android/src/kbase.rs` | ARM `mali_kbase_ioctl.h`, `mali_kbase_csf_ioctl.h`, `mali_base_common_kernel.h`; Mesa pan_kmod `kbase_kmod.c` knowledge | Headers `GPL-2.0 WITH Linux-syscall-note` (uapi); Mesa MIT | ABI facts re-encoded in own Rust, no header text copied into the MIT tree; knowledge-reference use only |
+| `crates/dxd-android/src/pvr.rs` | `include/uapi/drm/pvr_drm.h` (Copyright (c) 2023 Imagination Technologies Ltd.) + `drm.h` | `(GPL-2.0-only WITH Linux-syscall-note) OR MIT`; drm.h MIT | Structs/ioctls re-encoded; no header text copied |
+
 ## Adapted code
 
 | Path | Origin | License | Status |

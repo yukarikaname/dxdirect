@@ -196,7 +196,9 @@ impl RmOps for LinuxRmOps {
             data[offset..offset + 8].copy_from_slice(&ptr.to_le_bytes());
         }
         // SAFETY: `data` is a live, writable buffer of the ioctl's size.
-        let rc = unsafe { libc::ioctl(fd, request as c_ulong, data.as_mut_ptr()) };
+        // Request encoding differs across libc targets (u64 on glibc, i32 on
+        // bionic), so `as _` selects the target's ioctl request type.
+        let rc = unsafe { libc::ioctl(fd, request as _, data.as_mut_ptr()) };
         if rc < 0 {
             Err(io::Error::last_os_error())
         } else {

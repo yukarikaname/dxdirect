@@ -38,6 +38,10 @@ typedef enum dxd_backend_kind {
   DXD_BACKEND_NVIDIA_RM = 2,
   DXD_BACKEND_AMD_DRM = 3,
   DXD_BACKEND_INTEL_DRM = 4,
+  DXD_BACKEND_MSM_DRM = 5,
+  DXD_BACKEND_ADRENO_KGSL = 6,
+  DXD_BACKEND_MALI_KBASE = 7,
+  DXD_BACKEND_POWERVR = 8,
 } dxd_backend_kind;
 
 typedef enum dxd_buffer_usage {

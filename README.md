@@ -22,8 +22,8 @@ to the vendor kernel interface.
 | Platform | API support | GPU path | Presentation |
 |---|---|---|---|
 | macOS | **D3D12, Vulkan** | Apple AGX through IOKit (`IOGPU` / `IOAccelerator`) | IOSurface, native window |
-| Linux | **D3D12** | NVIDIA RM/UVM ioctls; AMD KFD/HSA; Intel DRM/GEM | Wayland dmabuf |
-| Android *(planned)* | **D3D12** | Vendor kernel interfaces: KGSL (Adreno), PVR KMD (PowerVR), mali-kbase (Mali) — Vulkan-free | dma-buf |
+| Linux | **D3D12** | NVIDIA RM/UVM ioctls; AMD KFD/HSA; Intel DRM/GEM; Qualcomm MSM DRM (code-only, KGSL is the live Adreno path) | Wayland dmabuf |
+| Android *(kernel path in place)* | **D3D12** | Vendor kernel interfaces, Vulkan-free: KGSL `/dev/kgsl-3d0` (probed live on Pixel 7 Pro), mali-kbase `/dev/mali0`, mainline PowerVR `drm/imagination` (Rogue/D-Series; proprietary `pvrsrvkm` is a separate later seam) | dma-buf |
 
 It is explicitly **not**:
 
@@ -84,7 +84,7 @@ or Gallium driver is created by them in the execution path.
 
 ```
 Cargo.toml             Rust workspace (native core and backends)
-crates/                dxd-core + dxd-ffi (done); dxd-agx (macOS), dxd-linux (NVIDIA/AMD/Intel)
+crates/                dxd-core + dxd-ffi (done); dxd-agx (macOS), dxd-linux (NVIDIA/AMD/Intel/Qualcomm MSM), dxd-android (KGSL/kbase/PVR)
 include/               C ABI headers (include/dxd.h)
 backends/agx/          C reference/bootstrap for the AGX backend lineage: direct IOKit
                        submission path, macOS 26/27 diagnostic findings, benchmarks

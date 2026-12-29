@@ -17,3 +17,4 @@ dxd-agx = { path = "../dxd-agx" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dxd-linux = { path = "../dxd-linux" }
+dxd-android = { path = "../dxd-android" }

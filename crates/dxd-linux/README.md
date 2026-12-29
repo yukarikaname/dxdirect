@@ -8,7 +8,7 @@ Linux = NVIDIA RM/UVM + AMD + Intel through their kernel GPU interfaces,
 
 ```
 dxd-core (Backend trait, queues, descriptors)
-dxd-ffi  (dxd_device_create: NvidiaRm / AmdDrm / IntelDrm on Linux)
+dxd-ffi  (dxd_device_create: NvidiaRm / AmdDrm / IntelDrm / MsmDrm on Linux)
         |
    backend.rs  (LinuxBackend: dxd-core Backend over VendorDevice,
                 resource tables, validated command streams, copies/
@@ -17,10 +17,11 @@ dxd-ffi  (dxd_device_create: NvidiaRm / AmdDrm / IntelDrm on Linux)
    vendor.rs  (VendorDevice: alloc/map/upload/load/submit/wait)
         |
    +----+---------+------------------+
-   amd/           intel/             nvidia/
-   KFD + HSA      DRM/GEM +          RM/UVM — bridged to the
-   packets +      execbuffer +       PROVEN M1L runtime;
-   ACO seam       brw CS seam        knowledge encoded in m1l.rs
+   amd/           intel/             nvidia/            qualcomm/
+   KFD + HSA      DRM/GEM +          RM/UVM — bridged   MSM DRM/GEM +
+   packets +      execbuffer +       to the PROVEN      VM_BIND +
+   ACO seam       brw CS seam        M1L runtime        submitqueue (code-only;
+                                                         live Adreno path is KGSL in dxd-android)
 ```
 
 ## Core-facing glue (`src/backend.rs`)

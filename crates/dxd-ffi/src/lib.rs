@@ -362,6 +362,10 @@ fn decode_backend(kind: i32) -> Result<BackendKind, c_int> {
         2 => Ok(BackendKind::NvidiaRm),
         3 => Ok(BackendKind::AmdDrm),
         4 => Ok(BackendKind::IntelDrm),
+        5 => Ok(BackendKind::MsmDrm),
+        6 => Ok(BackendKind::AdrenoKgsl),
+        7 => Ok(BackendKind::MaliKbase),
+        8 => Ok(BackendKind::PowerVr),
         _ => {
             set_last_error("unknown backend kind");
             Err(DXD_ERR_INVALID_ARGUMENT)
@@ -376,6 +380,10 @@ fn encode_backend(kind: BackendKind) -> i32 {
         BackendKind::NvidiaRm => 2,
         BackendKind::AmdDrm => 3,
         BackendKind::IntelDrm => 4,
+        BackendKind::MsmDrm => 5,
+        BackendKind::AdrenoKgsl => 6,
+        BackendKind::MaliKbase => 7,
+        BackendKind::PowerVr => 8,
     }
 }
 
@@ -410,10 +418,7 @@ pub extern "C" fn dxd_last_error() -> *const c_char {
 /// `out_device` must be a valid writable pointer. On success it receives a
 /// handle that must be released with [`dxd_device_destroy`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dxd_device_create(
-    kind: i32,
-    out_device: *mut *mut DxdDevice,
-) -> c_int {
+pub unsafe extern "C" fn dxd_device_create(kind: i32, out_device: *mut *mut DxdDevice) -> c_int {
     guard(|| {
         out_ptr(out_device)?;
         // SAFETY: checked non-null above.
@@ -430,11 +435,22 @@ pub unsafe extern "C" fn dxd_device_create(
                 }
             },
             #[cfg(target_os = "linux")]
-            BackendKind::NvidiaRm | BackendKind::AmdDrm | BackendKind::IntelDrm => {
-                match dxd_linux::open_backend(kind) {
+            BackendKind::NvidiaRm
+            | BackendKind::AmdDrm
+            | BackendKind::IntelDrm
+            | BackendKind::MsmDrm => match dxd_linux::open_backend(kind) {
+                Ok(backend) => Arc::new(backend),
+                Err(error) => {
+                    set_last_error(&format!("linux backend open failed: {error}"));
+                    return Err(error_code(&error));
+                }
+            },
+            #[cfg(target_os = "linux")]
+            BackendKind::AdrenoKgsl | BackendKind::MaliKbase | BackendKind::PowerVr => {
+                match dxd_android::open_backend(kind) {
                     Ok(backend) => Arc::new(backend),
                     Err(error) => {
-                        set_last_error(&format!("linux backend open failed: {error}"));
+                        set_last_error(&format!("android backend open failed: {error}"));
                         return Err(error_code(&error));
                     }
                 }
@@ -605,12 +621,11 @@ pub unsafe extern "C" fn dxd_buffer_map(
         let device = unsafe { device_ref(device) }?;
         out_ptr(mapped_out)?;
         let len64 = u64::try_from(len).map_err(|_| DXD_ERR_INVALID_ARGUMENT)?;
-        let ptr = map_result(
-            device
-                .inner
-                .backend()
-                .map_buffer(dxd_core::BufferId(buffer), offset, len64),
-        )?;
+        let ptr = map_result(device.inner.backend().map_buffer(
+            dxd_core::BufferId(buffer),
+            offset,
+            len64,
+        ))?;
         // SAFETY: mapped_out validated above; ptr is valid per the backend
         // contract until unmap/destroy.
         unsafe { *mapped_out = ptr };
@@ -625,7 +640,12 @@ pub unsafe extern "C" fn dxd_buffer_map(
 pub unsafe extern "C" fn dxd_buffer_unmap(device: *const DxdDevice, buffer: u64) -> c_int {
     guard(|| {
         let device = unsafe { device_ref(device) }?;
-        map_result(device.inner.backend().unmap_buffer(dxd_core::BufferId(buffer)))?;
+        map_result(
+            device
+                .inner
+                .backend()
+                .unmap_buffer(dxd_core::BufferId(buffer)),
+        )?;
         Ok(())
     })
 }
@@ -850,9 +870,11 @@ pub unsafe extern "C" fn dxd_device_create_descriptor_set_layout(
             }
         }
         let slots = decoded;
-        let layout = map_result(device.inner.create_descriptor_set_layout(
-            DescriptorSetLayout { slots },
-        ))?;
+        let layout = map_result(
+            device
+                .inner
+                .create_descriptor_set_layout(DescriptorSetLayout { slots }),
+        )?;
         // SAFETY: checked non-null above.
         unsafe { *out_layout = layout.0 };
         Ok(())
@@ -988,11 +1010,10 @@ pub unsafe extern "C" fn dxd_device_create_graphics_pipeline2(
         let device = unsafe { device_ref(device) }?;
         out_ptr(out_pipeline)?;
         let raw = unsafe {
-            desc.as_ref()
-                .ok_or_else(|| {
-                    set_last_error("pipeline description is null");
-                    DXD_ERR_INVALID_ARGUMENT
-                })?
+            desc.as_ref().ok_or_else(|| {
+                set_last_error("pipeline description is null");
+                DXD_ERR_INVALID_ARGUMENT
+            })?
         };
         let num_targets = raw.num_render_targets as usize;
         if num_targets > raw.render_target_formats.len() {
@@ -1011,7 +1032,9 @@ pub unsafe extern "C" fn dxd_device_create_graphics_pipeline2(
         let depth_format = if raw.depth_format < 0 {
             None
         } else {
-            Some(map_result(decode_pipeline_texture_format(raw.depth_format))?)
+            Some(map_result(decode_pipeline_texture_format(
+                raw.depth_format,
+            ))?)
         };
         let mut input_layout = Vec::with_capacity(num_elements);
         for element in &raw.input_elements[..num_elements] {
@@ -1019,9 +1042,7 @@ pub unsafe extern "C" fn dxd_device_create_graphics_pipeline2(
                 slot: element.slot,
                 offset: element.offset,
                 format: map_result(decode_vertex_format(element.format))?,
-                classification: map_result(decode_input_classification(
-                    element.classification,
-                ))?,
+                classification: map_result(decode_input_classification(element.classification))?,
                 instance_step_rate: element.instance_step_rate,
             });
         }
@@ -1042,8 +1063,7 @@ pub unsafe extern "C" fn dxd_device_create_graphics_pipeline2(
             base: PipelineDesc {
                 kind: PipelineKind::Graphics {
                     vertex: dxd_core::ShaderId(raw.vertex_shader),
-                    pixel: (raw.pixel_shader != 0)
-                        .then_some(dxd_core::ShaderId(raw.pixel_shader)),
+                    pixel: (raw.pixel_shader != 0).then_some(dxd_core::ShaderId(raw.pixel_shader)),
                 },
                 layout: dxd_core::DescriptorSetLayoutId(raw.layout),
             },
@@ -1205,8 +1225,11 @@ pub unsafe extern "C" fn dxd_cmdlist_copy_buffer_to_texture(
 ) -> c_int {
     guard(|| {
         let list = unsafe { list_mut(list) }?;
-        list.inner
-            .copy_buffer_to_texture(dxd_core::BufferId(buffer), buffer_offset, dxd_core::TextureId(texture));
+        list.inner.copy_buffer_to_texture(
+            dxd_core::BufferId(buffer),
+            buffer_offset,
+            dxd_core::TextureId(texture),
+        );
         Ok(())
     })
 }
@@ -1222,8 +1245,11 @@ pub unsafe extern "C" fn dxd_cmdlist_copy_texture_to_buffer(
 ) -> c_int {
     guard(|| {
         let list = unsafe { list_mut(list) }?;
-        list.inner
-            .copy_texture_to_buffer(dxd_core::TextureId(texture), dxd_core::BufferId(buffer), buffer_offset);
+        list.inner.copy_texture_to_buffer(
+            dxd_core::TextureId(texture),
+            dxd_core::BufferId(buffer),
+            buffer_offset,
+        );
         Ok(())
     })
 }
@@ -1254,7 +1280,8 @@ pub unsafe extern "C" fn dxd_cmdlist_bind_descriptor_set(
 ) -> c_int {
     guard(|| {
         let list = unsafe { list_mut(list) }?;
-        list.inner.bind_descriptor_set(dxd_core::DescriptorSetId(set));
+        list.inner
+            .bind_descriptor_set(dxd_core::DescriptorSetId(set));
         Ok(())
     })
 }
@@ -1494,7 +1521,10 @@ pub unsafe extern "C" fn dxd_cmdlist_set_scissor_rects(
             let raw = unsafe { slice::from_raw_parts(rects, count) };
             for rect in raw {
                 decoded.push(map_result(ScissorRect::new(
-                    rect.left, rect.top, rect.right, rect.bottom,
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
                 ))?);
             }
         }
@@ -1648,7 +1678,11 @@ pub unsafe extern "C" fn dxd_fence_signal(
             set_last_error("out_signal_value is null");
             return Err(DXD_ERR_INVALID_ARGUMENT);
         }
-        let value = map_result(device.inner.signal_fence(list.inner.commands(), &mut fence.inner))?;
+        let value = map_result(
+            device
+                .inner
+                .signal_fence(list.inner.commands(), &mut fence.inner),
+        )?;
         // SAFETY: checked non-null above.
         unsafe { *out_signal_value = value };
         Ok(())

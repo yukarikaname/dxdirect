@@ -1,0 +1,11 @@
+[package]
+name = "dxd-android"
+description = "dxdirect Android vendor kernel interfaces: Qualcomm KGSL (/dev/kgsl-3d0), ARM Mali kbase (/dev/mali0), PowerVR drm/imagination (/dev/dri/renderD*)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dxd-core = { path = "../dxd-core" }
+dxd-linux = { path = "../dxd-linux" }
+libc = "0.2"

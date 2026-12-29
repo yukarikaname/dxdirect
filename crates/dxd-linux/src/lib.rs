@@ -34,12 +34,13 @@ pub mod amd;
 pub mod backend;
 pub mod intel;
 pub mod nvidia;
+pub mod qualcomm;
 pub mod vendor;
 
-use dxd_core::BackendKind;
-use vendor::{Result, VendorError};
 pub use backend::{LinuxBackend, ProgramCompiler};
+use dxd_core::BackendKind;
 pub use vendor::VendorKind;
+use vendor::{Result, VendorError};
 
 /// Which vendor a render/kfd node belongs to (PCI vendor id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +48,8 @@ pub enum DetectedVendor {
     Amd,
     Intel,
     Nvidia,
+    /// Qualcomm Adreno via the upstream MSM DRM render node.
+    Qualcomm,
 }
 
 /// Enumerate GPU render nodes and their vendors via sysfs PCI ids.
@@ -55,7 +58,9 @@ pub enum DetectedVendor {
 ///   0x1002 AMD, 0x8086 Intel, 0x10de NVIDIA.
 pub fn detect() -> Vec<(String, DetectedVendor)> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else { return out };
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
     for ent in entries.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
         // renderD* nodes are the compute-safe ones (no modesetting).
@@ -63,13 +68,26 @@ pub fn detect() -> Vec<(String, DetectedVendor)> {
             continue;
         }
         let vendor_path = ent.path().join("device/vendor");
-        let Ok(vstr) = std::fs::read_to_string(vendor_path) else { continue };
-        let vid = u32::from_str_radix(vstr.trim().trim_start_matches("0x"), 16).unwrap_or(0);
-        let v = match vid {
-            0x1002 => DetectedVendor::Amd,
-            0x8086 => DetectedVendor::Intel,
-            0x10de => DetectedVendor::Nvidia,
-            _ => continue,
+        let v = match std::fs::read_to_string(&vendor_path)
+            .ok()
+            .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        {
+            Some(0x1002) => DetectedVendor::Amd,
+            Some(0x8086) => DetectedVendor::Intel,
+            Some(0x10de) => DetectedVendor::Nvidia,
+            _ => {
+                // Qualcomm GPUs on Linux are platform devices (no PCI
+                // vendor file); identify them by the DRM driver name.
+                let driver = std::fs::read_link(ent.path().join("device/driver"))
+                    .ok()
+                    .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .unwrap_or_default();
+                if driver == "msm" || driver == "msm_drm" {
+                    DetectedVendor::Qualcomm
+                } else {
+                    continue;
+                }
+            }
         };
         out.push((format!("/dev/{}", name), v));
     }
@@ -96,6 +114,7 @@ pub fn open(node: &str, v: DetectedVendor) -> Result<Box<dyn vendor::VendorDevic
         }
         DetectedVendor::Intel => Ok(Box::new(intel::IntelDrmDev::open(node)?)),
         DetectedVendor::Nvidia => Ok(Box::new(nvidia::NvidiaM1l::open(node)?)),
+        DetectedVendor::Qualcomm => Ok(Box::new(qualcomm::MsmDrmDev::open(node)?)),
     }
 }
 
@@ -109,7 +128,10 @@ fn open_render_fd(node: &str) -> Result<std::os::unix::io::RawFd> {
         )
     };
     if fd < 0 {
-        return Err(VendorError::Io("render node open", std::io::Error::last_os_error().raw_os_error().unwrap_or(0)));
+        return Err(VendorError::Io(
+            "render node open",
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+        ));
     }
     Ok(fd)
 }
@@ -129,6 +151,10 @@ mod tests {
         assert_eq!(VendorKind::Amd.name(), "amd");
         assert_eq!(VendorKind::Intel.name(), "intel");
         assert_eq!(VendorKind::Nvidia.name(), "nvidia");
+        assert_eq!(VendorKind::Qualcomm.name(), "qualcomm");
+        assert_eq!(VendorKind::Adreno.name(), "adreno");
+        assert_eq!(VendorKind::Mali.name(), "mali");
+        assert_eq!(VendorKind::PowerVr.name(), "powervr");
     }
 }
 /// Open the dxd-core-facing Linux backend for a vendor `BackendKind`.
@@ -142,6 +168,7 @@ pub fn open_backend(kind: BackendKind) -> dxd_core::Result<LinuxBackend> {
         BackendKind::NvidiaRm => (DetectedVendor::Nvidia, "NVIDIA"),
         BackendKind::AmdDrm => (DetectedVendor::Amd, "AMD"),
         BackendKind::IntelDrm => (DetectedVendor::Intel, "Intel"),
+        BackendKind::MsmDrm => (DetectedVendor::Qualcomm, "Qualcomm Adreno (MSM DRM)"),
         _ => {
             return Err(dxd_core::Error::InvalidArgument(
                 "not a Linux vendor backend kind",
@@ -151,9 +178,7 @@ pub fn open_backend(kind: BackendKind) -> dxd_core::Result<LinuxBackend> {
     let (node, vendor) = detect()
         .into_iter()
         .find(|(_, detected)| *detected == want)
-        .ok_or_else(|| {
-            dxd_core::Error::Backend(format!("no {name} GPU render node detected"))
-        })?;
+        .ok_or_else(|| dxd_core::Error::Backend(format!("no {name} GPU render node detected")))?;
     let device = open(&node, vendor)?;
     Ok(LinuxBackend::new(device))
 }
