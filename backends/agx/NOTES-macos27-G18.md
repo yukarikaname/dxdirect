@@ -5550,3 +5550,49 @@ Loader handle conventions learned (disassembly-verified):
 
 Runtime paths: libdxd/agx3c resolve relative to the ICD dylib itself
 (dladdr), cwd-independent; DXD_LIB/DXD_AGX3C override.
+
+## ICD memory/buffers + vertex compile + the tri capture's FS program located (2026-12-29)
+
+**ICD object layer**: vkAllocateMemory/vkFreeMemory/vkMapMemory/
+vkUnmapMemory (host mmap backing; GPU visibility through the AGX kext BO
+allocator is the documented next increment) + vkCreateBuffer/
+vkDestroyBuffer/vkGetBufferMemoryRequirements/vkBindBufferMemory, all
+device-first signatures per the 1.4.370 header. icd_compute_selftest
+extended: buffer requirements (1024/256/type0), bind, map/write/read
+roundtrip OK, GPU submit bit-exact, fence, clean teardown — PASS.
+
+**Vertex shaders compile** (agx3c b2f789f): the fork's
+agx_nir_lower_uvs TU links into the shim; for --stage vertex it runs
+with a zeroed unlinked layout (the pass derives it from the shader's
+store_output set via gather_components), relocatable placeholder indices
+per agx_chip_relocatable_uvs, layer_as_varying=false, no root table.
+color.vert (gl_VertexIndex + vec4 varying) -> 168-byte AGX3d, decodes
+clean (23 instrs, 0 unknown, ends in end). ALL THREE STAGES NOW
+COMPILE: compute 50B / fragment 126B / vertex 168B, all decode-verified.
+
+**Graphics program assembly API mapped** (fork, MIT):
+agx3_g18g_graphics_program_generate(desc, program) — "scratch-free
+vertex and fragment programs", canonical GPU1 output re-encoded as agx3d
+(agx3_transcode_agx3d_ioto / agx3_reencode). desc = the same
+agx3_g17p_graphics_program_desc as compute (program_va, shader_va,
+uniform_ranges, shader_binary_size, ...). This is the Ioto/CDM launch
+contract — needed for the fork's Linux path; the macOS capture path
+needs the container/USC contract instead (below).
+
+**The tri capture's fragment program FOUND** (offline RE, no GPU):
+shader-library region 0x104d0c000 of tri_m6.cap holds six
+`a3 00 01 00 10 00 00 00 30 00` containers (same kernel-unit format as
+the batch capture). At region+0x680: [size word 0xc0 at +0x640]
+[const section: `08 04` + nops 0x680..0x6bf] [**FS main text at
++0x6c0, 58 bytes, 7 AGX3d instructions ending in `end`** — decodes
+clean]. Its last 24 bytes match Apple's oracle.color.fragment.g18g.bin
+tail — the captured triangle's fragment program is standard AGX3d text
+in the same container convention as the batch capture's add kernel.
+
+**Injection plan anchor**: replacing those 58 bytes with an agx3c-
+compiled FS (ours is 126B for a passthrough — size differs, so the
+container size word at +0x640 and any USC bind-word size references in
+the render stream need consistent updates) is now a concrete, bounded
+RE task: the program slot, its container, and its decode are all
+located. VS slot: among the other five containers (main text at
+container+0x40 by convention; not yet individually decoded).
