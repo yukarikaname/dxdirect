@@ -4559,3 +4559,40 @@ analogue of the compute 192B parameter decode already banked.
 This keeps M2 on one authoring backbone: batch_stream's `11/09` grammar
 authoring serves both compute (proven, 60x over translation) and, once the
 render word semantics are decoded, draw calls toward an authored triangle.
+
+## M2 render command-word inventory: shared 11 01/03/05/07 + 09 21, render-specific 11 25/31/37 + 09 25/31/... (2026-12-29)
+
+Tokenized the command streams by scanning opcode bytes 0x11 / 0x09 and their
+following byte, across the compute block (m6_batch) and the two render
+streams (tri_m6 0x104dc4000 ext138, 0x104dcc000 ext1998):
+
+- **Shared (compute AND render)**: `11 01`, `11 03`, `11 05`, `11 07`,
+  `09 21` — the common command-word family (setup/state; `11 05`+param is the
+  block header batch_stream already authors for compute).
+- **Compute-only**: `09 29`, `09 33`, `11 33` (CDM dispatch-specific).
+- **Render-specific**: `11 25`, `11 31`, `11 37`; `09 25`, `09 31`, `09 37`,
+  `09 39`, `09 45`, `09 47`, `09 53`, `09 55`, `09 61`.
+- **Render B (the long stream) is GROUPED**: the `11`-headed words cluster at
+  offsets 0/6/12, 154/168/182, 576/582/588, 730/744/758, 1152/1158/1164,
+  1296/1310/1324, 1536/1542/1548, 1680/1694/1708 — ~8 command groups at a
+  repeating cadence (group gaps 154,422,154,422,...), and the `09 xx` words
+  appear in x2 PAIRS (likely buffer/VA reference pairs). This is the shape of
+  a multi-draw / multi-state render sequence, not a single dispatch.
+
+**Read.** The render draw streams share the compute `11/09` command-word
+backbone (confirming the prior note) and add a render-specific word set
+(`11 25/31/37`, the `09 2x..6x` family) arranged in repeating per-draw
+groups with paired `09` buffer references. batch_stream's authoring backbone
+(template + parameter) extends to render by: keeping the shared `11 01/03/05/
+07`+`09 21` setup words, emitting the render-specific word groups per draw,
+and filling the paired `09` buffer/VA references.
+
+**Remaining RE (the frontier, multi-session):** the SEMANTICS of each
+render-specific word — which `11 xx`/`09 xx` is draw-call, vertex-fetch,
+state-setup, attachment-binding; how the paired `09` words encode buffer VAs;
+and the per-draw group cadence. This needs the AGX VDM/tiler command grammar
+(agx-re / asahi M5 `m5/command.rs` translate_render_command is the public
+reference for the G17/G18 render command lowering) — the decode that turns
+the word inventory into an authored draw stream. Until then M2 has the
+backbone (shared grammar + batch_stream authoring + resource plan) and the
+word inventory, but not the per-word render semantics.
