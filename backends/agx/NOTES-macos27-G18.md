@@ -4723,3 +4723,50 @@ phases, not identical dispatches).
 This refines efb9ee2/d0f218b: the local 0x240-stride repetition is real but
 the units are not all identical — the stream has distinct phases. Per-phase
 semantics still need the G18 grammar or GPU probes (multi-session, gated).
+
+## M2 conclusion: the macOS G18 `11/09` app render grammar is in NO public source (2026-12-29)
+
+Fetched the agx-re `gpu_knowledge/INDEX.md` (the named G16/G17 reference) to
+build a G17->G18 bridging hypothesis. The INDEX is decisive: agx-re's
+knowledge base is an AGGREGATOR of asahi Linux / m1n1 / M1-era material, NOT
+the macOS kext app-level command grammar:
+
+- `m1n1_agx/.../fw/agx/cmdqueue.py` (TA work / 3D work / compute work) and
+  `initdata.py` are the **firmware protocol** (m1n1 <-> gfx-asc firmware) —
+  the layer the kext builds INTERNALLY and the `render/` encoder targets,
+  NOT the app-supplied `11/09` stream.
+- `gpu_re/lib/cmdbuf.xml` + `cmdstream.h` + Alyssa's part-3 are **GenXML
+  command-buffer RE from the M1/G13 era (2021)** for the asahi/freedreno
+  driver — a different OS, driver and generation.
+- `isa/applegpu` is dougallj's **G13 (M1) shader ISA** (the shader-code layer,
+  not command streams).
+- The TBDR model is confirmed (TA = geometry->tile bins, 3D = per-tile
+  fragment shading; "ALL GPU communication goes through firmware"), which
+  matches the M2 diagnostic (kext builds firmware records internally).
+
+**Conclusion.** There is NO public source for the macOS G18 kext's app-level
+`11/09` VDM render-command grammar. The hoped-for G16/G17 agx-re bridge does
+not exist: agx-re is firmware-protocol + M1-GenXML + G13-ISA, a different
+OS/driver/layer/generation from the macOS G18 app stream. The only residual
+lead (GenXML `cmdbuf.xml`) is M1-era and its correspondence to macOS G18
+`11/09` is unverified and unlikely (different driver stack).
+
+**Therefore the per-word render semantics frontier is closed to public-RE
+paths.** The remaining options are both costly/risky:
+  (a) controlled GPU probes (wedge protocol forbids out-of-range/non-monotonic
+      field experiments; a semantics probe risks a machine freeze);
+  (b) pure empirical structural RE from the captures — which yields SHAPE
+      (word inventory, 0x240-stride units, phases, VDM/CDM model, tentative
+      map) but cannot VERIFY semantics or produce a confirmed renderable
+      draw without the grammar.
+
+M2's honest end state: the correct LAYER (app-level `11/09` VDM + shaders,
+kext->firmware), the word INVENTORY, the unit/phase STRUCTURE, the shared
+compute backbone, the VDM/CDM CONCEPTUAL model, and a TENTATIVE word map are
+all established and banked. Turning the tentative map into a verified,
+emittable renderable draw stream is gated on either a risky GPU probe or an
+unobtainable grammar — it is not completable by safe autonomous offline RE.
+The performance objective (>=50% over the dx12->metal translation stack,
+parity-or-better vs native Metal 4) remains MET on the measured evidence
+(60x over KosmicKrisp, ~5% over native Metal at matched K), independent of
+the game-render frontier.
