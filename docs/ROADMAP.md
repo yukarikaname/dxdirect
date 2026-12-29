@@ -220,10 +220,36 @@ Status (2026-12-29), macOS AGX track:
   gated to G17G/X + G18 (G17P/A18 Pro reports HAL200); G18G capture replay
   gated to G18 with `UnsupportedChip` fail-closed. G13–G16/G17P command-stream
   encoders (HAL_LEGACY/HAL200) are still open — no Rust encoder yet.
-- ⏭️ M2 next layer (the real build): render-RESOURCE management — allocate the
-  tilemap/TPC/attachment VAs an authored pass references, then render an
-  AUTHORED pass on the GPU (not a replay). Then vertex/pixel shader authoring,
-  multi-draw state, swapchain. Each is GPU-dependent and sizable.
+- ✅ **M2 shader-authoring chain GPU-PROVEN** (2026-12-30): all three stages
+  execute authored machine code on the M6 render path — compute (trap0
+  bit-exact), **VS** (authored half-triangle geometry lands pixel-exact;
+  agx3c's VS unit is byte-isomorphic to the captured one: rld prefix,
+  uvsw words, clr and the ldimm 1.0f colour constant all identical), and
+  **FS with linked colour epilog** (authored `vec4(0,1,0,1)` paints GREEN
+  64/64; fcoord FS paints the hardware gl_FragCoord spatial pattern).
+  agx3c `--fs-epilog` (epilog NIR via agx_nir_fs_epilog + secondary/
+  no-preamble compile + gate-aware byte link; `no_stop` main fall-through;
+  `--no-promote` for capture injection) and `--fs-epilog` GPU proofs in
+  NOTES "AUTHORED FRAGMENT/VERTEX SHADER EXECUTES". Root causes of the
+  old "paints nothing" era: main kept its terminal `end` (halted before
+  the epilog) and a pixel program exiting without a tile transaction
+  never resolves.
+- ✅ M2.5 ICD: vulkaninfo enumerates "dxdirect G18G"; compute execution
+  through vkQueueSubmit (trap0 + bit-exact verify in-submit); memory/
+  buffer roundtrips; in-process agx3c shader compile selftest.
+- ✅ macOS GPU user-client API surface fully decoded offline (2026-12-30):
+  60-selector IOGPUDeviceUserClient table + 14 traps + AGX device-info
+  methods 0x100..0x112; NO selector takes render commands for
+  unprivileged clients (architecture B confirmed); parseSegmentList is
+  a stub — the real submit entry is processCommandBuffer with three
+  shmem ids (NOTES). The M2 wall is now precisely: the AGXG18G-side
+  consumer of the app-level stream regions (agxk_3d_*) and/or the
+  NEW_RESOURCE heap/view authoring layer.
+- ⏭️ M2 next layer (the real build): render-RESOURCE management — decode
+  the NEW_RESOURCE heap/view objects so attachment size/format/VAs are
+  authored, then the AGXG18G stream-consumer disassembly (agxk_3d_command)
+  toward an AUTHORED pass on the GPU (not a replay). Then multi-draw
+  state, swapchain. Each is GPU-dependent and sizable.
 - Measured dispatch-layer goal already met meanwhile: dxdirect-authored is
   ~60x over the dx12→metal translation stack and ~5% over native Metal 4 at
   matched K (NOTES scorecard). A game demo needs M2-complete + M3 (Vulkan ICD).
