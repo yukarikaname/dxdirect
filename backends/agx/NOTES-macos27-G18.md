@@ -4851,3 +4851,64 @@ grammar / deferred GPU probes: (a) SEMANTICS of handle/sub/trail (what
 state they set), (b) the preamble generation rule, (c) post-chain unit
 body + unit ordering + tail semantics. A renderable authored draw needs
 (a)-(c); the unknown is now sharply localized — not stream-wide.
+
+## aurora-silicon = authoritative M6 FIRMWARE-layer reference; layer vs the macOS 11/09 wall (2026-12-29)
+
+Owner pointed to aurora-silicon (not previously checked — a real gap in the
+"no public source" sweep). Confirmed by fetching the repos:
+
+**What aurora has (M6 / G18G / T8152 / J873):**
+- `aurora-silicon/linux drivers/gpu/drm/asahi/g18/` — a complete G18 Linux DRM
+  backend. Firmware-layer command files in `g18/fw/`:
+  - `render_command.rs` (34 KB), header: "G18 (J873/T8152, 26A428 HAL400) TA
+    and 3D firmware commands, the M6 channel configuration, SKSM kick-entry
+    operands and tag14 kicks." Command selectors (first u32 of every
+    inner-ring command): TA=0, 3D=1, fast-blit=2, compute=3, tag15
+    channel-config=15, tag14 add-kicks=14. Fixed-size command buffers:
+    TA = 0x980 B, 3D = 0x2240 B, with named fields at byte offsets. Register
+    programs = 12-byte entries `[header u32 (reg# in masked bits 0xfffc0006)
+    | value u64]`, placed at TA +0x60 / 3D +0xa0,0x7c0,0xee0,0x1600 (main,
+    store, resume, load). M5 vs M6 channel config: M5 0x86 B, M6 0x98 B (M6
+    inserts a u32 flag at +0x6e and a u64 at +0x72). "Pure serializers" —
+    register VALUES come from g18_render (Mesa side).
+  - `render_params.rs` (120 KB) RegisterWrite defs; `m5_render.rs`,
+    `m5_render_target.rs` (the M5 command path M6 reuses); `submission.rs`
+    (357 KB SKSM machinery); `queue/graphics*.rs`, `scheduler.rs`.
+- `hardware-validation/GPUs.md`: G18G = M6 (T8152), AGX3D ISA, "HAL 300
+  record format, Gen10 descriptors, Gen5 samplers, SKSM-only submission";
+  driver status "experimental bring-up: M5 command paths with agx3d code;
+  RENDERING UNQUALIFIED". `traces/gpu/` has 19 Mesa-run GPU traces.
+- `isim/docs/protocols/METAL.md` = iOS-simulator Metal XPC transport (Darling/
+  mtlvk direction) — NOT the AGX command layer; not useful here.
+
+**Layer analysis (decisive).** aurora's format is the FIRMWARE layer: what the
+Linux DRM driver submits DIRECTLY to the GPU (u32 selectors 0/1, fixed-size
+TA/3D buffers, 12-byte register programs, SKSM kicks). My M2 wall is the
+macOS kext APP-level `11/09` VDM word streams (variable-length, byte opcodes
+0x11/0x09, 0x240-stride units, 0x302080XX state handles, header rules
+P1=0x100000+0x300*i etc.). DIFFERENT formats. The macOS kext is itself the
+TRANSLATOR app-level `11/09` -> firmware TA/3D commands. aurora never touches
+the macOS kext interface (Linux bypasses the kext), so aurora does NOT provide
+the `11/09` grammar. The earlier conclusion "no public source for the macOS G18
+`11/09` APP render grammar" STANDS for that grammar.
+
+**What aurora enables (concrete, two paths):**
+1. M6 firmware reference for `render/` (SAFE, offline, actionable now).
+   `render/` was ported from asahi M5; aurora's `g18/fw` is the M6 (HAL400)
+   evolution of that SAME M5 path. Cross-reference validates/updates the G18
+   firmware encoder: TA/3D command sizes, M5->M6 channel-config delta
+   (0x86->0x98), 12-byte register-entry encoding, SKSM kick operands.
+2. Potential BYPASS of the `11/09` wall (UNTESTED hypothesis, highest value).
+   IF the macOS IOKit user client (0x100005) exposes a method that accepts
+   FIRMWARE-level TA/3D commands, dxdirect could author them directly with
+   aurora's decoded format and bypass the proprietary `11/09` grammar entirely.
+   Diagnostic 489ab40 proved firmware descriptors are kext-internal (absent
+   from user memory) but does NOT prove the user client REJECTS them as input.
+   Next investigation is OFFLINE: enumerate the user-client method set from
+   dxdirect's own IOKit path (render_session.rs / native_batch.rs) and the
+   capture's submission records — no GPU probe needed to start. A firmware
+   probe would still be deferred per the wedge protocol.
+
+**License:** aurora linux = "GPL-2.0-only OR MIT" (per render_command.rs
+header); Mesa = MIT. Knowledge-only: do NOT copy GPL code into the MIT tree
+(same rule as reference/).
