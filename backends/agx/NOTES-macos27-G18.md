@@ -4702,3 +4702,24 @@ model + a tentative word map are all established. What remains — verifying
 each word's exact semantics and emitting a renderable authored draw — is
 gated on the Apple-proprietary G18 grammar (no local/public source for G18;
 agx-re is G16/G17) or controlled GPU probes, and is multi-session RE.
+
+## M2 render-unit diff: unit0≈unit1, unit2 differs — heterogeneous, not N-draw (2026-12-29)
+
+Byte-diffing the 0x240(576B)-stride units of the long render stream
+(0x104dcc000, ext 1998 ≈ 3.46 units):
+- unit0 vs unit1: **1 differing byte** (+0x003: 00 -> 03; the u32 at +0x002
+  reads 0x00100000 vs 0x00100300) — near-identical units.
+- unit1 vs unit2: **454 differing bytes** — a different command sequence.
+
+So the stream is `[unit0][unit1≈unit0][unit2-different][partial]`, NOT a
+uniform N-draw batch like compute's 64 identical 192B blocks. Render is a
+heterogeneous multi-phase sequence (two near-identical units — plausibly a
+paired pass or two same-type draws — followed by a different unit, plausibly
+a state/teardown or fragment phase). The compute "template x N + param
+stride" authoring model therefore does NOT apply to render; render authoring
+must emit a heterogeneous command sequence (the 0x240-stride units are
+phases, not identical dispatches).
+
+This refines efb9ee2/d0f218b: the local 0x240-stride repetition is real but
+the units are not all identical — the stream has distinct phases. Per-phase
+semantics still need the G18 grammar or GPU probes (multi-session, gated).
