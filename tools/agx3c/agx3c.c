@@ -33,6 +33,7 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_chip.h"
+#include "lib/agx_uvs.h"
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "nir.h"
@@ -641,6 +642,18 @@ main(int argc, char **argv)
                   nir_lower_io_use_interpolated_input_intrinsics);
       NIR_PASS(_, nir, nir_lower_io_to_scalar,
                nir_var_shader_in | nir_var_shader_out, NULL, NULL);
+      if (stage == MESA_SHADER_VERTEX) {
+         /* Vertex outputs -> UVS (user varying slots): the pass derives
+          * the unlinked layout itself (gather_components); relocatable
+          * writes placeholder indices that pipeline linking rewrites.
+          * v1: no gl_Layer transport (layer_as_varying=false, no root
+          * table -> layer_zero_root_offset=-1). */
+         struct agx_unlinked_uvs_layout uvs_layout = {0};
+         NIR_PASS(_, nir, agx_nir_lower_uvs, &uvs_layout,
+                  false /* layer_as_varying */,
+                  agx_chip_relocatable_uvs(target_chip(target)),
+                  -1 /* layer_zero_root_offset */);
+      }
       if (stage == MESA_SHADER_FRAGMENT) {
          NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
          /* FS colour output -> epilog form: the fork's device epilog

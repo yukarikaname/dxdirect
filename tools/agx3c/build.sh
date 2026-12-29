@@ -34,7 +34,8 @@ INCLUDES="-I$MESA_SRC/include
    -I$MESA_BUILD/src -I$MESA_BUILD/src/aurora
    -I$MESA_BUILD/src/compiler -I$MESA_BUILD/src/compiler/glsl
    -I$MESA_BUILD/src/compiler/nir -I$MESA_BUILD/src/util
-   -I$MESA_BUILD/src/util/format -I$MESA_BUILD/src/c11/include"
+   -I$MESA_BUILD/src/util/format -I$MESA_BUILD/src/c11/include
+   -I$MESA_BUILD/src/aurora/genxml -I$MESA_SRC/src/aurora/lib"
 
 # CRITICAL: the shim must see the SAME struct layouts as the prebuilt Mesa
 # libraries. Mesa's build defines HAVE_FUNC_ATTRIBUTE_PACKED (among others),
@@ -69,6 +70,7 @@ aurora/lib/agx_nir_lower_tilebuffer.c
 aurora/lib/agx_tilebuffer.c
 aurora/lib/agx_nir_lower_vbo.c
 aurora/lib/agx_bg_eot_key.c
+aurora/lib/agx_nir_lower_uvs.c
 aurora/layout/formats.c"
 
 LIB_ARGS="$(python3 - "$MESA_BUILD/build.ninja" "$MESA_SRC" <<'PY'
