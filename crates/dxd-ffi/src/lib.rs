@@ -1744,3 +1744,183 @@ pub unsafe extern "C" fn dxd_fence_bind(
         Ok(())
     })
 }
+
+// ---------------------------------------------------------------------------
+// Compute session C ABI (macOS/AGX)
+//
+// The proven native batch submission path (crates/dxd-agx::native_batch::
+// BatchSession: captured G18G setup + dxdirect-authored dispatch stream,
+// trap0 submission) behind an opaque handle. The Vulkan ICD
+// (tools/dxd-vk-icd) uses it for compute execution and its self-test.
+//
+// Lifecycle: dxd_compute_open -> dxd_compute_run / dxd_compute_read_output
+// -> dxd_compute_close. A single handle is not thread-safe.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod compute_ffi {
+    use super::{
+        guard, set_last_error, DXD_ERR_BACKEND, DXD_ERR_INVALID_ARGUMENT,
+    };
+    use std::ffi::c_int;
+
+    /// Opaque compute session handle (owned by the library).
+    pub struct DxdComputeSession {
+        pub inner: dxd_agx::native_batch::BatchSession,
+    }
+
+    /// SAFETY: the handle is exclusively owned by the caller per the
+    /// documented lifecycle (open -> run/read -> close), so a mutable
+    /// reference aliasing it is sound.
+    unsafe fn session_ref<'a>(
+        p: *mut DxdComputeSession,
+    ) -> Result<&'a mut DxdComputeSession, c_int> {
+        if p.is_null() {
+            set_last_error("null compute session handle");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        Ok(unsafe { &mut *p })
+    }
+
+    /// Open a compute session: opens the G18G AGX service and replays the
+    /// captured m6_batch setup (resources, bindings, command stream). No
+    /// GPU work is submitted.
+    ///
+    /// # Safety
+    /// `session` must be null or a pointer slot not yet closed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_compute_open(
+        session: *mut *mut DxdComputeSession,
+    ) -> c_int {
+        guard(|| {
+            if session.is_null() {
+                set_last_error("dxd_compute_open: null out-param");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            let opened =
+                match dxd_agx::native_batch::BatchSession::setup(false) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        set_last_error(&format!("dxd_compute_open: {e}"));
+                        return Err(DXD_ERR_BACKEND);
+                    }
+                };
+            let boxed =
+                Box::into_raw(Box::new(DxdComputeSession { inner: opened }));
+            unsafe { *session = boxed };
+            Ok(())
+        })
+    }
+
+    /// Run the built-in compute workload once on the GPU: writes dxdirect's
+    /// authored dispatch stream, zeroes the output window, submits via
+    /// trap0, and polls until the output matches the capture's expected
+    /// bytes. `dispatches` must be 64 (pinned workload; 0 means 64).
+    /// `timeout_ms` bounds the output poll (0 means 5000).
+    ///
+    /// Returns DXD_OK on bit-exact GPU output, DXD_ERR_BACKEND on any
+    /// failure or mismatch (details via dxd_last_error).
+    ///
+    /// # Safety
+    /// `session` must be a live handle from dxd_compute_open.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_compute_run(
+        session: *mut DxdComputeSession,
+        dispatches: u32,
+        timeout_ms: u32,
+    ) -> c_int {
+        guard(|| {
+            let s = unsafe { session_ref(session)? };
+            let n = if dispatches == 0 { 64 } else { dispatches as usize };
+            if n != 64 {
+                set_last_error(
+                    "dxd_compute_run: dispatches must be 64 (pinned workload)",
+                );
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            let timeout = std::time::Duration::from_millis(if timeout_ms == 0 {
+                5000
+            } else {
+                timeout_ms as u64
+            });
+            if let Err(e) = s.inner.write_authored_stream(n) {
+                set_last_error(&format!("dxd_compute_run: stream: {e}"));
+                return Err(DXD_ERR_BACKEND);
+            }
+            if let Err(e) = s.inner.zero_output(s.inner.expected_len()) {
+                set_last_error(&format!("dxd_compute_run: zero: {e}"));
+                return Err(DXD_ERR_BACKEND);
+            }
+            if let Err(e) = s.inner.submit() {
+                set_last_error(&format!("dxd_compute_run: submit: {e}"));
+                return Err(DXD_ERR_BACKEND);
+            }
+            match s.inner.verify(timeout) {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    set_last_error("dxd_compute_run: output mismatch");
+                    Err(DXD_ERR_BACKEND)
+                }
+                Err(e) => {
+                    set_last_error(&format!("dxd_compute_run: verify: {e}"));
+                    Err(DXD_ERR_BACKEND)
+                }
+            }
+        })
+    }
+
+    /// Copy `len` bytes from the live GPU-computed output window. `len`
+    /// must be <= the session's expected output length.
+    ///
+    /// # Safety
+    /// `session` must be a live handle; `buf` writable for `len` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_compute_read_output(
+        session: *mut DxdComputeSession,
+        buf: *mut u8,
+        len: usize,
+    ) -> c_int {
+        guard(|| {
+            let s = unsafe { session_ref(session)? };
+            if buf.is_null() {
+                set_last_error("dxd_compute_read_output: null buf");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            let mut tmp = vec![0u8; len];
+            if let Err(e) = s.inner.read_output(&mut tmp) {
+                set_last_error(&format!("dxd_compute_read_output: {e}"));
+                return Err(DXD_ERR_BACKEND);
+            }
+            unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr(), buf, len) };
+            Ok(())
+        })
+    }
+
+    /// The session's expected output length in bytes (1024 for the captured
+    /// workload); 0 when the handle is invalid.
+    ///
+    /// # Safety
+    /// `session` must be a live handle from dxd_compute_open.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_compute_output_len(
+        session: *const DxdComputeSession,
+    ) -> usize {
+        match unsafe { session_ref(session as *mut DxdComputeSession) } {
+            Ok(s) => s.inner.expected_len(),
+            Err(_) => 0,
+        }
+    }
+
+    /// Close the session (releases the AGX connection and mappings).
+    ///
+    /// # Safety
+    /// `session` must be a live handle from dxd_compute_open, or null.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_compute_close(
+        session: *mut DxdComputeSession,
+    ) {
+        if !session.is_null() {
+            drop(unsafe { Box::from_raw(session) });
+        }
+    }
+}

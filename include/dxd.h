@@ -375,3 +375,32 @@ int32_t dxd_fence_bind(const dxd_device *device, dxd_fence *fence,
 #endif
 
 #endif /* DXD_H */
+
+/* ------------------------------------------------------------------ */
+/* Compute session ABI (macOS/AGX): the native batch submission path  */
+/* (captured G18G setup + dxdirect-authored dispatch stream, trap0).  */
+/* Used by the Vulkan ICD for compute execution and self-tests.       */
+/* Opaque handle; not thread-safe per handle.                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct DxdComputeSession DxdComputeSession;
+
+/* Open: G18G AGX service + captured setup replay. No GPU work. */
+int dxd_compute_open(DxdComputeSession **session);
+
+/* Run the built-in 64-dispatch workload once on the GPU and verify the
+ * output against the capture's expected bytes. dispatches must be 64
+ * (0 means 64); timeout_ms bounds the poll (0 means 5000).
+ * Returns DXD_OK on bit-exact GPU output. */
+int dxd_compute_run(DxdComputeSession *session, uint32_t dispatches,
+                    uint32_t timeout_ms);
+
+/* Copy len bytes from the live GPU-computed output window. */
+int dxd_compute_read_output(DxdComputeSession *session, uint8_t *buf,
+                            size_t len);
+
+/* Expected output length in bytes (1024 for the captured workload). */
+size_t dxd_compute_output_len(const DxdComputeSession *session);
+
+/* Close the session. */
+void dxd_compute_close(DxdComputeSession *session);

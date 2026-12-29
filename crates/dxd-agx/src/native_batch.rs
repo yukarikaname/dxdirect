@@ -484,6 +484,24 @@ impl BatchSession {
         }
     }
 
+    /// Copy `buf.len()` bytes from the live output window (the CPU mapping
+    /// of the expected-output resource). For C-ABI consumers (the Vulkan
+    /// ICD's compute self-test): `buf.len()` must be <= `expected_len()`.
+    pub fn read_output(&self, buf: &mut [u8]) -> Result<()> {
+        if self.expected_target == 0 || buf.len() > self.expected_len() {
+            return Err(NativeError::NoExpectedTarget);
+        }
+        // SAFETY: expected_target maps the output resource (>= expected_len).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.expected_target as *const u8,
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+        }
+        Ok(())
+    }
+
     /// The live rid of creation call `index` (0 when not a creation).
     pub fn live_rid(&self, index: usize) -> u32 {
         self.live_rids.get(index).copied().unwrap_or(0)
