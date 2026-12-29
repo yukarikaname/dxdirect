@@ -5213,3 +5213,66 @@ before a real game: authored shaders (program blobs are captured AGX
 machine code — color is baked in), authored render-target/swapchain
 resolution (the captured view is 8x8), depth/stencil/multidraw state, and
 the Vulkan ICD / D3D12 frontend on top.
+
+## M2 frontier: shader authoring — the AGX machine-code compiler problem (2026-12-29)
+
+The method-1 template now renders dxdirect-AUTHORED geometry (previous
+section). The next content axis is SHADERS: the captured triangle's red
+color is baked into the captured fragment program (the uniform probe above
+is negative), and the captured program blobs are opaque AGX machine code.
+To author shaders we must produce AGX machine code. Survey of the options
+on this machine (macOS 27.3, M6/G18G):
+
+**1. Apple Metal toolchain (`xcrun -sdk macosx metal`) — produces IR, NOT
+machine code.** Verified: `metal -c tri.metal -o out.air` / `-o out.metallib`
+both emit a 3712-byte **LLVM bitcode wrapper** (`air64_v29-apple-macosx27.3`
+triple), i.e. air64 LLVM IR — not AGX machine code. The `-std=metal3.0`
+backend also emits bitcode. AGX machine-code generation happens later, in
+the Metal **compiler service** (GPUCompiler / AGXCompilerCore) at library
+load time, not in the offline toolchain. So the toolchain alone cannot hand
+us a program blob.
+
+**2. Apple AGXCompilerCore.framework — the actual AGX compiler.** Present at
+`/System/Library/PrivateFrameworks/AGXCompilerCore.framework` (binary lives
+in the dyld shared cache, like IOGPU; on-disk `Versions/A/` is Resources +
+`ds/` + `agxa_compiler_hash`). This is the service that turns air/metallib
+into AGX machine code. Invoking it directly = private-API RE (dlopen +
+objc runtime reflection, as `research/agx-vulkan/tools/agx_api_dump.m` does
+for IOGPU). Highest fidelity (it IS what Metal uses), but private and
+undocumented; also arguably "Metal-adjacent" (compiler service, not the
+Metal execution API — the project ban is on Metal EXECUTION backends, so a
+compiler-service use is a policy question for the owner).
+
+**3. Open-source asahi NIR→AGX compiler (Mesa `src/asahi`).** The asahi
+Linux driver compiles NIR (from SPIR-V / GLSL) to AGX machine code in the
+open. Porting it to macOS as a library is the ROADMAP's stated M2/M3 plan
+("build Mesa's NIR → AGX compiler as a library on macOS"). No asahi Mesa
+source is present locally yet (`reference/asahi-gpu` is the old 2021
+asahi-gpu repo; brew mesa 26.3.3 here is the KosmicKrisp/Metal-execution
+build with `libvulkan_kosmickrisp` + `libvulkan_lvp`, no AGX driver). This
+is the cleanest *public* path but the largest effort (LLVM/NIR deps, build
+system, G13–G18 ISA coverage).
+
+**4. Hand-authoring AGX machine code.** The compute path already rewrites
+single shader opcodes (fadd↔fmul↔ffma) in captured compute streams
+(`batch_stream`), so there is limited AGX ISA knowledge. But the render
+program blobs are sparse, metadata-interleaved structures (verified: region
+`0x10f8a0000` is ~11900 small non-zero runs, not dense code) — decoding the
+full render ISA to hand-write fragments is deep multi-session RE.
+
+**Recommended next step:** option 3 (asahi compiler port) as the durable
+public path, with option 2 (AGXCompilerCore) as a fast private-API spike to
+validate that authored air → AGX machine code → program blob actually
+renders (a compiler-service spike is CPU-side compilation, no GPU submit).
+Either way the deliverable is: MSL/NIR → AGX machine code → a program blob
+the captured setup template accepts, which unlocks authored colors/shaders
+and is the prerequisite for every game-facing milestone (M2.5 Vulkan ICD,
+M3 D3D12, M4 games).
+
+**Game-target reality check.** Minecraft *Java* on macOS renders through
+**OpenGL** (LWJGL), not Vulkan/D3D12 — running it natively via dxdirect
+would require a full OpenGL-3.2-core driver on direct AGX (a much larger
+effort than the Vulkan ICD / D3D12 frontend in the ROADMAP). A "game like
+Minecraft" is more directly served by the ROADMAP's Vulkan-title path (M2.5
+ICD → M4) or a D3D12 title under Wine (M4.5). The shader compiler above is
+the prerequisite for all of them.
