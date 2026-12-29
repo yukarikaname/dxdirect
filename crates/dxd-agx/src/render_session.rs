@@ -48,6 +48,9 @@ const SNAP_SLACK: usize = 0x100;
 pub enum RenderError {
     /// No known AGX accelerator service resolved.
     NoService,
+    /// The device is not a G18G chip; the captured render stream is
+    /// G18G-only.
+    UnsupportedChip(String),
     /// An IOKit call returned a non-zero kern_return.
     Iokit(&'static str, i32),
     /// The capture could not be parsed.
@@ -66,6 +69,10 @@ impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoService => write!(f, "no AGX accelerator service found"),
+            Self::UnsupportedChip(name) => write!(
+                f,
+                "service {name} is not a G18G chip: captured render replay is G18G-only"
+            ),
             Self::Iokit(op, rc) => write!(f, "{op}: IOKit kern_return 0x{rc:x}"),
             Self::Cap(e) => write!(f, "capture: {e}"),
             Self::Unmapped(a) => write!(f, "unmapped memory address 0x{a:x}"),
@@ -93,21 +100,24 @@ pub struct RenderSession {
 }
 
 impl RenderSession {
-    /// Open the first resolvable AGX accelerator service.
+    /// Open the first resolvable AGX accelerator service (G18G required for
+    /// the captured render replay; other chips fail closed).
     pub fn open() -> Result<Self, RenderError> {
-        for name in crate::AGX_SERVICE_NAMES {
-            if let Some((service, conn)) = crate::open_service(name, AGX_CLIENT_TYPE) {
-                return Ok(Self {
-                    service,
-                    conn,
-                    addr_map: AddrMap::new(),
-                    allocations: Vec::new(),
-                    rendered: false,
-                    observed: Vec::new(),
-                });
+        let opened = match crate::open_g18g_capture_agx(AGX_CLIENT_TYPE) {
+            Ok(opened) => opened,
+            Err(crate::OpenAgxError::NoService) => return Err(RenderError::NoService),
+            Err(crate::OpenAgxError::UnsupportedChip(name)) => {
+                return Err(RenderError::UnsupportedChip(name));
             }
-        }
-        Err(RenderError::NoService)
+        };
+        Ok(Self {
+            service: opened.service,
+            conn: opened.conn,
+            addr_map: AddrMap::new(),
+            allocations: Vec::new(),
+            rendered: false,
+            observed: Vec::new(),
+        })
     }
 
     /// Replay a parsed capture end to end. Returns true when the expected

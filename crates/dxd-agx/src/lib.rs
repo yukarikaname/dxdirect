@@ -50,18 +50,14 @@ pub mod selector {
 #[cfg(target_os = "macos")]
 pub const USC_PROFILE_INIT_OP: u8 = 0x0B;
 
-/// Known AGX accelerator service names, newest generation first. The kext
-/// name encodes the GPU generation (G13 = M1 ... G18 = M6); probing this
-/// list is how the C bring-up found devices across machines.
+/// Known AGX accelerator service names, newest generation first (see
+/// [`chip::KNOWN_SERVICE_NAMES`]; covers G13–G18 and the known board
+/// variants). The kext name encodes the GPU generation (G13 = M1 ...
+/// G18 = M6); on macOS the dynamic IORegistry scan in
+/// [`enumerate_agx_services`] is the primary discovery path and this list
+/// is the fallback.
 #[cfg(target_os = "macos")]
-pub const AGX_SERVICE_NAMES: [&str; 6] = [
-    "AGXAcceleratorG18G",
-    "AGXAcceleratorG17G",
-    "AGXAcceleratorG16G",
-    "AGXAcceleratorG15G",
-    "AGXAcceleratorG14G",
-    "AGXAcceleratorG13G",
-];
+pub const AGX_SERVICE_NAMES: &[&str] = chip::KNOWN_SERVICE_NAMES;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod ffi {
@@ -69,6 +65,7 @@ pub(crate) mod ffi {
 
     pub type MachPort = u32;
     pub type IoObject = u32;
+    pub type IoIterator = u32;
     pub type KernReturn = i32;
     pub type CfDictionary = *const c_void;
 
@@ -81,6 +78,21 @@ pub(crate) mod ffi {
         /// matches.
         pub fn IOServiceGetMatchingService(master_port: MachPort, matching: CfDictionary)
             -> IoObject;
+        /// Class-name matching dictionary (consumed by the matching call);
+        /// matches the class and its subclasses.
+        pub fn IOServiceMatching(name: *const c_char) -> CfDictionary;
+        /// Returns an iterator over every matching service (released with
+        /// `IOObjectRelease`).
+        pub fn IOServiceGetMatchingServices(
+            master_port: MachPort,
+            matching: CfDictionary,
+            iterator: *mut IoIterator,
+        ) -> KernReturn;
+        /// Next service from an iterator (0 at the end; each one released by
+        /// the caller).
+        pub fn IOIteratorNext(iterator: IoIterator) -> IoObject;
+        /// Registry entry name (the AGX service class name here).
+        pub fn IORegistryEntryGetName(entry: IoObject, name: *mut c_char) -> KernReturn;
         pub fn IOServiceOpen(
             service: IoObject,
             owner: MachPort,
@@ -242,6 +254,68 @@ pub(crate) fn open_service(name: &str, type_: u32) -> Option<(ffi::IoObject, ffi
     }
 }
 
+/// Enumerate every present `AGXAccelerator*` service through the IOKit
+/// registry (class match on `AGXAccelerator`, which covers subclasses such
+/// as `AGXAcceleratorG18G` and any board variant/revision not in the static
+/// list), newest known generation first. Each entry carries the parsed
+/// [`chip::AgxChip`] when the name follows the known scheme.
+#[cfg(target_os = "macos")]
+pub fn enumerate_agx_services() -> Vec<(String, Option<chip::AgxChip>)> {
+    let mut names: Vec<String> = Vec::new();
+    // SAFETY: IOServiceMatching returns a +1 retained dictionary that
+    // IOServiceGetMatchingServices consumes; the iterator and every service
+    // reference are released before returning.
+    unsafe {
+        let matching = ffi::IOServiceMatching(c"AGXAccelerator".as_ptr());
+        if !matching.is_null() {
+            let mut iter: ffi::IoIterator = 0;
+            if ffi::IOServiceGetMatchingServices(0, matching, &mut iter) == 0 && iter != 0 {
+                loop {
+                    let svc = ffi::IOIteratorNext(iter);
+                    if svc == 0 {
+                        break;
+                    }
+                    let mut buf = [0i8; 128];
+                    let kr = ffi::IORegistryEntryGetName(svc, buf.as_mut_ptr());
+                    ffi::IOObjectRelease(svc);
+                    if kr != 0 {
+                        continue;
+                    }
+                    let bytes: Vec<u8> = buf
+                        .iter()
+                        .take_while(|&&b| b != 0)
+                        .map(|&b| b as u8)
+                        .collect();
+                    if let Ok(name) = String::from_utf8(bytes) {
+                        if !names.contains(&name) {
+                            names.push(name);
+                        }
+                    }
+                }
+                ffi::IOObjectRelease(iter);
+            }
+        }
+    }
+    let mut entries: Vec<(String, Option<chip::AgxChip>)> = names
+        .into_iter()
+        .map(|name| {
+            let parsed = chip::AgxChip::parse_service_name(&name);
+            (name, parsed)
+        })
+        .collect();
+    entries.sort_by(|a, b| match (a.1, b.1) {
+        (Some(ca), Some(cb)) => cb
+            .generation
+            .number()
+            .cmp(&ca.generation.number())
+            .then_with(|| a.0.cmp(&b.0)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.0.cmp(&a.0),
+    });
+    entries
+}
+
 /// Which known AGX accelerator service names resolve on this machine,
 /// without opening any connection.
 #[cfg(target_os = "macos")]
@@ -250,6 +324,88 @@ pub fn probe_services() -> Vec<(&'static str, bool)> {
         .iter()
         .map(|name| (*name, service_exists(name)))
         .collect()
+}
+
+/// An opened AGX accelerator user client: the live service/connection
+/// handles plus the identity parsed from the service name.
+#[cfg(target_os = "macos")]
+pub struct OpenedAgx {
+    /// The service name that was opened (e.g. `AGXAcceleratorG18G`).
+    pub name: String,
+    /// Parsed chip identity, `None` if the name is not in the known scheme.
+    pub chip: Option<chip::AgxChip>,
+    /// Retained IOKit service object (release on teardown).
+    pub service: ffi::IoObject,
+    /// Open user-client connection (close on teardown).
+    pub conn: ffi::MachPort,
+}
+
+/// Open the first resolvable AGX accelerator: dynamically enumerated
+/// services (newest generation first), then the static known-name list as
+/// a fallback. Works across the M1–M6 family because discovery is by
+/// registry class, not a fixed six-name list.
+#[cfg(target_os = "macos")]
+pub fn open_first_agx(client_type: u32) -> Option<OpenedAgx> {
+    let dynamic = enumerate_agx_services();
+    for (name, chip) in &dynamic {
+        if let Some((service, conn)) = open_service(name, client_type) {
+            return Some(OpenedAgx {
+                name: name.clone(),
+                chip: *chip,
+                service,
+                conn,
+            });
+        }
+    }
+    for &name in AGX_SERVICE_NAMES {
+        if dynamic.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        if let Some((service, conn)) = open_service(name, client_type) {
+            return Some(OpenedAgx {
+                name: name.to_string(),
+                chip: chip::AgxChip::parse_service_name(name),
+                service,
+                conn,
+            });
+        }
+    }
+    None
+}
+
+/// Errors from [`open_g18g_capture_agx`].
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenAgxError {
+    /// No AGX accelerator service resolved.
+    NoService,
+    /// A device opened, but the chip does not support G18G capture replay
+    /// (the payload is the opened service name).
+    UnsupportedChip(String),
+}
+
+/// Open the first AGX accelerator and require the G18G capture-replay
+/// capability. The captured compute/render streams are G18G-only, so on
+/// any other chip this fails closed: the opened user client is closed and
+/// `UnsupportedChip(service_name)` is returned instead of submitting
+/// foreign bytes to the GPU.
+#[cfg(target_os = "macos")]
+pub fn open_g18g_capture_agx(
+    client_type: u32,
+) -> std::result::Result<OpenedAgx, OpenAgxError> {
+    let opened = open_first_agx(client_type).ok_or(OpenAgxError::NoService)?;
+    if opened
+        .chip
+        .is_some_and(|c| c.capabilities().g18g_capture_replay)
+    {
+        return Ok(opened);
+    }
+    // SAFETY: both handles are live and owned by `opened`; closed once here.
+    unsafe {
+        ffi::IOServiceClose(opened.conn);
+        ffi::IOObjectRelease(opened.service);
+    }
+    Err(OpenAgxError::UnsupportedChip(opened.name))
 }
 
 /// Owns partially opened IOKit handles. Closes everything still live when
@@ -368,7 +524,8 @@ fn usc_profile_init(port: ffi::MachPort) -> Result<()> {
 /// Drop closes both connections.
 #[cfg(target_os = "macos")]
 pub struct AgxDevice {
-    service_name: &'static str,
+    service_name: String,
+    chip: Option<chip::AgxChip>,
     agx_service: ffi::IoObject,
     agx_port: ffi::MachPort,
     iosrf_service: ffi::IoObject,
@@ -430,19 +587,15 @@ impl AgxDevice {
             ));
         }
 
-        // Open the first present AGX accelerator.
-        let mut opened = None;
-        for name in AGX_SERVICE_NAMES {
-            if let Some(handles) = open_service(name, AGX_SERVICE_TYPE) {
-                opened = Some((name, handles));
-                break;
-            }
-        }
-        let (service_name, (agx_service, agx_port)) =
-            opened.ok_or(AgxError::ServiceNotFound("AGXAccelerator"))?;
-        guard.agx_service = agx_service;
+        // Open the first present AGX accelerator (dynamic family scan).
+        let opened =
+            open_first_agx(AGX_SERVICE_TYPE).ok_or(AgxError::ServiceNotFound("AGXAccelerator"))?;
+        let service_name = opened.name;
+        let chip = opened.chip;
+        let agx_port = opened.conn;
+        guard.agx_service = opened.service;
         guard.agx_port = agx_port;
-        trace!("AGX open: {service_name}");
+        trace!("AGX open: {service_name} ({chip:?})");
 
         // AGX init in the C order; only GET_VERSION has a validated response
         // shape, the rest only need ret == 0 (same as C).
@@ -497,6 +650,7 @@ impl AgxDevice {
 
         let device = Self {
             service_name,
+            chip,
             agx_service: guard.agx_service,
             agx_port: guard.agx_port,
             iosrf_service: guard.iosrf_service,
@@ -517,8 +671,14 @@ impl AgxDevice {
     }
 
     /// The AGX service name that was opened (e.g. `AGXAcceleratorG18G`).
-    pub fn service_name(&self) -> &'static str {
-        self.service_name
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+
+    /// Parsed chip identity (generation/variant/revision), `None` if the
+    /// opened service name is outside the known AGX scheme.
+    pub fn chip(&self) -> Option<chip::AgxChip> {
+        self.chip
     }
 
     /// The kext build date string from GET_VERSION.
@@ -615,6 +775,36 @@ mod tests {
         );
         assert_ne!(device.agx_port(), 0);
         assert_ne!(device.iosrf_port(), 0);
+        let chip = device.chip().expect("service name must parse as a chip");
+        assert_eq!(chip.service_name(), device.service_name());
+        assert!(chip.capabilities().device_open);
+    }
+
+    /// The dynamic family scan finds the machine's accelerator by registry
+    /// class (not a fixed name list), newest generation first, and the
+    /// static probe list falls back when enumeration returns nothing.
+    #[test]
+    fn family_scan_lists_the_present_accelerator() {
+        let found = enumerate_agx_services();
+        if found.is_empty() {
+            if on_ci_runner() {
+                eprintln!("skip: no AGXAccelerator* service visible on CI runner");
+                return;
+            }
+            panic!("IORegistry class scan found no AGXAccelerator service");
+        }
+        assert!(
+            found.iter().any(|(name, chip)| {
+                name.starts_with("AGXAccelerator")
+                    && chip.is_some_and(|c| c.capabilities().device_open)
+            }),
+            "no parsed AGX chip in {found:?}"
+        );
+        let gens: Vec<u32> = found
+            .iter()
+            .filter_map(|(_, c)| c.map(|c| c.generation.number()))
+            .collect();
+        assert!(gens.windows(2).all(|w| w[0] >= w[1]), "{gens:?}");
     }
 }
 
@@ -763,6 +953,11 @@ pub mod native_ops_batch;
 pub mod native;
 #[cfg(target_os = "macos")]
 pub mod native_batch;
+
+/// Apple AGX chip family map (M1–M6 / G13–G18): service-name parsing,
+/// known variants, and the per-generation capability matrix. Pure Rust,
+/// host-independent.
+pub mod chip;
 
 /// G17/G18 render descriptor encoder — pure Rust, host-independent
 /// (adapted from the MIT-licensed asahi Linux M5 graphics backend; see

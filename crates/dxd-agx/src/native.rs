@@ -38,6 +38,9 @@ const SOUT_MAX: usize = 128;
 pub enum NativeError {
     /// No AGX accelerator service matched.
     ServiceNotFound,
+    /// The device is not a G18G chip; the captured compute stream is
+    /// G18G-only and replaying it here would submit foreign bytes.
+    UnsupportedChip(String),
     /// IOServiceOpen / IOConnectCallMethod / trap failure.
     Iokit(&'static str, i32),
     /// A replayed call returned an unexpected kern_return.
@@ -61,6 +64,10 @@ impl std::fmt::Display for NativeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ServiceNotFound => write!(f, "no AGX accelerator service found"),
+            Self::UnsupportedChip(name) => write!(
+                f,
+                "service {name} is not a G18G chip: captured compute stream replay is G18G-only"
+            ),
             Self::Iokit(what, kr) => write!(f, "{what} failed: kern_return {kr:#x}"),
             Self::UnexpectedRc { index, selector, got, expected } => {
                 write!(f, "call #{index} sel={selector:#x}: rc={got:#x}, expected {expected:#x}")
@@ -520,11 +527,14 @@ impl NativeSession {
         patches: &[DescPatch],
         insertions: &[InsertRegion],
     ) -> Result<Self> {
-        let (service, conn) = crate::AGX_SERVICE_NAMES
-            .iter()
-            .filter_map(|name| crate::open_service(name, NATIVE_CLIENT_TYPE))
-            .next()
-            .ok_or(NativeError::ServiceNotFound)?;
+        let opened = match crate::open_g18g_capture_agx(NATIVE_CLIENT_TYPE) {
+            Ok(opened) => opened,
+            Err(crate::OpenAgxError::NoService) => return Err(NativeError::ServiceNotFound),
+            Err(crate::OpenAgxError::UnsupportedChip(name)) => {
+                return Err(NativeError::UnsupportedChip(name));
+            }
+        };
+        let (service, conn) = (opened.service, opened.conn);
 
         match Self::setup_on(conn, trace, patches, insertions) {
             Ok(mut session) => {

@@ -59,11 +59,14 @@ impl BatchSession {
     /// Open a fresh connection and replay the captured m6_batch setup. The
     /// Trap step is skipped — submits happen in [`submit`](Self::submit).
     pub fn setup(trace: bool) -> Result<Self> {
-        let (service, conn) = crate::AGX_SERVICE_NAMES
-            .iter()
-            .filter_map(|name| crate::open_service(name, crate::AGX_SERVICE_TYPE))
-            .next()
-            .ok_or(NativeError::ServiceNotFound)?;
+        let opened = match crate::open_g18g_capture_agx(crate::AGX_SERVICE_TYPE) {
+            Ok(opened) => opened,
+            Err(crate::OpenAgxError::NoService) => return Err(NativeError::ServiceNotFound),
+            Err(crate::OpenAgxError::UnsupportedChip(name)) => {
+                return Err(NativeError::UnsupportedChip(name));
+            }
+        };
+        let (service, conn) = (opened.service, opened.conn);
 
         match Self::setup_on(conn, trace) {
             Ok(mut session) => {
