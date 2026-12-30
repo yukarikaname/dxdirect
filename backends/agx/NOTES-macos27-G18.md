@@ -6716,3 +6716,36 @@ Game-test hygiene update: launches are MUTED (options.txt
 soundCategory_master:0.0, owner directive 2026-12-30, not repo-
 tracked) and re-apply startedCleanly:true + preferredGraphicsBackend
 "vulkan" before EVERY launch (MC crash-recovery resets them).
+
+## DX12 track milestone 2026-12-30 23:59: MC + DirectXMod on itx (wine + vkd3d-proton + RTX 5060)
+
+Owner-provided machine: yukari@10.10.10.2 ("itx", Fedora 45, Ryzen 5 7500F,
+RTX 5060 8GB, wine 11.23 Staging). DirectXMod 1.7-Beta (gl4dx12, the MC 26.3
+Fabric mod implementing Mojang's GpuBackend with a native D3D12 backend)
+runs MC 26.3's main menu through D3D12:
+
+  [dx12] Pipeline self-test OK (GLSL->SPIR-V->HLSL->DXBC->PSO)
+  Using graphics backend DX12, using drivers: D3D12 driver
+  Using graphics device: NVIDIA GeForce RTX 5060 (D3D12)
+  [dx12-java] drawIndexed pipeline=minecraft:pipeline/gui_text count=780
+  [dx12-java] submit: ASYNC path fence=...   (5900+ submits, stable)
+
+Stack assembled on itx (~/dx12test):
+- Windows JRE 25 (Temurin) in the wine prefix; MC files rsynced from the
+  Mac Prism instance (libraries + assets + meta).
+- LWJGL 3.4.3 Windows natives: NOT on Maven Central for this network
+  (repo1 + mirrors all 404/intercepted) — taken from the LWJGL GitHub
+  SDK zip (lwjgl-3.4.3-no-javadoc.zip), per-module *-natives-windows.jar.
+- vkd3d-proton v3.2 installed over wine's stub d3d12 (system32 +
+  WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b"); DX12_LOG_VERBOSE=1.
+- DISPLAY trap: the KDE session's Xwayland (:0/:1) demands xauth from SSH
+  (Yama blocks reading the session cookie) — SDL window creation failed
+  with a misleading "Couldn't create window: File not found." Fix: own
+  display via weston --backend=headless (socket wl-dx12) + Xwayland :2;
+  launch with DISPLAY=:2.
+- fabric-api 0.170.0+26.3 required by the mod (Mac instance has none).
+- Minimal SdlTest.java isolated the SDL/wine issue from the mod in ~5 min.
+
+This gives dxdirect a live D3D12 reference app on real NVIDIA hardware
+(via vkd3d-proton) for the Linux/DX12 track, plus the mod's GpuBackend
+implementation as interface reference for MC integration work.
