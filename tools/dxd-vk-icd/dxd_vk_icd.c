@@ -850,6 +850,7 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_GetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex,
                   uint32_t queueIndex, VkQueue *pQueue)
 {
+   dx_dbg("GetDeviceQueue: family=%u index=%u", queueFamilyIndex, queueIndex);
    dx_vk_device *dev = (dx_vk_device *)device;
    if (!dev || !pQueue || queueFamilyIndex != 0 || queueIndex != 0) {
       if (pQueue)
@@ -1154,6 +1155,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 dx_BeginCommandBuffer(VkCommandBuffer commandBuffer,
                       const VkCommandBufferBeginInfo *pBeginInfo)
 {
+   dx_dbg("BeginCommandBuffer: %p", (void *)commandBuffer);
    (void)pBeginInfo;
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || cb->begun)
@@ -1575,6 +1577,7 @@ dx_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateIn
    memcpy(mod->spirv, pCreateInfo->pCode, pCreateInfo->codeSize);
    mod->spirv_size = pCreateInfo->codeSize;
 
+   dx_dbg("CreateShaderModule: %u bytes SPIR-V", pCreateInfo->codeSize);
    *pModule = (VkShaderModule)mod;
    return VK_SUCCESS;
 }
@@ -1664,9 +1667,12 @@ dx_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
       p->vs_module = vs;
       p->fs_module = fs;
 
+      dx_dbg("CreateGraphicsPipelines[%u]: VS %u B, FS %s", i,
+             vs ? vs->spirv_size : 0, fs ? "present" : "none");
       /* Compile vertex stage (plain). */
       if (dx_agx3c_compile(vs->spirv, vs->spirv_size, "vertex", NULL,
                            &p->vs_agx3d, &p->vs_size) != 0) {
+         dx_dbg("CreateGraphicsPipelines[%u]: VS compile FAILED", i);
          free(p);
          return VK_ERROR_INITIALIZATION_FAILED;
       }
@@ -1726,6 +1732,7 @@ dx_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
                   const VkAllocationCallbacks *pAllocator,
                   VkDeviceMemory *pMemory)
 {
+   dx_dbg("AllocateMemory: size=%llu type=%u", pAllocateInfo ? (unsigned long long)pAllocateInfo->allocationSize : 0, pAllocateInfo ? pAllocateInfo->memoryTypeIndex : 0);
    (void)device;
    (void)pAllocator;
    if (!pAllocateInfo || !pMemory)
@@ -2556,6 +2563,7 @@ dx_CreateMetalSurfaceEXT(VkInstance instance,
                          const VkAllocationCallbacks *pAllocator,
                          VkSurfaceKHR *pSurface)
 {
+   dx_dbg("CreateMetalSurfaceEXT: layer=%p", pCreateInfo ? (void *)pCreateInfo->pLayer : NULL);
    (void)instance; (void)pAllocator;
    if (!pCreateInfo || !pSurface || !pCreateInfo->pLayer)
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -2573,6 +2581,7 @@ dx_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCreateIn
                       const VkAllocationCallbacks *pAllocator,
                       VkSwapchainKHR *pSwapchain)
 {
+   dx_dbg("CreateSwapchainKHR: %ux%u count=%u fmt=%d", pCreateInfo ? pCreateInfo->imageExtent.width : 0, pCreateInfo ? pCreateInfo->imageExtent.height : 0, pCreateInfo ? pCreateInfo->minImageCount : 0, pCreateInfo ? (int)pCreateInfo->imageFormat : -1);
    (void)device; (void)pAllocator;
    if (!pCreateInfo || !pSwapchain)
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -2678,6 +2687,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 dx_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
                        VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex)
 {
+   dx_dbg("AcquireNextImage: sc=%p", (void *)swapchain);
    (void)device; (void)timeout;
    dx_vk_swapchain *sc = (dx_vk_swapchain *)swapchain;
    if (!sc || !pImageIndex)
@@ -2698,6 +2708,7 @@ dx_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeo
 static VKAPI_ATTR VkResult VKAPI_CALL
 dx_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 {
+   dx_dbg("QueuePresent: swaps=%u", pPresentInfo ? pPresentInfo->swapchainCount : 0);
    (void)queue;
    /* v0: the present path is a no-op (the window stays blank until the
     * IOSurface/CAMetalLayer resolve lands). Waiting semaphores are
@@ -3585,6 +3596,34 @@ dx_AcquireNextImage2KHR(VkDevice device,
                                  pAcquireInfo->timeout,
                                  pAcquireInfo->semaphore, pAcquireInfo->fence,
                                  pImageIndex);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+                           uint32_t firstQuery, uint32_t queryCount,
+                           VkBuffer destination, VkDeviceSize dstOffset,
+                           VkDeviceSize stride, VkQueryResultFlags flags)
+{
+   (void)commandBuffer; (void)queryPool; (void)firstQuery; (void)queryCount;
+   (void)destination; (void)dstOffset; (void)stride; (void)flags;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBlitImage2(VkCommandBuffer commandBuffer, const void *pBlitInfo)
+{
+   (void)commandBuffer; (void)pBlitInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdNextSubpass(VkCommandBuffer commandBuffer, VkSubpassContents contents)
+{
+   (void)commandBuffer; (void)contents;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdNextSubpass2(VkCommandBuffer commandBuffer, const void *pBeginInfo)
+{
+   (void)commandBuffer; (void)pBeginInfo;
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4731,6 +4770,12 @@ static const struct {
    {"vkCmdEndRenderPass2KHR", (PFN_vkVoidFunction)dx_CmdEndRenderPass2},
    {"vkAcquireNextImage2KHR", (PFN_vkVoidFunction)dx_AcquireNextImage2KHR},
    {"vkCmdSetVertexInputEXT", (PFN_vkVoidFunction)dx_CmdSetVertexInputEXT},
+   {"vkCmdBindIndexBuffer2", (PFN_vkVoidFunction)dx_CmdBindIndexBuffer2},
+   {"vkCmdCopyQueryPoolResults",
+    (PFN_vkVoidFunction)dx_CmdCopyQueryPoolResults},
+   {"vkCmdBlitImage2", (PFN_vkVoidFunction)dx_CmdBlitImage2},
+   {"vkCmdNextSubpass", (PFN_vkVoidFunction)dx_CmdNextSubpass},
+   {"vkCmdNextSubpass2", (PFN_vkVoidFunction)dx_CmdNextSubpass2},
 };
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
