@@ -6749,3 +6749,40 @@ Stack assembled on itx (~/dx12test):
 This gives dxdirect a live D3D12 reference app on real NVIDIA hardware
 (via vkd3d-proton) for the Linux/DX12 track, plus the mod's GpuBackend
 implementation as interface reference for MC integration work.
+
+## agx3c engine state after MC shader corpus work (2026-12-31 01:0x)
+
+398 real MC shaders (dumped by the ICD during run 24, /tmp/dxd-spirv-*.spv,
+199 VS + 199 FS). Progress this session:
+
+- UBO folding v2: matrix-column + vector strides, descriptor-lowering
+  before fold (32-bit handle fix), nesting allowed. FS 3 -> 7.
+- demote/discard chain: fork's vtn leaves fs.uses_discard UNSET, so the
+  fork's gated passes skip MC's alpha-test demotes. Wrapper now detects
+  demotes, sets the flag, lowers demote -> demote_samples (own cb),
+  runs agx_nir_lower_sample_mask + folds load_shader_part_tests_zs_agx
+  to UINT16_MAX (driver folds it per pipeline state; v0 = no ZS).
+- Dead var-deref sweep before compile (vtn leaves sampler placeholders;
+  the emitter asserts "should've been lowered" on leftover derefs).
+- agx_nir_lower_texture wired into the FS branch.
+- Debug: AGX3C_DUMP_DEREF prints fold chains, emit bit widths, odd
+  pre-compile instrs with deref mode/root/users.
+
+Sweep now: vertex 15/199, fragment 7/199. Remaining walls (mapped):
+
+1. FS textures: fork's vtn emits GL-style uniform var derefs for
+   descriptor samplers (Sampler0, nir_var_uniform, users = tex instrs).
+   The driver converts them via hk_nir_lower_descriptors.c's descriptor
+   machinery (load_image_handle + sampled-image descriptor layouts,
+   ~3k lines, needs set-layout + chip descriptor context) before
+   agx_nir_lower_texture. Porting that + ICD-side texture descriptor
+   VA tables is core engine work.
+2. VS attributes: load_input survives (fork has agx_nir_lower_vbo only
+   at driver level: needs attribute layout + VBO addresses in uniform
+   halfwords). Needs ICD plumbing from vkCreateGraphicsPipelines
+   vertex-input state.
+3. Then: ICD descriptor tracking (vkUpdateDescriptorSets/push
+   descriptors), dynamic-rendering execution, real draw execution.
+
+Template path unaffected (color_vert 168B compiles; graphics selftest
+PASS).

@@ -374,16 +374,16 @@ ssbo_fold_cb(nir_builder *b, nir_instr *instr, void *data)
    nir_def *off = NULL;
    nir_def *base = NULL;
    bool saw_array = false, saw_struct = false;
+   (void)saw_array; (void)saw_struct;
    for (nir_deref_instr *d = deref; d; d = nir_src_is_deref(d->parent)
                                                       ? nir_src_as_deref(d->parent)
                                                       : NULL) {
       switch (d->deref_type) {
       case nir_deref_type_array: {
-         if (saw_array || saw_struct) {
-            fd->unsupported = true;
-            fd->reason = "nested array/struct deref";
-            return false;
-         }
+         /* v3: nesting allowed — each level's math is type-driven and
+         * generic (array deref type = element type, so struct-field
+         * offsets work over array-of-struct parents too). MC's shaders
+         * use arrays of matrices/structs (palettes, bone arrays). */
          /* d->type is the ELEMENT type; the ArrayStride lives on the array
           * type, which is the parent deref's type (e.g. float[] for a
           * deref_array of float). */
@@ -424,11 +424,9 @@ ssbo_fold_cb(nir_builder *b, nir_instr *instr, void *data)
          break;
       }
       case nir_deref_type_struct: {
-         if (saw_struct) {
-            fd->unsupported = true;
-            fd->reason = "second struct deref";
-            return false;
-         }
+         /* v3: struct-over-struct and struct-over-array nesting allowed
+         * (field offsets resolve against the parent deref's type, which
+         * for an array parent is the element struct). */
          if (!nir_src_is_deref(d->parent)) {
             fd->unsupported = true;
             fd->reason = "struct deref without deref parent";
@@ -516,6 +514,78 @@ lower_ssbo_derefs_dxdirect(nir_shader *nir)
    if (g_ssbo_fold.unsupported)
       return false; /* caller reports the error */
    return progress;
+}
+
+/* vtn in this fork does not set fs.uses_discard for MC's shaders, so
+ * the fork's gated discard pass skips them and the bare demote reaches
+ * the emitter ("Unhandled intrinsic demote"). Lower demote directly,
+ * mirroring the fork's own shape: demote -> demote_samples(0xFF),
+ * demote_if -> bcsel(cond, 0xFF, 0). Downstream (agx preprocess /
+ * sample-mask lowering) handles demote_samples as designed. */
+static bool
+agx3c_lower_demote_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_demote &&
+       intr->intrinsic != nir_intrinsic_demote_if)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *all = nir_imm_intN_t(b, 0xFF, 16);
+   nir_def *none = nir_imm_intN_t(b, 0, 16);
+   nir_def *killed = all;
+   if (intr->intrinsic == nir_intrinsic_demote_if)
+      killed = nir_bcsel(b, intr->src[0].ssa, all, none);
+   nir_demote_samples(b, killed);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* v0: no depth/stencil pipeline state — fold the shader-part ZS tests
+ * intrinsic to "all tests pass", exactly like the fork driver's
+ * hk_fold_tests_zs does for discarding shaders (the emitter has no
+ * case for the intrinsic; the driver folds it pre-compile). */
+static bool
+agx3c_fold_tests_zs_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_imm_intN_t(b, UINT16_MAX, intr->def.bit_size));
+   return true;
+}
+
+/* Dead var-derefs trip the emitter's "should've been lowered" assert:
+ * vtn leaves sampler/uniform placeholder derefs (root=Sampler0,
+ * nir_var_uniform) whose users our descriptor/texture foldings remove,
+ * and the pipeline's DCE runs before them. Sweep derefs with no users
+ * to a fixed point before compile. */
+static void
+agx3c_drop_dead_derefs(nir_shader *nir)
+{
+   bool progress = true;
+   while (progress) {
+      progress = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_deref)
+                  continue;
+               nir_deref_instr *dd = nir_instr_as_deref(instr);
+               bool used = false;
+               nir_foreach_use(use, &dd->def) {
+                  used = true;
+                  break;
+               }
+               if (!used) {
+                  nir_instr_remove(instr);
+                  progress = true;
+               }
+            }
+         }
+      }
+   }
 }
 
 static void
@@ -780,6 +850,64 @@ main(int argc, char **argv)
       }
       if (stage == MESA_SHADER_FRAGMENT) {
          NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
+         /* This fork's vtn leaves fs.uses_discard unset even when the
+          * shader demotes; the fork's discard/sample-mask passes gate
+          * on it. Detect and set it so those passes run. */
+         {
+            bool has_demote = false;
+            nir_foreach_function_impl(impl, nir) {
+               nir_foreach_block(block, impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *ii =
+                           nir_instr_as_intrinsic(instr);
+                        if (ii->intrinsic == nir_intrinsic_demote ||
+                            ii->intrinsic == nir_intrinsic_demote_if)
+                           has_demote = true;
+                     }
+                  }
+               }
+            }
+            if (has_demote && !nir->info.fs.uses_discard) {
+               nir->info.fs.uses_discard = true;
+               if (getenv("AGX3C_DUMP_DEREF"))
+                  fprintf(stderr, "agx3c: set uses_discard (vtn gap)\n");
+            }
+         }
+         /* demote/demote_if -> AGX sample-kill: the emitter has no bare
+          * demote case (MC's alpha-test paths use it; run 24's shader
+          * corpus hit "Unhandled intrinsic demote"). */
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx3c_lower_demote_cb,
+                  nir_metadata_control_flow, NULL);
+         NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
+         /* demote_samples -> sample_mask updates (the emitter's supported
+          * kill form; this fork's vtn leaves uses_discard unset so the
+          * driver-order sample-mask pass would otherwise be skipped). */
+         NIR_PASS(_, nir, agx_nir_lower_sample_mask);
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx3c_fold_tests_zs_cb,
+                  nir_metadata_control_flow, NULL);
+         /* Texture sampling -> AGX tex fetch (the fork driver's
+          * compiler-level pass; MC's FS shaders are mostly
+          * texture(Sampler, coord) — without it the sampler var derefs
+          * and texture intrinsics reach the emitter unlowered). */
+         NIR_PASS(_, nir, agx_nir_lower_texture);
+         if (getenv("AGX3C_DUMP_DEREF")) {
+            int nd = 0;
+            nir_foreach_function_impl(impl, nir) {
+               nir_foreach_block(block, impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *ii =
+                           nir_instr_as_intrinsic(instr);
+                        if (ii->intrinsic == nir_intrinsic_demote ||
+                            ii->intrinsic == nir_intrinsic_demote_if)
+                           nd++;
+                     }
+                  }
+               }
+            }
+            fprintf(stderr, "agx3c: post-discard demotes left=%d\n", nd);
+         }
          /* FS colour output -> epilog form: the fork's device epilog
           * lowering (store_output has no AGX emitter case; the epilog part
           * writes the tilebuffer colour registers). v1: no ZS/sample-mask
@@ -822,6 +950,7 @@ main(int argc, char **argv)
                nir_var_mem_global,
             nir_address_format_62bit_generic);
    optimize(nir);
+   agx3c_drop_dead_derefs(nir);
 
    if (getenv("AGX3C_DUMP_INTRINSICS")) {
       static const char *types[] = {"var", "load_const", "undef", "param",
@@ -869,6 +998,94 @@ main(int argc, char **argv)
    if (stage == MESA_SHADER_FRAGMENT && fs_epilog && fs_epilog_ready)
       key.no_stop = true;
 
+   if (getenv("AGX3C_DUMP_DEREF")) {
+      int odd = 0;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu &&
+                   instr->type != nir_instr_type_tex &&
+                   instr->type != nir_instr_type_intrinsic &&
+                   instr->type != nir_instr_type_load_const &&
+                   instr->type != nir_instr_type_jump &&
+                   instr->type != nir_instr_type_undef &&
+                   instr->type != nir_instr_type_phi) {
+                  odd++;
+                  if (odd <= 6) {
+                     fprintf(stderr,
+                             "agx3c: odd instr type=%d pre-compile",
+                             (int)instr->type);
+                     if (instr->type == nir_instr_type_deref) {
+                        nir_deref_instr *dd =
+                           nir_instr_as_deref(instr);
+                        fprintf(stderr, " deref_type=%d mode_bit=0x%x",
+                                (int)dd->deref_type,
+                                (unsigned)dd->modes);
+                        /* walk to the root var name */
+                        nir_deref_instr *r = dd;
+                        while (r->deref_type != nir_deref_type_var &&
+                               nir_src_is_deref(r->parent))
+                           r = nir_src_as_deref(r->parent);
+                        if (r->deref_type == nir_deref_type_var &&
+                            r->var && r->var->name)
+                           fprintf(stderr, " root=%s", r->var->name);
+                        /* who uses this deref? */
+                        nir_foreach_function_impl(impl2, nir) {
+                           nir_foreach_block(b2, impl2) {
+                              nir_foreach_instr(i2, b2) {
+                                 if (i2->type == nir_instr_type_intrinsic) {
+                                    nir_intrinsic_instr *ui =
+                                       nir_instr_as_intrinsic(i2);
+                                    const unsigned nsrc =
+                                       nir_intrinsic_infos[ui->intrinsic]
+                                          .num_srcs;
+                                    for (unsigned s = 0; s < nsrc; s++)
+                                       if (ui->src[s].ssa == &dd->def)
+                                          fprintf(stderr, " user=%s",
+                                                  nir_intrinsic_infos
+                                                     [ui->intrinsic].name);
+                                 } else if (i2->type ==
+                                            nir_instr_type_alu) {
+                                    nir_alu_instr *ai =
+                                       nir_instr_as_alu(i2);
+                                    const unsigned nsrc =
+                                       nir_op_infos[ai->op].num_inputs;
+                                    for (unsigned s = 0; s < nsrc; s++)
+                                       if (ai->src[s].src.ssa == &dd->def)
+                                          fprintf(stderr, " user=alu");
+                                 } else if (i2->type ==
+                                            nir_instr_type_tex) {
+                                    nir_tex_instr *ti =
+                                       nir_instr_as_tex(i2);
+                                    for (unsigned s = 0; s < ti->num_srcs;
+                                         s++)
+                                       if (ti->src[s].src.ssa == &dd->def)
+                                          fprintf(stderr, " user=tex");
+                                 } else if (i2->type ==
+                                            nir_instr_type_deref) {
+                                    nir_deref_instr *di =
+                                       nir_instr_as_deref(i2);
+                                    if (di->deref_type !=
+                                           nir_deref_type_var &&
+                                        nir_src_is_deref(di->parent) &&
+                                        nir_src_as_deref(di->parent) == dd)
+                                       fprintf(stderr,
+                                               " parent-of-deref(dt=%d)",
+                                               (int)di->deref_type);
+                                 }
+                              }
+                           }
+                        }
+                     }
+                     fprintf(stderr, "\n");
+                  }
+               }
+            }
+         }
+      }
+      if (odd)
+         fprintf(stderr, "agx3c: %d odd instrs pre-compile\n", odd);
+   }
    struct agx_shader_part part;
    memset(&part, 0, sizeof(part));
    agx_compile_shader_nir(nir, &key, &part);
