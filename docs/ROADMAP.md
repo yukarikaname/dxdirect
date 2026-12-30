@@ -245,11 +245,29 @@ Status (2026-12-29), macOS AGX track:
   shmem ids (NOTES). The M2 wall is now precisely: the AGXG18G-side
   consumer of the app-level stream regions (agxk_3d_*) and/or the
   NEW_RESOURCE heap/view authoring layer.
-- ⏭️ M2 next layer (the real build): render-RESOURCE management — decode
-  the NEW_RESOURCE heap/view objects so attachment size/format/VAs are
-  authored, then the AGXG18G stream-consumer disassembly (agxk_3d_command)
-  toward an AUTHORED pass on the GPU (not a replay). Then multi-draw
-  state, swapchain. Each is GPU-dependent and sizable.
+- ✅ **M2 resource-management layer: first parameters GPU-proven**
+  (2026-12-30): the differential-capture method (metal_tri2.m env-sized
+  variants; every capture keeps the identical 29-region layout) +
+  one-shot GPU probes located and PROVED the live carriers: RT
+  dimensions (shmem#2 0x104d98000 +0x60c/+0x610 → 4x4 fcoord gradient),
+  clear color (res.13 0x104dbc000 +0x470 float4 → green background),
+  pixel format (res.13 +0x622: 0xc6 BGRA8 ↔ 0xe4 RGBA8 → red→blue
+  channel swap), vertex geometry (heap +0x800), shader code (library
+  slots — FS green 64/64, VS half-triangle). One frame carried
+  dxdirect-authored size+clear+geometry; the full parameter set is byte
+  patches. Productized as `RenderTemplate::set_rt_size /
+  set_clear_color / set_pixel_format` (+ existing `set_heap_vertices`),
+  fail-closed on carrier identity, roundtrip-tested. Also decoded: the
+  complete user-client API surface (60 selectors + 14 traps), the
+  kext-side kernel-command grammar (u64 typed header + 192B HWKC +
+  2512B render record — kext-internal, never captured), and the
+  dump-diff proof that rebuilt execution records never land in
+  user-visible memory (the authoring surface IS setup + resources).
+- ⏭️ M2 next layer: viewport/scissor + MSAA/depth carriers; resolve-layout
+  byte (res.13 +0x624) encoding; then fully-synthesized setup sequences
+  (author all 44 calls from scratch — the dynamic-draw path) and the
+  ICD graphics objects (VkImage/RenderPass/Framebuffer/Pipeline) on the
+  template engine. Each is GPU-dependent and sizable.
 - Measured dispatch-layer goal already met meanwhile: dxdirect-authored is
   ~60x over the dx12→metal translation stack and ~5% over native Metal 4 at
   matched K (NOTES scorecard). A game demo needs M2-complete + M3 (Vulkan ICD).

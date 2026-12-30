@@ -270,6 +270,48 @@ pub const HEAP_VERTEX_POSITIONS: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
 /// Byte offset of the vertex positions inside the output heap.
 pub const HEAP_VERTEX_OFFSET: usize = 0x800;
 
+/// Tag of the live render-target surface record in the SECOND shmem
+/// (surface directory): u32 LE `01 c0 30 00` at +0x604, then u32 0, W at
+/// +0x60c, H at +0x610, the 1MB allocation size at +0x614. GPU-proven
+/// (NOTES 2026-12-30 "RENDER-TARGET DIMENSIONS ARE AUTHORED"): patching
+/// W/H re-renders the pass at the authored extent; the 1MB region's own
+/// {W,H,0,1.0f} header and the 0x9b4 mirror are inert copies at replay.
+pub const SHMEM2_RT_RECORD_TAG_AT: usize = 0x604;
+pub const SHMEM2_RT_RECORD_TAG: [u8; 4] = [0x01, 0xc0, 0x30, 0x00];
+pub const SHMEM2_RT_DIMS_W: usize = 0x60c;
+pub const SHMEM2_RT_DIMS_H: usize = 0x610;
+
+/// Live clear-color float4 (R,G,B,A) offset inside the PipelineState
+/// region. The +0x170 copy is a record mirror (inert at replay); +0x470
+/// is GPU-proven live (NOTES "Clear color carrier GPU-proven").
+pub const PIPELINE_CLEAR_COLOR: usize = 0x470;
+
+/// Live pixel-format byte offset inside the PipelineState region (record
+/// 3 surface descriptor @+0x620). GPU-proven: 0xc6 renders BGRA8Unorm,
+/// 0xe4 renders RGBA8Unorm (red fragment swaps to blue). The +0x624 byte
+/// is the resolve-layout field (also live: 0x80->0xe4 doubled the row
+/// pitch). Records 1/2 format bytes (+0x22/+0x322) are inert for this pass.
+pub const PIPELINE_PIXEL_FORMAT: usize = 0x622;
+pub const PIXEL_FORMAT_BGRA8_UNORM: u8 = 0xc6;
+pub const PIXEL_FORMAT_RGBA8_UNORM: u8 = 0xe4;
+
+/// Pixel formats for the authored surface descriptor (GPU-verified byte values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Bgra8Unorm,
+    Rgba8Unorm,
+}
+
+impl PixelFormat {
+    /// The surface-descriptor byte for this format.
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Bgra8Unorm => PIXEL_FORMAT_BGRA8_UNORM,
+            Self::Rgba8Unorm => PIXEL_FORMAT_RGBA8_UNORM,
+        }
+    }
+}
+
 /// One captured resource memory region (kind 1).
 #[derive(Debug, Clone)]
 pub struct TemplateRegion {
@@ -584,6 +626,92 @@ impl RenderTemplate {
         region.data[offset..offset + bytes.len()].copy_from_slice(bytes);
         region.effective_len = effective_len(&region.data);
         Ok(())
+    }
+
+    /// Author the render-target dimensions (the W/H u32 pair of the live
+    /// surface record in the second shmem directory). Fails closed unless
+    /// the record tag matches the proven capture layout. GPU-proven: the
+    /// re-rendered extent follows W/H (4x4 fcoord gradient, NOTES
+    /// 2026-12-30).
+    pub fn set_rt_size(&mut self, w: u32, h: u32) -> Result<(), TemplateError> {
+        let va = *self
+            .shmem_vas
+            .get(1)
+            .ok_or(TemplateError::Missing("second shmem (RT directory)"))?;
+        let region = self
+            .regions
+            .iter()
+            .find(|r| r.address == va)
+            .ok_or(TemplateError::Missing("RT directory region"))?;
+        if region.data.len() < SHMEM2_RT_DIMS_H + 4
+            || region.data[SHMEM2_RT_RECORD_TAG_AT..SHMEM2_RT_RECORD_TAG_AT + 4]
+                != SHMEM2_RT_RECORD_TAG
+        {
+            return Err(TemplateError::BadShape(
+                "shmem#2 RT surface record tag mismatch at +0x604",
+            ));
+        }
+        self.patch_bytes(va, SHMEM2_RT_DIMS_W, &w.to_le_bytes())?;
+        self.patch_bytes(va, SHMEM2_RT_DIMS_H, &h.to_le_bytes())
+    }
+
+    /// Author the render pass clear color (float4 R,G,B,A at the LIVE copy
+    /// in the PipelineState region). GPU-proven (green background frame).
+    pub fn set_clear_color(
+        &mut self,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    ) -> Result<(), TemplateError> {
+        let region = self
+            .region(RegionRole::PipelineState)
+            .ok_or(TemplateError::Missing("PipelineState"))?;
+        let address = region.address;
+        // Fail closed on the capture's proven clear (0,0,0,1): the alpha
+        // float must be 1.0 before we rewrite the record.
+        let alpha_at = PIPELINE_CLEAR_COLOR + 12;
+        if region.data.len() < alpha_at + 4 {
+            return Err(TemplateError::BadShape("PipelineState too small"));
+        }
+        let cur_a = f32::from_le_bytes(
+            region.data[alpha_at..alpha_at + 4].try_into().unwrap(),
+        );
+        if cur_a != 1.0 {
+            return Err(TemplateError::BadShape(
+                "PipelineState clear alpha != 1.0 (not the proven layout)",
+            ));
+        }
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&r.to_le_bytes());
+        bytes[4..8].copy_from_slice(&g.to_le_bytes());
+        bytes[8..12].copy_from_slice(&b.to_le_bytes());
+        bytes[12..16].copy_from_slice(&a.to_le_bytes());
+        self.patch_bytes(address, PIPELINE_CLEAR_COLOR, &bytes)
+    }
+
+    /// Author the surface pixel format (the byte at PipelineState+0x622).
+    /// Fails closed unless the current byte is one of the two observed
+    /// values. GPU-proven: 0xc6->0xe4 swapped the rendered channel order
+    /// (red fragment -> blue).
+    pub fn set_pixel_format(&mut self, fmt: PixelFormat) -> Result<(), TemplateError> {
+        let region = self
+            .region(RegionRole::PipelineState)
+            .ok_or(TemplateError::Missing("PipelineState"))?;
+        let address = region.address;
+        let cur = region
+            .data
+            .get(PIPELINE_PIXEL_FORMAT)
+            .copied()
+            .ok_or(TemplateError::BadShape(
+                "PipelineState too small for the format byte",
+            ))?;
+        if cur != PIXEL_FORMAT_BGRA8_UNORM && cur != PIXEL_FORMAT_RGBA8_UNORM {
+            return Err(TemplateError::BadShape(
+                "unexpected pixel format byte at PipelineState+0x622",
+            ));
+        }
+        self.patch_bytes(address, PIPELINE_PIXEL_FORMAT, &[fmt.byte()])
     }
 
     /// GPU-memory ranges that payloads must not reference: every root
@@ -979,6 +1107,76 @@ mod tests {
             t.replace_payload(0xdead_beef, &[1]),
             Err(TemplateError::Missing(_))
         ));
+    }
+
+    /// Authored RT size / clear color / pixel format (the GPU-proven
+    /// carriers of NOTES 2026-12-30) roundtrip through the template and
+    /// survive capture re-serialization (the replay path).
+    #[test]
+    fn authored_render_parameters_roundtrip() {
+        let mut t = template();
+
+        // Baseline: the shmem#2 surface record carries 8x8.
+        let shmem2_addr = t.shmem_vas[1];
+        let shmem2 = t
+            .regions
+            .iter()
+            .find(|r| r.address == shmem2_addr)
+            .expect("shmem#2 region");
+        assert_eq!(
+            &shmem2.data[SHMEM2_RT_RECORD_TAG_AT..SHMEM2_RT_RECORD_TAG_AT + 4],
+            &SHMEM2_RT_RECORD_TAG
+        );
+        assert_eq!(
+            u32::from_le_bytes(shmem2.data[SHMEM2_RT_DIMS_W..SHMEM2_RT_DIMS_W + 4].try_into().unwrap()),
+            8
+        );
+        // PipelineState baseline: clear alpha 1.0, format BGRA8.
+        let ps = t.region(PipelineState).expect("PipelineState region");
+        assert_eq!(f32_at(&ps.data, PIPELINE_CLEAR_COLOR + 12).unwrap(), 1.0);
+        assert_eq!(ps.data[PIPELINE_PIXEL_FORMAT], PIXEL_FORMAT_BGRA8_UNORM);
+
+        t.set_rt_size(16, 9).unwrap();
+        t.set_clear_color(0.25, 0.5, 0.75, 1.0).unwrap();
+        t.set_pixel_format(PixelFormat::Rgba8Unorm).unwrap();
+
+        let shmem2 = t
+            .regions
+            .iter()
+            .find(|r| r.address == shmem2_addr)
+            .unwrap();
+        assert_eq!(
+            &shmem2.data[SHMEM2_RT_DIMS_W..SHMEM2_RT_DIMS_W + 4],
+            &16u32.to_le_bytes()
+        );
+        assert_eq!(
+            &shmem2.data[SHMEM2_RT_DIMS_H..SHMEM2_RT_DIMS_H + 4],
+            &9u32.to_le_bytes()
+        );
+        let ps = t.region(PipelineState).unwrap();
+        let clear: Vec<f32> = (0..4)
+            .map(|i| f32_at(&ps.data, PIPELINE_CLEAR_COLOR + 4 * i).unwrap())
+            .collect();
+        assert_eq!(clear, vec![0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(ps.data[PIPELINE_PIXEL_FORMAT], PIXEL_FORMAT_RGBA8_UNORM);
+
+        // Survives capture re-serialization into a fresh template.
+        let events = t.to_events();
+        let bytes = encode_events(&events);
+        let t2 = RenderTemplate::from_capture(&bytes).expect("re-extract");
+        let shmem2b = t2
+            .regions
+            .iter()
+            .find(|r| r.address == shmem2_addr)
+            .unwrap();
+        assert_eq!(
+            &shmem2b.data[SHMEM2_RT_DIMS_W..SHMEM2_RT_DIMS_W + 4],
+            &16u32.to_le_bytes()
+        );
+        let psb = t2.region(PipelineState).unwrap();
+        assert_eq!(f32_at(&psb.data, PIPELINE_CLEAR_COLOR).unwrap(), 0.25);
+        assert_eq!(f32_at(&psb.data, PIPELINE_CLEAR_COLOR + 8).unwrap(), 0.75);
+        assert_eq!(psb.data[PIPELINE_PIXEL_FORMAT], PIXEL_FORMAT_RGBA8_UNORM);
     }
 
     /// Minimal AGXC capture writer for the round-trip test (mirrors the
