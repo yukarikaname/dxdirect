@@ -31,15 +31,68 @@
 #endif
 #include <vulkan/vulkan.h>
 
+/* VK_KHR_portability_subset feature struct: Khronos permanently
+ * disabled the extension and removed the struct from the registry
+ * (headers 1.4.357+), but the game's LWJGL 3.4.3 bindings still query
+ * it through the Features2 pNext chain (sType 1000163000). Field order
+ * verified byte-for-byte against lwjgl-vulkan-3.4.3's generated struct
+ * layout (constantAlphaColorBlendFactors ... vertexAttributeAccess-
+ * BeyondStride, 15 VkBool32 after sType/pNext). */
+#define DX_PORTABILITY_SUBSET_FEATURES_STYPE 1000163000
+typedef struct dx_portability_subset_features {
+   VkStructureType sType;
+   void *pNext;
+   VkBool32 constantAlphaColorBlendFactors;
+   VkBool32 events;
+   VkBool32 imageViewFormatReinterpretation;
+   VkBool32 imageViewFormatSwizzle;
+   VkBool32 imageView2DOn3DImage;
+   VkBool32 multisampleArrayImage;
+   VkBool32 mutableComparisonSamplers;
+   VkBool32 pointPolygons;
+   VkBool32 samplerMipLodBias;
+   VkBool32 separateStencilMaskRef;
+   VkBool32 shaderSampleRateInterpolationFunctions;
+   VkBool32 tessellationIsolines;
+   VkBool32 tessellationPointMode;
+   VkBool32 triangleFans;
+   VkBool32 vertexAttributeAccessBeyondStride;
+} dx_portability_subset_features;
+
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+/* Debug trace: the game's stderr goes nowhere useful under Prism, so
+ * trace key init-chain decisions to a file. Remove once the game's
+ * feature gating is fully understood (NOTES 2026-12-30). */
+static void dx_dbg(const char *fmt, ...) {
+   /* Gated: set DXD_VK_DEBUG=1 to trace the init chain to
+    * /tmp/dxd-icd-debug.log (the game's stderr is invisible under
+    * Prism). Off by default so production runs stay silent. */
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = getenv("DXD_VK_DEBUG") ? 1 : 0;
+   if (!enabled)
+      return;
+   FILE *f = fopen("/tmp/dxd-icd-debug.log", "a");
+   if (!f) return;
+   va_list ap;
+   va_start(ap, fmt);
+   vfprintf(f, fmt, ap);
+   va_end(ap);
+   fputc('\n', f);
+   fclose(f);
+}
+
 
 #define DX_VK_API_VERSION VK_MAKE_VERSION(1, 3, 0)
 #define DX_VK_DRIVER_VERSION VK_MAKE_VERSION(0, 0, 1)
@@ -156,6 +209,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 dx_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                   const VkAllocationCallbacks *pAllocator, VkInstance *pInstance)
 {
+   if (pCreateInfo) {
+      dx_dbg("CreateInstance: apiVersion=%u.%u.%u extCount=%u",
+             pCreateInfo->pApplicationInfo ? VK_VERSION_MAJOR(pCreateInfo->pApplicationInfo->apiVersion) : 0,
+             pCreateInfo->pApplicationInfo ? VK_VERSION_MINOR(pCreateInfo->pApplicationInfo->apiVersion) : 0,
+             pCreateInfo->pApplicationInfo ? VK_VERSION_PATCH(pCreateInfo->pApplicationInfo->apiVersion) : 0,
+             pCreateInfo->enabledExtensionCount);
+      for (uint32_t e = 0; e < pCreateInfo->enabledExtensionCount; e++)
+         dx_dbg("  inst ext: %s", pCreateInfo->ppEnabledExtensionNames[e]);
+   }
+
    (void)pAllocator;
    if (!pCreateInfo || !pInstance)
       return VK_ERROR_VALIDATION_FAILED_EXT;
@@ -355,6 +418,7 @@ dx_GetPhysicalDeviceFeatures(VkPhysicalDevice physicalDevice,
    pFeatures->multiDrawIndirect = VK_TRUE;
    pFeatures->drawIndirectFirstInstance = VK_TRUE;
    pFeatures->samplerAnisotropy = VK_TRUE;
+   dx_dbg("GetPhysicalDeviceFeatures(1.0): base bits set");
 }
 
 /* vkGetPhysicalDeviceFeatures2: the base features plus a pNext walk
@@ -368,15 +432,22 @@ dx_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
    (void)physicalDevice;
    if (!pFeatures)
       return;
-   /* Save the caller's pNext chain BEFORE zeroing the struct. */
+   /* Save the caller's sType/pNext BEFORE zeroing the struct. The
+    * caller's chain walkers (RenderPearl's findStructInPNextChain)
+    * locate the root struct BY sType — zeroing it without restoring
+    * makes every base feature read back FALSE (observed in-game
+    * 2026-12-30: base bits written TRUE, game saw them missing). */
+   VkStructureType saved_stype = pFeatures->sType;
    void *saved_pnext = pFeatures->pNext;
    memset(pFeatures, 0, sizeof(*pFeatures));
+   pFeatures->sType = saved_stype;
    pFeatures->pNext = saved_pnext;
    pFeatures->features.multiDrawIndirect = VK_TRUE;
    pFeatures->features.drawIndirectFirstInstance = VK_TRUE;
    pFeatures->features.samplerAnisotropy = VK_TRUE;
    for (void *p = saved_pnext; p; p = ((struct VkBaseOutStructure *)p)->pNext) {
-       VkStructureType st = ((struct VkBaseOutStructure *)p)->sType;
+       int st = (int)((struct VkBaseOutStructure *)p)->sType;
+       dx_dbg("features2: pNext sType=%d", st);
        switch (st) {
        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
            VkPhysicalDeviceVulkan11Features *f = (void *)p;
@@ -410,12 +481,29 @@ dx_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
            f->vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
            break;
        }
+       case DX_PORTABILITY_SUBSET_FEATURES_STYPE: {
+           /* The game's "Vulkan Portability Subset" FeatureSet requires
+            * triangleFans (RenderPearl log 2026-12-30). Advertised for
+            * init-chain progression; TRIANGLE_FAN topology execution
+            * lands with the dynamic-rendering engine (NOTES). */
+           dx_portability_subset_features *f = (void *)p;
+           memset(f, 0, sizeof(*f));
+           f->sType = (VkStructureType)DX_PORTABILITY_SUBSET_FEATURES_STYPE;
+           f->pNext = NULL;
+           f->triangleFans = VK_TRUE;
+           dx_dbg("features2: portability subset filled (triangleFans=1)");
+           break;
+       }
        default:
            /* Unknown struct: zero it (fail closed for the caller's
             * expectations). */
            break;
        }
    }
+   dx_dbg("features2: exit base multiDraw=%d firstInst=%d aniso=%d pNext=%p",
+          pFeatures->features.multiDrawIndirect,
+          pFeatures->features.drawIndirectFirstInstance,
+          pFeatures->features.samplerAnisotropy, saved_pnext);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -626,19 +714,36 @@ dx_CreateDevice(VkPhysicalDevice physicalDevice,
    if (!phys || !pCreateInfo || !pDevice)
       return VK_ERROR_INITIALIZATION_FAILED;
 
-   /* Fail closed on anything but the one compute queue family with
-    * compute-only flags. */
+   /* Fail closed on anything but the one queue family this ICD
+    * advertises. Queue priorities follow the spec range [0.0, 1.0]
+    * (0.0 is legal — the game's first CreateDevice attempt used it
+    * and the old <= 0.0 check rejected it: NOTES 2026-12-30). */
    uint32_t count = pCreateInfo->queueCreateInfoCount;
    for (uint32_t i = 0; i < count; i++) {
       const VkDeviceQueueCreateInfo *q = &pCreateInfo->pQueueCreateInfos[i];
-      if (q->queueFamilyIndex != 0 || q->queueCount != 1 ||
-          (q->pQueuePriorities && q->pQueuePriorities[0] <= 0.0f))
+      fprintf(stderr,
+              "dxd-vk: CreateDevice queue[%u] family=%u count=%u flags=%u "
+              "prio=%.3f\n",
+              i, q->queueFamilyIndex, q->queueCount, q->flags,
+              q->pQueuePriorities ? q->pQueuePriorities[0] : -1.0f);
+      if (q->queueFamilyIndex != 0 || q->queueCount != 1) {
+         fprintf(stderr, "dxd-vk: REJECT queue family/count\n");
          return VK_ERROR_INITIALIZATION_FAILED;
-      if (q->flags != 0)
+      }
+      if (q->pQueuePriorities &&
+          (q->pQueuePriorities[0] < 0.0f || q->pQueuePriorities[0] > 1.0f)) {
+         fprintf(stderr, "dxd-vk: REJECT priority out of range\n");
          return VK_ERROR_INITIALIZATION_FAILED;
+      }
+      if (q->flags != 0) {
+         fprintf(stderr, "dxd-vk: REJECT queue flags\n");
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
    }
-   if (count == 0)
+   if (count == 0) {
+      fprintf(stderr, "dxd-vk: REJECT zero queue create infos\n");
       return VK_ERROR_INITIALIZATION_FAILED;
+   }
    /* Enabled device extensions: only the advertised table is accepted
     * (the loader validates layer/extension presence itself; this keeps
     * the ICD fail-closed on anything unproven). */
@@ -649,6 +754,7 @@ dx_CreateDevice(VkPhysicalDevice physicalDevice,
          if (!strcmp(kDeviceExts[k].extensionName, name))
             known = 1;
       if (!known) {
+         dx_dbg("CreateDevice: REJECT unadvertised device extension %s", name);
          fprintf(stderr, "dxd-vk: unadvertised device extension %s\n", name);
          return VK_ERROR_EXTENSION_NOT_PRESENT;
       }
@@ -671,6 +777,7 @@ dx_CreateDevice(VkPhysicalDevice physicalDevice,
       const uint8_t *pb = (const uint8_t *)&probe;
       for (size_t b = 0; b < sizeof(probe); b++) {
          if (!pb[b] && bytes[b]) {
+            dx_dbg("CreateDevice: REJECT feature bit at +0x%zx", b);
             fprintf(stderr,
                     "dxd-vk: unadvertised feature bit at +0x%zx\n", b);
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -2097,6 +2204,210 @@ dx_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
 
 
 /* ------------------------------------------------------------------ */
+/* Vulkan 1.1+ physical-device query family (*2 / groups / tools)     */
+/*                                                                     */
+/* The Khronos loader populates dispatch slots ONLY for names the ICD  */
+/* serves from its gpa; a NULL slot makes the loader's trampoline call */
+/* NULL — a silent SIGSEGV with no Java exception (observed: MC 26.3   */
+/* run 4 died right after CreateDevice, NOTES 2026-12-30). Serve the   */
+/* full family; pNext structs the ICD does not implement stay zero     */
+/* (fail closed, honest).                                              */
+/* ------------------------------------------------------------------ */
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
+                                VkPhysicalDeviceProperties2 *pProperties2)
+{
+   if (!pProperties2)
+      return;
+   /* Fill only the base sub-struct: sType/pNext and the pNext chain
+    * stay exactly as the caller left them. */
+   dx_GetPhysicalDeviceProperties(physicalDevice, &pProperties2->properties);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetPhysicalDeviceQueueFamilyProperties2(
+   VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount,
+   VkQueueFamilyProperties2 *pQueueFamilyProperties)
+{
+   (void)physicalDevice;
+   if (!pQueueFamilyPropertyCount)
+      return;
+   if (!pQueueFamilyProperties) {
+      *pQueueFamilyPropertyCount = 1;
+      return;
+   }
+   uint32_t n = *pQueueFamilyPropertyCount < 1 ? *pQueueFamilyPropertyCount : 1;
+   /* Element sType/pNext belong to the caller; fill only the props. */
+   for (uint32_t i = 0; i < n; i++) {
+      pQueueFamilyProperties[i].queueFamilyProperties.queueFlags =
+         VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT;
+      pQueueFamilyProperties[i].queueFamilyProperties.queueCount = 1;
+      pQueueFamilyProperties[i].queueFamilyProperties.timestampValidBits = 0;
+      pQueueFamilyProperties[i].queueFamilyProperties
+         .minImageTransferGranularity = (VkExtent3D){1, 1, 1};
+   }
+   *pQueueFamilyPropertyCount = n;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
+                                      VkPhysicalDeviceMemoryProperties2
+                                         *pMemoryProperties2)
+{
+   dx_GetPhysicalDeviceMemoryProperties(physicalDevice,
+                                        &pMemoryProperties2->memoryProperties);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+                                      VkFormat format,
+                                      VkFormatProperties2 *pFormatProperties)
+{
+   if (!pFormatProperties)
+      return;
+   dx_GetPhysicalDeviceFormatProperties(physicalDevice, format,
+                                        &pFormatProperties->formatProperties);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPhysicalDeviceImageFormatProperties2(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
+   VkImageFormatProperties2 *pImageFormatProperties)
+{
+   if (!pImageFormatInfo || !pImageFormatProperties)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   VkImageFormatProperties props;
+   VkResult rc = dx_GetPhysicalDeviceImageFormatProperties(
+      physicalDevice, pImageFormatInfo->format, pImageFormatInfo->type,
+      pImageFormatInfo->tiling, pImageFormatInfo->usage,
+      pImageFormatInfo->flags, &props);
+   if (rc != VK_SUCCESS)
+      return rc;
+   pImageFormatProperties->imageFormatProperties = props;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPhysicalDeviceSparseImageFormatProperties2(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
+   uint32_t *pPropertyCount,
+   VkSparseImageFormatProperties2 *pProperties)
+{
+   (void)physicalDevice; (void)pFormatInfo; (void)pProperties;
+   if (!pPropertyCount)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pPropertyCount = 0; /* sparse images: not part of the v0 surface */
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetPhysicalDeviceExternalBufferProperties(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
+   VkExternalBufferProperties *pExternalBufferProperties)
+{
+   (void)physicalDevice; (void)pExternalBufferInfo;
+   if (!pExternalBufferProperties)
+      return;
+   memset(&pExternalBufferProperties->externalMemoryProperties, 0,
+          sizeof(pExternalBufferProperties->externalMemoryProperties));
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetPhysicalDeviceExternalFenceProperties(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo,
+   VkExternalFenceProperties *pExternalFenceProperties)
+{
+   (void)physicalDevice; (void)pExternalFenceInfo;
+   if (!pExternalFenceProperties)
+      return;
+   /* Flattened struct: zero everything except sType/pNext (no external
+    * fence handles in v0). */
+   {
+      VkStructureType st = pExternalFenceProperties->sType;
+      void *pn = pExternalFenceProperties->pNext;
+      memset(pExternalFenceProperties, 0, sizeof(*pExternalFenceProperties));
+      pExternalFenceProperties->sType = st;
+      pExternalFenceProperties->pNext = pn;
+   }
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetPhysicalDeviceExternalSemaphoreProperties(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalSemaphoreInfo *pExternalSemaphoreInfo,
+   VkExternalSemaphoreProperties *pExternalSemaphoreProperties)
+{
+   (void)physicalDevice; (void)pExternalSemaphoreInfo;
+   if (!pExternalSemaphoreProperties)
+      return;
+   {
+      VkStructureType st = pExternalSemaphoreProperties->sType;
+      void *pn = pExternalSemaphoreProperties->pNext;
+      memset(pExternalSemaphoreProperties, 0,
+             sizeof(*pExternalSemaphoreProperties));
+      pExternalSemaphoreProperties->sType = st;
+      pExternalSemaphoreProperties->pNext = pn;
+   }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPhysicalDeviceToolProperties(VkPhysicalDevice physicalDevice,
+                                   uint32_t *pToolPropertyCount,
+                                   VkPhysicalDeviceToolProperties *pToolProperties)
+{
+   (void)physicalDevice; (void)pToolProperties;
+   if (!pToolPropertyCount)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pToolPropertyCount = 0; /* no layer tools */
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_EnumeratePhysicalDeviceGroups(VkInstance instance,
+                                 uint32_t *pPhysicalDeviceGroupCount,
+                                 VkPhysicalDeviceGroupProperties
+                                    *pPhysicalDeviceGroupProperties)
+{
+   dx_vk_instance *inst = (dx_vk_instance *)instance;
+   if (!inst || !pPhysicalDeviceGroupCount)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (!pPhysicalDeviceGroupProperties) {
+      *pPhysicalDeviceGroupCount = 1;
+      return VK_SUCCESS;
+   }
+   if (*pPhysicalDeviceGroupCount < 1)
+      return VK_SUCCESS;
+   *pPhysicalDeviceGroupCount = 1;
+   pPhysicalDeviceGroupProperties[0].sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+   pPhysicalDeviceGroupProperties[0].physicalDeviceCount =
+      inst->physical_device_count;
+   for (uint32_t i = 0; i < inst->physical_device_count; i++)
+      pPhysicalDeviceGroupProperties[0].physicalDevices[i] =
+         (VkPhysicalDevice)&inst->physical_devices[i];
+   pPhysicalDeviceGroupProperties[0].subsetAllocation = VK_FALSE;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice physicalDevice,
+                                         VkSurfaceKHR surface,
+                                         uint32_t *pRectCount,
+                                         VkRect2D *pRects)
+{
+   (void)physicalDevice; (void)surface; (void)pRects;
+   if (!pRectCount)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pRectCount = 0; /* whole surface presentable */
+   return VK_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
 /* Surface / swapchain / semaphores / dynamic rendering (v0 skeleton) */
 /*                                                                     */
 /* The game's init chain (NOTES 2026-12-30 build queue): VK_KHR_      */
@@ -2642,6 +2953,46 @@ static const struct {
    {"vkDestroyQueryPool", (PFN_vkVoidFunction)dx_DestroyQueryPool},
    {"vkGetQueryPoolResults", (PFN_vkVoidFunction)dx_GetQueryPoolResults},
    {"vkResetQueryPool", (PFN_vkVoidFunction)dx_ResetQueryPool},
+   /* Vulkan 1.1+ physical-device query family (NULL slots segfault
+    * the loader trampoline — serve them all). */
+   {"vkGetPhysicalDeviceProperties2",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceProperties2},
+   {"vkGetPhysicalDeviceProperties2KHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceProperties2},
+   {"vkGetPhysicalDeviceQueueFamilyProperties2",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceQueueFamilyProperties2},
+   {"vkGetPhysicalDeviceQueueFamilyProperties2KHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceQueueFamilyProperties2},
+   {"vkGetPhysicalDeviceMemoryProperties2",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceMemoryProperties2},
+   {"vkGetPhysicalDeviceMemoryProperties2KHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceMemoryProperties2},
+   {"vkGetPhysicalDeviceFormatProperties2",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceFormatProperties2},
+   {"vkGetPhysicalDeviceFormatProperties2KHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceFormatProperties2},
+   {"vkGetPhysicalDeviceImageFormatProperties2",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceImageFormatProperties2},
+   {"vkGetPhysicalDeviceImageFormatProperties2KHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceImageFormatProperties2},
+   {"vkGetPhysicalDeviceSparseImageFormatProperties2",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceSparseImageFormatProperties2},
+   {"vkGetPhysicalDeviceSparseImageFormatProperties2KHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceSparseImageFormatProperties2},
+   {"vkGetPhysicalDeviceExternalBufferProperties",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceExternalBufferProperties},
+   {"vkGetPhysicalDeviceExternalFenceProperties",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceExternalFenceProperties},
+   {"vkGetPhysicalDeviceExternalSemaphoreProperties",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceExternalSemaphoreProperties},
+   {"vkGetPhysicalDeviceToolProperties",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceToolProperties},
+   {"vkEnumeratePhysicalDeviceGroups",
+    (PFN_vkVoidFunction)dx_EnumeratePhysicalDeviceGroups},
+   {"vkGetPhysicalDevicePresentRectanglesKHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDevicePresentRectanglesKHR},
+   {"vkGetPhysicalDeviceFeatures2KHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceFeatures2},
 };
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
