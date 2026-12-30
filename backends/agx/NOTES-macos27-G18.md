@@ -6679,3 +6679,40 @@ that burst, not game calls). After completing the core surface, the
 remaining NULL slots are all vendor/extension names the game never
 calls (its enabled set = core + the six advertised extensions, whose
 KHR aliases are all served).
+
+## MILESTONE 2026-12-30 23:0x: Minecraft runs on dxdirect's Vulkan ICD — pixels on screen (run 28)
+
+The full game-init cascade is cleared; MC 26.3 (Fabric) runs its
+Vulkan backend (RenderPearl) entirely on libdxd_vk.dylib: window
+created (SDL cocoa + CAMetalLayer), resource loading, frame loop
+(3 CBs + 2 Submit2-ACKs per frame), QueuePresent every frame. The v0
+pixel path (clear execution -> swapchain host backing -> Metal
+replaceRegion -> drawable present) copies 1708x960 frames — the
+window shows the game's clear color, not black.
+
+Wall cascade that got here (each = one crash report / trace harvest):
+instance+device extensions -> Features2 sType clobber -> portability
+subset struct (registry-removed, LWJGL still queries) -> queue
+priority 0.0 -> NULL *2-family slots (silent loader-trampoline
+SIGSEGV) -> full core device surface (132 fns) -> zeroed graphics
+limits (div-by-zero in Mth.roundToward) -> maxSamplerAnisotropy
+range -> maxColorAttachments/maxTextureSize -> agx3c failure on MC's
+real SPIR-V (stub-pipeline fallback) -> maxMemoryAllocationSize via
+Vulkan11Properties (truncated-header layout mismatch: official +104
+vs brew +88) -> KHR name set (apiVersion 1.2 app calls promoted
+functions by KHR names) -> CB re-begin after End -> image view
+restrictions -> image admission shapes -> VK_WHOLE_SIZE maps ->
+CAMetalLayer never configured (device/pixfmt/drawableSize — we own
+presentation, we own the layer) -> swapchain images never bound
+(implementation-managed memory per spec).
+
+Remaining to a rendered scene (the engine): agx3c on MC's real
+SPIR-V (dumps at /tmp/dxd-spirv-*.spv), descriptor/push-descriptor
+binding, dynamic-rendering draw execution, depth/stencil, MSAA,
+compressed textures. Percent estimate toward normal rendered画面:
+~40% (init/present done, scene execution not started).
+
+Game-test hygiene update: launches are MUTED (options.txt
+soundCategory_master:0.0, owner directive 2026-12-30, not repo-
+tracked) and re-apply startedCleanly:true + preferredGraphicsBackend
+"vulkan" before EVERY launch (MC crash-recovery resets them).
