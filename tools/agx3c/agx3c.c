@@ -321,6 +321,27 @@ struct ssbo_fold_data {
    const char *reason;
 };
 
+static void
+dump_deref_chain(nir_deref_instr *deref)
+{
+   if (!getenv("AGX3C_DUMP_DEREF"))
+      return;
+   fprintf(stderr, "agx3c: deref chain:");
+   for (nir_deref_instr *d = deref; d;
+        d = nir_src_is_deref(d->parent) ? nir_src_as_deref(d->parent)
+                                        : NULL) {
+      fprintf(stderr,
+              " [dt=%d base=%d arr=%d mat=%d vec=%d str=%d]",
+              (int)d->deref_type,
+              d->type ? (int)glsl_get_base_type(d->type) : -1,
+              d->type ? glsl_type_is_array(d->type) : -1,
+              d->type ? glsl_type_is_matrix(d->type) : -1,
+              d->type ? glsl_type_is_vector(d->type) : -1,
+              d->type ? glsl_type_is_struct(d->type) : -1);
+   }
+   fprintf(stderr, "\n");
+}
+
 static bool
 ssbo_fold_cb(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -335,9 +356,17 @@ ssbo_fold_cb(nir_builder *b, nir_instr *instr, void *data)
    if (!nir_src_is_deref(intr->src[0]))
       return false;
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-   if (!nir_deref_mode_is(deref, nir_var_mem_ssbo))
+   /* v2: UBO (constant buffer) derefs fold exactly like SSBOs - vtn
+    * produces the same descriptor-rooted deref chain for Uniform-storage
+    * variables (MC's Projection/DynamicTransforms matrix blocks). The
+    * descriptor handle flows through load_vulkan_descriptor -> preamble
+    * VA either way; the folded load_global(address) form is storage
+    * agnostic. */
+   if (!nir_deref_mode_is(deref, nir_var_mem_ssbo) &&
+       !nir_deref_mode_is(deref, nir_var_mem_ubo))
       return false;
 
+   dump_deref_chain(deref);
    /* The pass hands us a builder with an UNSET cursor. */
    b->cursor = nir_before_instr(instr);
 
@@ -364,15 +393,28 @@ ssbo_fold_cb(nir_builder *b, nir_instr *instr, void *data)
             return false;
          }
          nir_deref_instr *ap = nir_src_as_deref(d->parent);
-         if (!glsl_type_is_array(ap->type)) {
+         unsigned stride = 0;
+         if (glsl_type_is_array(ap->type)) {
+            stride = glsl_get_explicit_stride(ap->type);
+            if (stride == 0) {
+               fd->unsupported = true;
+               fd->reason = "array explicit stride == 0";
+               return false;
+            }
+         } else if (glsl_type_is_matrix(ap->type)) {
+            /* Matrix column indexing (MC's shaders index mat4 columns
+             * for matrix multiplies): one column = vector_components *
+             * component bytes (std140/packed mat4 columns are
+             * contiguous vec4s). */
+            const struct glsl_type *col = glsl_get_column_type(ap->type);
+            stride = glsl_get_components(col) *
+                     (glsl_get_bit_size(col) / 8);
+         } else if (glsl_type_is_vector(ap->type)) {
+            /* Vector component access: stride = one component. */
+            stride = glsl_get_bit_size(ap->type) / 8;
+         } else {
             fd->unsupported = true;
-            fd->reason = "array deref parent is not an array type";
-            return false;
-         }
-         unsigned stride = glsl_get_explicit_stride(ap->type);
-         if (stride == 0) {
-            fd->unsupported = true;
-            fd->reason = "array explicit stride == 0";
+            fd->reason = "array deref parent is not array/matrix/vector";
             return false;
          }
          nir_def *idx = nir_u2u64(b, d->arr.index.ssa);
@@ -431,6 +473,23 @@ ssbo_fold_cb(nir_builder *b, nir_instr *instr, void *data)
     * that chain into load_agx/store_agx, the AGX-emittable device-load
     * form (the same path the clc OpenCL kernels take). load_ssbo itself
     * has no AGX emitter case. */
+   if (getenv("AGX3C_DUMP_DEREF"))
+      fprintf(stderr,
+              "agx3c: fold emit base=%p base_bits=%d off=%p off_bits=%d "
+              "intrinsic=%s comps=%d bits=%d\n",
+              (void *)base, base ? base->bit_size : -1, (void *)off,
+              off ? off->bit_size : -1,
+              intr->intrinsic == nir_intrinsic_load_deref ? "load"
+                                                          : "store",
+              intr->def.num_components, intr->def.bit_size);
+   if (base) {
+      nir_instr *bi = nir_def_instr(base);
+      const char *bn = "?";
+      if (bi && bi->type == nir_instr_type_intrinsic)
+         bn = nir_intrinsic_infos[nir_instr_as_intrinsic(bi)->intrinsic].name;
+      fprintf(stderr, "agx3c: fold base instr=%s type=%d\n", bn,
+              bi ? (int)bi->type : -1);
+   }
    nir_def *addr = nir_iadd(b, base, off);
    if (intr->intrinsic == nir_intrinsic_load_deref) {
       nir_def *val = nir_load_global(b, intr->def.num_components,
@@ -644,8 +703,13 @@ main(int argc, char **argv)
        * the descriptor handle as the base, then swap the descriptor handle
        * for a preamble/uniform-table load. UBO/texture paths are not
        * modeled yet: fail closed. */
-      bool ok = lower_ssbo_derefs_dxdirect(nir);
+      /* Descriptor lowering FIRST, fold SECOND: this fork's vtn
+       * load_vulkan_descriptor handle is 32-bit; folding before the
+       * swap would iadd a 32-bit base against 64-bit offsets and trip
+       * the nir_builder bit-size assert. After the swap the fold's
+       * base is the 64-bit preamble load. */
       NIR_PASS(_, nir, lower_vulkan_descriptors_to_preamble);
+      bool ok = lower_ssbo_derefs_dxdirect(nir);
       if (!ok && g_ssbo_fold.unsupported)
          fprintf(stderr, "agx3c: ssbo fold unmodelled shape: %s\n",
                  g_ssbo_fold.reason ? g_ssbo_fold.reason : "?");
