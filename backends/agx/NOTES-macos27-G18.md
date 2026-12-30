@@ -6634,3 +6634,24 @@ on the old ICD) matches this signature exactly. The full family
 QueueFamilyProperties2/MemoryProperties2/SparseImageFormatProperties2/
 External*/ToolProperties/Groups/PresentRectangles) is now served
 (honest zeros where unimplemented) + KHR aliases.
+
+## The crash-recovery marker is options.txt:startedCleanly (2026-12-30)
+
+MC 26.3 persists the clean-shutdown flag INSIDE options.txt (Options
+.class field `startedCleanly`, written by Options.save). On start it
+checks the flag: false → logs "Detected unexpected shutdown during
+last game startup: resetting fullscreen mode" AND "resetting preferred
+graphics API to Default", overwriting the in-memory + on-disk backend
+preference BEFORE the backend attempt (run 5: Vulkan never attempted,
+silent OpenGL). After any crash, set `startedCleanly:true` in
+options.txt before relaunching — that disarms the reset without
+touching the user's real preferences. (Alternative lever, unused:
+the jopt-simple launch arg `--graphicsBackend vulkan` forces the
+backend above the in-game setting — Main.class graphicsBackendOption.)
+
+## ICD file-based debug gate (2026-12-30)
+
+Prism does NOT propagate env vars from the launching CLI to the game
+process, so DXD_VK_DEBUG never reached the ICD. dx_dbg now also enables
+on the existence of /tmp/dxd-vk-debug-enable. Traced: gpa MISSING names
+(the NULL-slot segfault candidates), CreateDevice ENTER/SUCCESS.
