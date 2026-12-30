@@ -28,6 +28,9 @@
  * Copyright (c) 2026 Yukari Kaname
  */
 #include <vulkan/vulkan.h>
+#include <objc/message.h>
+#include <objc/objc.h>
+#import <objc/runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -482,12 +485,23 @@ int main(int argc, char **argv)
 
    /* Surface (dummy CAMetalLayer pointer — stored, not dereferenced). */
    {
-      int dummy_layer = 0x1234;
+      /* A REAL offscreen CAMetalLayer: the ICD's v0 pixel path calls
+       * nextDrawable/replaceRegion/present through the ObjC runtime —
+       * a dummy pointer segfaults objc_msgSend (run 25 selftest crash). */
+      Class metalLayerCls = objc_lookUpClass("CAMetalLayer");
+      id (*msg_alloc)(Class, SEL) = (id (*)(Class, SEL))objc_msgSend;
+      id (*msg_init)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+      id realLayer = NULL;
+      if (metalLayerCls) {
+         realLayer = msg_init(msg_alloc(metalLayerCls,
+                                        sel_registerName("alloc")),
+                              sel_registerName("init"));
+      }
       VkSurfaceKHR surf = VK_NULL_HANDLE;
       CHECK(vkCreateMetalSurfaceEXT(inst, &(VkMetalSurfaceCreateInfoEXT){
                 .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
                 .pNext = NULL,
-                .pLayer = &dummy_layer,
+                .pLayer = realLayer,
             },
             NULL, &surf));
       VkBool32 supported = VK_FALSE;

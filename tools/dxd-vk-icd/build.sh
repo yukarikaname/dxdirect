@@ -22,7 +22,7 @@ clang -dynamiclib -O2 -Wall -Wextra -o "$HERE/libdxd_vk.dylib" \
    "-DDD_LIB_DEFAULT=\"$DXD_LIB_DEFAULT\"" \
    "-DDD_AGX3C_DEFAULT=\"$DXD_AGX3C_DEFAULT\"" \
    "-DDD_TRI_CAP_DEFAULT=\"$DXD_TRI_CAP_DEFAULT\"" \
-   -framework IOKit -framework CoreFoundation \
+   -framework IOKit -framework CoreFoundation -lobjc \
    -install_name "@rpath/libdxd_vk.dylib"
 
 # Generated manifest with the absolute dylib path (the loader requires one).

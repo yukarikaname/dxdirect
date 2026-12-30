@@ -63,6 +63,8 @@ typedef struct dx_portability_subset_features {
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <objc/message.h>
+#include <objc/objc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -2735,6 +2737,105 @@ typedef struct dx_vk_swapchain {
    dx_vk_surface *surface;
 } dx_vk_swapchain;
 
+/* ------------------------------------------------------------------ */
+/* v0 pixel path: clear execution + CAMetalLayer present               */
+/*                                                                     */
+/* The game runs its frame loop on our ICD (runs 22-24); to make the   */
+/* window show pixels we execute the two commands that put ink on the  */
+/* swapchain images:                                                   */
+/*   - loadOp=CLEAR (dynamic rendering) and vkCmdClearColorImage fill  */
+/*     the attachment image's bound host memory with the clear color;  */
+/*   - vkQueuePresentKHR copies the presented image's host memory into */
+/*     the CAMetalLayer's next drawable via Metal replaceRegion.       */
+/* Draw calls stay unexecuted (stub pipelines) until the rendering     */
+/* engine lands — v0 shows the game's clears, not its scene.           */
+/* ------------------------------------------------------------------ */
+
+/* MTLRegion = {MTLOrigin origin, MTLSize size} = 6 NSUInteger. */
+typedef struct dx_mtl_region {
+   unsigned long x, y, z;
+   unsigned long width, height, depth;
+} dx_mtl_region;
+
+static void dx_clear_image(dx_vk_image *img, const VkClearColorValue *c)
+{
+   if (!img || !c || !img->bound || !img->memory || !img->memory->base)
+      return;
+   VkFormat f = (VkFormat)img->format;
+   int bgra = (f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB ||
+               f == VK_FORMAT_B8G8R8_UNORM);
+   uint8_t px[4];
+   float fv[4];
+   memcpy(fv, c, sizeof(fv));
+   for (int k = 0; k < 4; k++) {
+      float v = fv[k];
+      if (!(v >= 0.0f)) v = 0.0f; /* NaN guard */
+      if (v > 1.0f) v = 1.0f;
+      px[k] = (uint8_t)(v * 255.0f + 0.5f);
+   }
+   uint8_t b0, g1, r2, a3;
+   if (bgra) {
+      b0 = px[0]; g1 = px[1]; r2 = px[2]; a3 = px[3];
+   } else {
+      r2 = px[0]; g1 = px[1]; b0 = px[2]; a3 = px[3];
+   }
+   uint32_t w = img->width, h = img->height;
+   if (w == 0 || h == 0 || w > 16384 || h > 16384)
+      return;
+   uint8_t *base = img->memory->base + img->mem_offset;
+   size_t row = (size_t)w * 4u;
+   for (uint32_t y = 0; y < h; y++) {
+      uint8_t *dst = base + (size_t)y * row;
+      for (uint32_t x = 0; x < w; x++) {
+         dst[x * 4 + 0] = b0;
+         dst[x * 4 + 1] = g1;
+         dst[x * 4 + 2] = r2;
+         dst[x * 4 + 3] = a3;
+      }
+   }
+   dx_dbg("clear_image: %ux%u fmt=%d bgra=%d", w, h, (int)f, bgra);
+}
+
+/* Copy host pixels into the layer's next drawable and present. All
+ * Metal calls go through the Objective-C runtime (the layer pointer
+ * was stored opaquely at vkCreateMetalSurfaceEXT). */
+static void dx_metal_present(void *layer, const void *pixels,
+                             uint32_t w, uint32_t h)
+{
+   SEL sNext = sel_registerName("nextDrawable");
+   SEL sTex = sel_registerName("texture");
+   SEL sReplace =
+      sel_registerName("replaceRegion:mipmapLevel:withBytes:bytesPerRow:");
+   SEL sPresent = sel_registerName("present");
+   SEL sWidth = sel_registerName("width");
+   SEL sHeight = sel_registerName("height");
+   id (*msg_obj)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+   unsigned long (*msg_ulong)(id, SEL) =
+      (unsigned long (*)(id, SEL))objc_msgSend;
+   void (*msg_present)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+   void (*msg_replace)(id, SEL, dx_mtl_region, unsigned long, const void *,
+                       unsigned long) =
+      (void (*)(id, SEL, dx_mtl_region, unsigned long, const void *,
+                unsigned long))objc_msgSend;
+
+   id drawable = msg_obj((id)layer, sNext);
+   if (!drawable) {
+      dx_dbg("metal_present: no drawable");
+      return;
+   }
+   id tex = msg_obj(drawable, sTex);
+   if (tex && pixels && w && h) {
+      unsigned long tw = msg_ulong(tex, sWidth);
+      unsigned long th = msg_ulong(tex, sHeight);
+      unsigned long cw = w < tw ? w : tw;
+      unsigned long ch = h < th ? h : th;
+      dx_mtl_region r = {0, 0, 0, cw, ch, 1};
+      msg_replace(tex, sReplace, r, 0, pixels, (unsigned long)w * 4u);
+      dx_dbg("metal_present: %lux%lu of %ux%u copied", cw, ch, w, h);
+   }
+   msg_present(drawable, sPresent);
+}
+
 #define DX_SURF_MAX_EXTENT 4096u
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -2983,15 +3084,30 @@ dx_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 {
    dx_dbg("QueuePresent: swaps=%u", pPresentInfo ? pPresentInfo->swapchainCount : 0);
    (void)queue;
-   /* v0: the present path is a no-op (the window stays blank until the
-    * IOSurface/CAMetalLayer resolve lands). Waiting semaphores are
-    * satisfied by the synchronous engine. */
+   /* v0 pixel path: copy the presented swapchain image's host memory
+    * into the CAMetalLayer's next drawable (Metal replaceRegion). */
    if (!pPresentInfo)
       return VK_ERROR_INITIALIZATION_FAILED;
    for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; i++) {
       dx_vk_semaphore *s = (dx_vk_semaphore *)pPresentInfo->pWaitSemaphores[i];
       if (s)
          s->signaled = 1;
+   }
+   if (pPresentInfo->swapchainCount == 1 && pPresentInfo->pSwapchains &&
+       pPresentInfo->pImageIndices) {
+      dx_vk_swapchain *sc = (dx_vk_swapchain *)pPresentInfo->pSwapchains[0];
+      uint32_t idx = pPresentInfo->pImageIndices[0];
+      if (sc && idx < sc->image_count) {
+         dx_vk_image *img = (dx_vk_image *)sc->images[idx];
+         dx_vk_surface *surf = sc->surface;
+         if (img && surf && surf->metal_layer) {
+            const void *pixels = NULL;
+            if (img->bound && img->memory && img->memory->base)
+               pixels = img->memory->base + img->mem_offset;
+            dx_metal_present(surf->metal_layer, pixels, img->width,
+                             img->height);
+         }
+      }
    }
    return VK_SUCCESS;
 }
@@ -3039,9 +3155,19 @@ dx_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRend
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !pRenderingInfo)
       return;
-   /* Record the rendering extent; the template engine ignores it until
-    * dynamic-rendering execution lands. */
    cb->rendering = 1;
+   /* v0 pixel path: execute loadOp=CLEAR on color attachments by
+    * filling the attachment images' bound host memory (the game's
+    * clears are the only ink we can show until the engine lands). */
+   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+      const VkRenderingAttachmentInfo *a =
+         &pRenderingInfo->pColorAttachments[i];
+      if (a->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
+      dx_vk_image_view *v = (dx_vk_image_view *)a->imageView;
+      if (v && v->image)
+         dx_clear_image(v->image, &a->clearValue.color);
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4015,20 +4141,13 @@ dx_CmdClearAttachments(VkCommandBuffer                             commandBuffer
 }
 
 static VKAPI_ATTR void VKAPI_CALL
-dx_CmdClearColorImage(VkCommandBuffer                             commandBuffer,
-    VkImage                                     image,
-    VkImageLayout                               imageLayout,
-    const VkClearColorValue*                    pColor,
-    uint32_t                                    rangeCount,
-    const VkImageSubresourceRange*              pRanges)
+dx_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image,
+                      VkImageLayout imageLayout,
+                      const VkClearColorValue *pColor, uint32_t rangeCount,
+                      const VkImageSubresourceRange *pRanges)
 {
-   dx_dbg("CmdClearColorImage");
-   (void)commandBuffer;
-   (void)image;
-   (void)imageLayout;
-   (void)pColor;
-   (void)rangeCount;
-   (void)pRanges;
+   (void)commandBuffer; (void)imageLayout; (void)rangeCount; (void)pRanges;
+   dx_clear_image((dx_vk_image *)image, pColor);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
