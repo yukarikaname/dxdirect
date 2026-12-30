@@ -6606,3 +6606,31 @@ with these gates verified by icd_graphics_selftest phase 2 (instance
 exts 6, device exts 6, features2 chain all TRUE, dummy-CAMetalLayer
 surface, 64x64 swapchain create/images/acquire/present/destroy).
 Present remains a no-op until the IOSurface/CAMetalLayer resolve.
+
+## MC crash-recovery resets the graphics backend (2026-12-30, runs 4-5)
+
+MC 26.3 writes a "startup in progress" marker and, when the previous
+startup ended unexpectedly (run 4 died silently — consistent with the
+loader trampoline calling a NULL *2-family dispatch slot, fixed in
+589f208), it RESETS options.txt on next start:
+"Detected unexpected shutdown during last game startup: resetting
+preferred graphics API to Default". Run 5 therefore never attempted
+Vulkan (probe-only, silent OpenGL fallback, no error line).
+
+Iteration rule: RE-APPLY preferredGraphicsBackend:"vulkan" to
+options.txt before EVERY dxdirect game launch (the running game also
+rewrites options.txt on exit — restore hygiene must re-apply the test
+value, and the final restore-to-user-state step puts it back).
+
+## Run 4 silent death mechanism (confirmed by loader source)
+
+The Khronos loader populates a dispatch slot ONLY for names the ICD
+serves from its gpa, and its trampolines (trampoline.c) call those
+slots WITHOUT NULL checks. A missing *2-family entry therefore
+segfaults the JVM with no Java exception, no hs_err, and the stderr
+pipe contents are lost when the process dies. Run 4 (post-CreateDevice
+on the old ICD) matches this signature exactly. The full family
+(Properties2/FormatProperties2/ImageFormatProperties2/
+QueueFamilyProperties2/MemoryProperties2/SparseImageFormatProperties2/
+External*/ToolProperties/Groups/PresentRectangles) is now served
+(honest zeros where unimplemented) + KHR aliases.
