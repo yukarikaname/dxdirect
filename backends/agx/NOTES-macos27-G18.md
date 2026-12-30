@@ -6459,3 +6459,55 @@ the game's enabled feature bits, RenderPearl's FeatureSet requirements
 optional), VK_EXT_metal_surface for the SDL/cocoa window, swapchain,
 dynamic rendering (VK_KHR_dynamic_rendering in the game's extension
 list), push descriptors — each a concrete ICD work item.
+
+## The LWJGL injection point found: org.lwjgl.vulkan.libname (absolute path) (2026-12-30)
+
+The MC×dxdirect driver-loading problem, solved by reading LWJGL's own
+bytecode (javap on the 3.4.3 jars) after five empirical dead ends:
+
+**Dead ends (each verified):**
+1. Natives-jar payload swap → Prism restores/re-downloads the jar at
+   every launch (library integrity); the game always re-extracted the
+   original MoltenVK.
+2. java.library.path injection (loader bytes named libMoltenVK.dylib /
+   libvulkan.dylib / libvulkan.1.dylib in the instance natives dir) →
+   the vulkan module never searches java.library.path for MoltenVK; it
+   goes straight to its extraction cache. (Also: Prism DELETES and
+   recreates instances/26.3/natives at every launch.)
+3. org.lwjgl.librarypath → honored for the core lwjgl module (flat
+   names) but the MoltenVK module loads from LWJGL's own extraction
+   cache dir instead.
+4. Extraction-cache poisoning (lwjgl_yukari/<version>/arm64/) →
+   **LWJGL hash-enforces the cache regardless of NoHashChecks**: a
+   file whose sha1 ≠ the jar's embedded .sha1 is silently re-extracted
+   over (verified: poisoned c70b… file reverted to 755a… in-run).
+5. JAVA_TOOL_OPTIONS → stripped by Prism before the game JVM (only
+   VK_ICD_FILENAMES etc. pass through); instance JvmArgs in
+   instance.cfg DO reach the JVM (verified in the logged command).
+
+**The mechanism (VK.class bytecode):** the macOS branch of
+`org.lwjgl.vulkan.VK` reads `Configuration.VULKAN_LIBRARY_NAME` —
+system property **`org.lwjgl.vulkan.libname`** (default "MoltenVK") —
+and calls `Library.loadNative(VK.class, "org.lwjgl.vulkan", <name>)`.
+loadNative/loadSystem honor **absolute paths directly** (Paths.get +
+isAbsolute check in Library.class) — no jar, no extraction, no hash.
+
+**Proof (mini JVM, same jars as the game):**
+`-Dorg.lwjgl.vulkan.libname=/opt/homebrew/opt/vulkan-loader/lib/libvulkan.1.4.370.dylib`
+→ debug log "[LWJGL] Loading library: /opt/homebrew/opt/vulkan-loader/lib/libvulkan.1.4.370.dylib / Module: org.lwjgl.vulkan / Success"
+— the real Khronos loader, VK.create() OK. With VK_ICD_FILENAMES set,
+that loader enumerates ONLY the dxdirect ICD (vulkaninfo-proven).
+
+**Game application:** instance JvmArgs
+`-Dorg.lwjgl.util.NoHashChecks=true -Dorg.lwjgl.vulkan.libname=<brew loader abs path>`
++ launch env VK_ICD_FILENAMES=<dxdirect manifest> → the game's Vulkan
+backend runs on dxdirect. Whatever fails next (device features,
+portability subset, metal_surface, swapchain, dynamic rendering, push
+descriptors — MC's logged requirement list) is the ICD build queue,
+in the game's own words.
+
+Instance-state hygiene: instance.cfg backed up at /tmp/instance.cfg.bak-dxd
+(JvmArgs/OverrideJavaArgs were empty/false originally); options.txt at
+/tmp/options.txt.bak-dxd; puremetal mod renamed .dxd-disabled; the
+natives-jar backup at /tmp/lwjgl-vulkan-natives-backup.jar (jar itself
+was restored by Prism — no action needed). Restore all after testing.
