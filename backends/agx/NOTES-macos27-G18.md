@@ -6655,3 +6655,27 @@ Prism does NOT propagate env vars from the launching CLI to the game
 process, so DXD_VK_DEBUG never reached the ICD. dx_dbg now also enables
 on the existence of /tmp/dxd-vk-debug-enable. Traced: gpa MISSING names
 (the NULL-slot segfault candidates), CreateDevice ENTER/SUCCESS.
+
+## The game's Java crashes live in minecraft/crash-reports/ (2026-12-30)
+
+Runs 4-12 looked like "silent native deaths" (no Java exception in
+latest.log, no hs_err, no .ips) — wrong: MC's crash handler catches
+the exception, writes `minecraft/crash-reports/crash-<ts>-client.txt`
+and exits. ALWAYS read that directory after a game run.
+
+Run 12's report: `ArithmeticException: / by zero` at
+`DynamicGpuDataStorageMapped.<init>` <- `Mth.roundToward` <-
+`RenderSystem.initRenderer`. The game chunks uniform storage with
+`roundToward(size, DeviceLimits.minUniformOffsetAlignment)` — our
+VkPhysicalDeviceLimits had every graphics field zero (compute-only
+v0), so the divisor was 0. Fix: non-zero graphics limits (MoltenVK
+Apple Silicon references: uniform offset align 256, storage 16,
+push constants 4KiB, etc.). Per the documented advertise-for-progression
+policy; engine execution lands incrementally.
+
+Also: the loader's device-dispatch construction queries EVERY device
+name via gdpa at CreateDevice (the 500+ "gpa MISSING" trace lines are
+that burst, not game calls). After completing the core surface, the
+remaining NULL slots are all vendor/extension names the game never
+calls (its enabled set = core + the six advertised extensions, whose
+KHR aliases are all served).

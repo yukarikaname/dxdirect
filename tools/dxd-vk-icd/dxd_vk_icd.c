@@ -363,6 +363,45 @@ dx_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
    pProperties->limits.maxComputeWorkGroupSize[0] = 1024;
    pProperties->limits.maxComputeWorkGroupSize[1] = 1024;
    pProperties->limits.maxComputeWorkGroupSize[2] = 64;
+
+   /* Graphics limits: zeros CRASH the game — MC's
+    * DynamicGpuDataStorageMapped chunks uniform storage with
+    * Mth.roundToward(size, minUniformOffsetAlignment) and divides by
+    * it (ArithmeticException / by zero, crash report
+    * 2026-12-30 21:14:05). Values follow MoltenVK's Apple Silicon
+    * reporting where a reference exists; per the documented policy
+    * these advertise for init-chain progression while execution
+    * support lands incrementally (NOTES). */
+   pProperties->limits.minUniformBufferOffsetAlignment = 256;
+   pProperties->limits.minStorageBufferOffsetAlignment = 16;
+   pProperties->limits.minTexelBufferOffsetAlignment = 16;
+   pProperties->limits.minMemoryMapAlignment = 256; /* our mmap: 16K pages */
+   pProperties->limits.maxUniformBufferRange = 64 * 1024;
+   pProperties->limits.maxStorageBufferRange = 16 * 1024 * 1024;
+   pProperties->limits.maxPushConstantsSize = 4 * 1024;
+   pProperties->limits.nonCoherentAtomSize = 256;
+   pProperties->limits.bufferImageGranularity = 1;
+   pProperties->limits.maxMemoryAllocationCount = 4096;
+   pProperties->limits.maxBoundDescriptorSets = 8;
+   pProperties->limits.maxPerStageDescriptorSamplers = 16;
+   pProperties->limits.maxPerStageDescriptorUniformBuffers = 12;
+   pProperties->limits.maxPerStageDescriptorStorageBuffers = 12;
+   pProperties->limits.maxPerStageDescriptorSampledImages = 16;
+   pProperties->limits.maxPerStageDescriptorStorageImages = 8;
+   pProperties->limits.maxPerStageDescriptorInputAttachments = 8;
+   pProperties->limits.maxPerStageResources = 48;
+   pProperties->limits.maxDescriptorSetSamplers = 80;
+   pProperties->limits.maxDescriptorSetUniformBuffers = 60;
+   pProperties->limits.maxDescriptorSetUniformBuffersDynamic = 60;
+   pProperties->limits.maxDescriptorSetStorageBuffers = 60;
+   pProperties->limits.maxDescriptorSetStorageBuffersDynamic = 60;
+   pProperties->limits.maxDescriptorSetSampledImages = 80;
+   pProperties->limits.maxDescriptorSetStorageImages = 40;
+   pProperties->limits.maxDescriptorSetInputAttachments = 40;
+   pProperties->limits.maxFragmentCombinedOutputResources = 48;
+   pProperties->limits.maxClipDistances = 8; /* per Apple engineers (MoltenVK) */
+   pProperties->limits.maxViewports = 16;
+   pProperties->limits.maxCombinedClipAndCullDistances = 8;
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -1169,6 +1208,7 @@ dx_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 static VKAPI_ATTR VkResult VKAPI_CALL
 dx_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
+   dx_dbg("EndCommandBuffer: %p", (void *)commandBuffer);
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended)
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -1179,6 +1219,7 @@ dx_EndCommandBuffer(VkCommandBuffer commandBuffer)
 static VKAPI_ATTR void VKAPI_CALL
 dx_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, uint32_t z)
 {
+   dx_dbg("CmdDispatch");
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended)
       return;
@@ -1190,6 +1231,7 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint bindPoint,
                    VkPipeline pipeline)
 {
+   dx_dbg("CmdBindPipeline: pipe=%p", (void *)pipeline);
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended)
       return;
@@ -2127,6 +2169,7 @@ dx_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
                       const VkRenderPassBeginInfo *pBeginInfo,
                       VkSubpassContents contents)
 {
+   dx_dbg("CmdBeginRenderPass");
    (void)contents;
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended || !pBeginInfo)
@@ -2160,6 +2203,7 @@ dx_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
 static VKAPI_ATTR void VKAPI_CALL
 dx_CmdEndRenderPass(VkCommandBuffer commandBuffer)
 {
+   dx_dbg("CmdEndRenderPass");
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended || !cb->pass)
       return;
@@ -2174,6 +2218,7 @@ dx_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                         uint32_t bindingCount, const VkBuffer *pBuffers,
                         const VkDeviceSize *pOffsets)
 {
+   dx_dbg("CmdBindVertexBuffers: first=%u count=%u", firstBinding, bindingCount);
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended || !pBuffers)
       return;
@@ -2190,6 +2235,7 @@ dx_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
            uint32_t instanceCount, uint32_t firstVertex,
            uint32_t firstInstance)
 {
+   dx_dbg("CmdDraw: v=%u i=%u", vertexCount, instanceCount);
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended)
       return;
@@ -2213,6 +2259,7 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
                   uint32_t viewportCount, const VkViewport *pViewports)
 {
+   dx_dbg("CmdSetViewport");
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended || firstViewport != 0 ||
        viewportCount != 1 || !pViewports)
@@ -2224,6 +2271,7 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
                  uint32_t scissorCount, const VkRect2D *pScissors)
 {
+   dx_dbg("CmdSetScissor");
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended || firstScissor != 0 ||
        scissorCount != 1 || !pScissors)
@@ -2762,6 +2810,7 @@ typedef struct dx_vk_command_buffer dx_vk_command_buffer;
 static VKAPI_ATTR void VKAPI_CALL
 dx_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRenderingInfo)
 {
+   dx_dbg("CmdBeginRendering: %ux%u layers=%u", pRenderingInfo ? pRenderingInfo->renderArea.extent.width : 0, pRenderingInfo ? pRenderingInfo->renderArea.extent.height : 0, pRenderingInfo ? pRenderingInfo->layerCount : 0);
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !pRenderingInfo)
       return;
@@ -2773,6 +2822,7 @@ dx_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRend
 static VKAPI_ATTR void VKAPI_CALL
 dx_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
+   dx_dbg("CmdEndRendering");
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb)
       return;
@@ -3672,6 +3722,7 @@ dx_CmdBindDescriptorSets(VkCommandBuffer                             commandBuff
     uint32_t                                    dynamicOffsetCount,
     const uint32_t*                             pDynamicOffsets)
 {
+   dx_dbg("CmdBindDescriptorSets: sets=%u", descriptorSetCount);
    (void)commandBuffer;
    (void)pipelineBindPoint;
    (void)layout;
@@ -3700,6 +3751,7 @@ dx_CmdBlitImage(VkCommandBuffer                             commandBuffer,
     const VkImageBlit*                          pRegions,
     VkFilter                                    filter)
 {
+   dx_dbg("CmdBlitImage");
    (void)commandBuffer;
    (void)srcImage;
    (void)srcImageLayout;
@@ -3732,6 +3784,7 @@ dx_CmdClearColorImage(VkCommandBuffer                             commandBuffer,
     uint32_t                                    rangeCount,
     const VkImageSubresourceRange*              pRanges)
 {
+   dx_dbg("CmdClearColorImage");
    (void)commandBuffer;
    (void)image;
    (void)imageLayout;
@@ -3763,6 +3816,7 @@ dx_CmdCopyBuffer(VkCommandBuffer                             commandBuffer,
     uint32_t                                    regionCount,
     const VkBufferCopy*                         pRegions)
 {
+   dx_dbg("CmdCopyBuffer");
    (void)commandBuffer;
    (void)srcBuffer;
    (void)dstBuffer;
@@ -3888,6 +3942,7 @@ dx_CmdDrawIndexed(VkCommandBuffer                             commandBuffer,
     int32_t                                     vertexOffset,
     uint32_t                                    firstInstance)
 {
+   dx_dbg("CmdDrawIndexed");
    (void)commandBuffer;
    (void)indexCount;
    (void)instanceCount;
@@ -3935,6 +3990,7 @@ dx_CmdDrawIndirect(VkCommandBuffer                             commandBuffer,
     uint32_t                                    drawCount,
     uint32_t                                    stride)
 {
+   dx_dbg("CmdDrawIndirect");
    (void)commandBuffer;
    (void)buffer;
    (void)offset;
@@ -4006,6 +4062,7 @@ dx_CmdPipelineBarrier(VkCommandBuffer                             commandBuffer,
     uint32_t                                    imageMemoryBarrierCount,
     const VkImageMemoryBarrier*                 pImageMemoryBarriers)
 {
+   dx_dbg("CmdPipelineBarrier");
    (void)commandBuffer;
    (void)srcStageMask;
    (void)dstStageMask;
@@ -4026,6 +4083,7 @@ dx_CmdPushConstants(VkCommandBuffer                             commandBuffer,
     uint32_t                                    size,
     const void*                                 pValues)
 {
+   dx_dbg("CmdPushConstants");
    (void)commandBuffer;
    (void)layout;
    (void)stageFlags;
@@ -4073,6 +4131,7 @@ dx_CmdResolveImage(VkCommandBuffer                             commandBuffer,
     uint32_t                                    regionCount,
     const VkImageResolve*                       pRegions)
 {
+   dx_dbg("CmdResolveImage");
    (void)commandBuffer;
    (void)srcImage;
    (void)srcImageLayout;
@@ -4372,6 +4431,7 @@ dx_CmdWriteTimestamp(VkCommandBuffer                             commandBuffer,
     VkQueryPool                                 queryPool,
     uint32_t                                    query)
 {
+   dx_dbg("CmdWriteTimestamp");
    (void)commandBuffer;
    (void)pipelineStage;
    (void)queryPool;
