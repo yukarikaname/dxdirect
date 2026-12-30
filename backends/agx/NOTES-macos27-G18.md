@@ -6254,3 +6254,46 @@ code swaps. The M2 resource-management layer is real and GPU-proven.
 - Viewport/scissor carrier (not yet isolated; dimensions currently
   imply full-viewport).
 - MSAA/sample count, depth/stencil carriers (unused by metal_tri*).
+
+## Pixel-format carrier GPU-proven: the COMPLETE authored-render carrier map (2026-12-30)
+
+Corrected offset bookkeeping (the format-diff bytes are 0x22/0x322/
+0x622, not 0x24/0x324/0x624 — earlier manual hex counting was off by 2):
+
+| probe (res.13 = 0x104dbc000) | result |
+|---|---|
+| @0x24 (wrong byte, 00->88) | inert |
+| @0x324 (wrong byte) | inert |
+| @0x22 (record-1 format byte 0a->88) | inert — records 1/2 format bytes are NOT live |
+| **@0x622 (record-3 format byte c6->e4)** | **PERFECT channel swap: red -> BLUE (ff0000ff x64) = BGRA8Unorm -> RGBA8Unorm — LIVE** |
+| @0x624 (resolve-layout byte 80->e4) | LIVE: alternating red/black rows = stride-doubling signature (resolve writes at 2x row pitch) — record 3 carries resolve geometry too |
+
+**Record 3 @0x620 (`02 0a c6 07 80 03 ...`) = the LIVE surface descriptor**:
+0x622 = pixel format (0xc6 BGRA8Unorm / 0xe4 RGBA8Unorm witnessed),
+0x624 = resolve layout/stride field. Records 1 (@0x20) and 2 (@0x320)
+are inert for this pass (their format bytes didn't move the output).
+
+### The complete authored-render carrier map (ALL GPU-proven)
+
+| parameter | carrier (tri_m6.cap VAs) | proof |
+|---|---|---|
+| shader code (FS) | library 0x104d0c000 + 0x6c0 | green 64/64 exact |
+| shader code (VS) | library + 0x780 (VS unit) | half-triangle pixel-exact |
+| vertex geometry | OutputHeap 0x104d30000 + 0x800 | centered 8px / fullscreen presets |
+| RT dimensions | shmem#2 0x104d98000 + 0x60c (W) / +0x610 (H) | 4x4 fcoord gradient |
+| clear color | res.13 0x104dbc000 + **0x470** float4 RGBA (0x170 = inert copy) | green background |
+| pixel format | res.13 + **0x622** (0xc6 BGRA8 / 0xe4 RGBA8) | red->blue swap |
+| resolve layout | res.13 + 0x624 (0x80 capture) | stride-doubling rows |
+
+Size + format + clear + geometry + shaders = the full render-pass
+parameter set, every one a byte patch in captured resource memory.
+This IS the M2 resource-management layer, proven end to end.
+
+Open: viewport/scissor as an independent carrier (dimensions currently
+imply full-viewport); MSAA/depth carriers (unused by metal_tri*);
+the exact encoding of 0x624 (stride? tile block? exponent?); records
+1/2's role (inert here — maybe secondary surfaces).
+
+Next: productize into RenderTemplate (set_rt_size / set_clear_color /
+set_pixel_format / set_heap_vertices) so the ICD graphics layer builds
+on a clean API instead of raw probes.
