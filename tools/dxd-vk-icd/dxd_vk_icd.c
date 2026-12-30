@@ -1879,10 +1879,21 @@ dx_MapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
    (void)device;
    (void)flags;
    dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
+   dx_dbg("MapMemory: mem=%p off=%llu size=%llu", (void *)memory,
+          (unsigned long long)offset, (unsigned long long)size);
    if (!mem || !ppData)
       return VK_ERROR_INITIALIZATION_FAILED;
-   if (offset + size > mem->size)
+   /* VK_WHOLE_SIZE means "to the end of the allocation" (spec) — the
+    * game's staging uploader maps with it (run 16 trace: size=
+    * 0xFFFFFFFFFFFFFFFF rejected by the naive range check). */
+   if (size == VK_WHOLE_SIZE)
+      size = mem->size > offset ? mem->size - offset : 0;
+   if (offset > mem->size || offset + size > mem->size) {
+      dx_dbg("MapMemory: REJECT off=%llu size=%llu > alloc=%llu",
+             (unsigned long long)offset, (unsigned long long)size,
+             (unsigned long long)mem->size);
       return VK_ERROR_MEMORY_MAP_FAILED;
+   }
    if (mem->mapped) {
       /* Already mapped: hand back the existing mapping (apps must not
        * map twice; be forgiving rather than corrupt). */
@@ -1900,6 +1911,7 @@ dx_UnmapMemory(VkDevice device, VkDeviceMemory memory)
 {
    (void)device;
    dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
+   dx_dbg("UnmapMemory: mem=%p", (void *)memory);
    if (mem) {
       mem->mapped = 0;
       mem->map_ptr = NULL;
@@ -1951,6 +1963,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 dx_BindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
                     VkDeviceSize memoryOffset)
 {
+   dx_dbg("BindBufferMemory: buf=%p mem=%p off=%llu", (void *)buffer, (void *)memory, (unsigned long long)memoryOffset);
    (void)device;
    dx_vk_buffer *buf = (dx_vk_buffer *)buffer;
    dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
@@ -2068,6 +2081,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 dx_BindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
                    VkDeviceSize memoryOffset)
 {
+   dx_dbg("BindImageMemory: img=%p mem=%p off=%llu", (void *)image, (void *)memory, (unsigned long long)memoryOffset);
    (void)device;
    dx_vk_image *img = (dx_vk_image *)image;
    dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
@@ -4913,6 +4927,8 @@ static const struct {
    {"vkCmdEndRenderPass2KHR", (PFN_vkVoidFunction)dx_CmdEndRenderPass2},
    {"vkAcquireNextImage2KHR", (PFN_vkVoidFunction)dx_AcquireNextImage2KHR},
    {"vkCmdSetVertexInputEXT", (PFN_vkVoidFunction)dx_CmdSetVertexInputEXT},
+   {"vkMapMemory2KHR", (PFN_vkVoidFunction)dx_MapMemory2},
+   {"vkUnmapMemory2KHR", (PFN_vkVoidFunction)dx_UnmapMemory2},
    {"vkCmdBindIndexBuffer2", (PFN_vkVoidFunction)dx_CmdBindIndexBuffer2},
    {"vkCmdCopyQueryPoolResults",
     (PFN_vkVoidFunction)dx_CmdCopyQueryPoolResults},
