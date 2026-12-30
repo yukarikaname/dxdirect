@@ -6297,3 +6297,54 @@ the exact encoding of 0x624 (stride? tile block? exponent?); records
 Next: productize into RenderTemplate (set_rt_size / set_clear_color /
 set_pixel_format / set_heap_vertices) so the ICD graphics layer builds
 on a clean API instead of raw probes.
+
+## ICD graphics surface v0 lands; the submit-engine wiring is the next increment (2026-12-30)
+
+tools/dxd-vk-icd now carries the full graphics object model (commit
+8e84d48): queue family COMPUTE|GRAPHICS; 2D single-sample 8-bit UNORM
+color attachments (BGRA8/RGBA8) admitted exactly, everything else fail
+closed; image/view/renderpass(1 att, CLEAR/DONTCARE + STORE)/
+framebuffer/pipeline-layout/graphics-pipelines + command recording
+(begin/end render pass, bind vertex buffers, viewport/scissor, draw —
+v0 shape: one 3-vertex triangle, VS required).
+
+Shader compilation went LAZY per stage (modules keep their SPIR-V):
+compute compiles at CreateComputePipelines; graphics at
+CreateGraphicsPipelines with vertex plain + fragment
+`--fs-epilog --no-promote` (the template-engine replay semantics from
+the carrier map). The ICD compiled in-process during the selftest:
+1228B VS SPIR-V -> 168B AGX3d; 352B FS SPIR-V -> 78B epilog-linked
+AGX3d — the exact artifacts the GPU probes proved.
+
+icd_graphics_selftest PASS: instance -> device -> image/mem/view ->
+renderpass/framebuffer -> layout -> modules -> pipeline -> recorded
+triangle draw -> submit FAILS CLOSED (VK_ERROR_INITIALIZATION_FAILED —
+the replay engine is not wired yet, honestly reported) -> clean
+teardown. Compute selftest still PASS; vulkaninfo still enumerates.
+
+Two ICD bugs found and fixed on the way (both would have bitten real
+apps): CmdEndRenderPass must NOT set cb->ended (that is
+EndCommandBuffer's flag — the conflation failed every recorded buffer);
+the submit fail-closed check must run BEFORE the compute
+!dispatched early-return.
+
+### Step 2 design (the next increment): submit -> template engine
+
+The ICD is C; the engine is Rust (RenderTemplate + RenderSession, the
+render_probe path). The bridge is a new dxd-ffi surface over
+libdxd.dylib, e.g.:
+  dxd_template_open(cap_path) -> handle        (RenderTemplate::from_capture)
+  dxd_template_author(h, w, h, clearRGBA, fmt, vs_bytes, fs_bytes,
+                      vertex_f32[6])           (set_rt_size/set_clear_color/
+                      set_pixel_format + library-slot patches at 0x780/0x6c0
+                      + heap vertex patch — the carrier map as one call)
+  dxd_template_render(h) -> rc                 (RenderSession::open +
+                      execute_events(events_without_expected) + fixed wait)
+  dxd_template_read_view(h, buf, len)          (read_region(0x104d30000,
+                      0x200, len) -> the ICD copies into the VkImage's
+                      bound host memory)
+QueueSubmit (graphics path): author with the recorded clear/viewport/
+pipeline bytes, render, copy the view into every bound image memory.
+The 8x8 view is the capture's fixed resolve window; RT sizes beyond it
+need the view-coff chain authoring (setup-call coff shifts, seen in
+the 16x9 differential) — step 3.

@@ -33,4 +33,5 @@ backends/agx/refs/g18g-metallib/*.bin
 /tools/dxd-vk-icd/build/
 /tools/dxd-vk-icd/compute_selftest
 /tools/dxd-vk-icd/icd_compute_selftest
+/tools/dxd-vk-icd/icd_graphics_selftest
 /tools/*/*.log
