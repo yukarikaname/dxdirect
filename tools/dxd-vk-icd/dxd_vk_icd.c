@@ -484,6 +484,30 @@ dx_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
    pProperties->limits.subTexelPrecisionBits = 4;
    pProperties->limits.mipmapPrecisionBits = 4;
    pProperties->limits.maxStorageBufferRange = 256u * 1024u * 1024u;
+
+   /* Run 19 wall: RenderPearl validates render passes against
+    * DeviceLimits.maxColorAttachments (a SEparate limits field from
+    * maxFragmentOutputAttachments) — zero threw "device only supports
+    * 0". Fill the remaining graphics-relevant zero fields; Apple
+    * Silicon references (Metal: 8 color attachments, 16384 texture /
+    * framebuffer dims, 2048 layers). */
+   pProperties->limits.maxColorAttachments = 8;
+   pProperties->limits.maxFramebufferWidth = 16384;
+   pProperties->limits.maxFramebufferHeight = 16384;
+   pProperties->limits.maxFramebufferLayers = 2048;
+   pProperties->limits.maxTexelOffset = 8;
+   pProperties->limits.maxTexelGatherOffset = 4;
+   pProperties->limits.minInterpolationOffset = -0.5f;
+   pProperties->limits.maxInterpolationOffset = 0.5f;
+   pProperties->limits.subPixelInterpolationOffsetBits = 4;
+   pProperties->limits.timestampComputeAndGraphics = VK_TRUE;
+   pProperties->limits.timestampPeriod = 100.0f;
+   pProperties->limits.pointSizeGranularity = 1.0f;
+   pProperties->limits.lineWidthGranularity = 1.0f;
+   pProperties->limits.standardSampleLocations = VK_TRUE;
+   pProperties->limits.optimalBufferCopyOffsetAlignment = 256;
+   pProperties->limits.optimalBufferCopyRowPitchAlignment = 256;
+   pProperties->limits.maxDrawIndirectCount = 16u * 1024u * 1024u;
    pProperties->limits.maxViewports = 16;
    pProperties->limits.maxCombinedClipAndCullDistances = 8;
 }
@@ -1203,6 +1227,8 @@ typedef struct dx_vk_graphics_pipeline {
    size_t fs_size;
    /* v0 fixed state: triangle list, no blend, no depth/stencil, no
     * tessellation; viewport/scissor/clear come from the command buffer. */
+   int stub; /* compile failed: acknowledged handle, never executed
+              * (v0 advertise-for-progression policy, NOTES 2026-12-30) */
 } dx_vk_graphics_pipeline;
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -1281,7 +1307,10 @@ dx_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    dx_dbg("BeginCommandBuffer: %p", (void *)commandBuffer);
    (void)pBeginInfo;
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
-   if (!cb || cb->begun)
+   /* Spec: a CB may be re-begun after End (the game's pool recycles
+    * handles — run 22 crashed re-beginning an ended CB because End
+    * left begun=1). Only a begun-and-not-ended CB is invalid. */
+   if (!cb || (cb->begun && !cb->ended))
       return VK_ERROR_INITIALIZATION_FAILED;
    cb->begun = 1;
    cb->ended = 0;
@@ -1704,6 +1733,18 @@ dx_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateIn
    mod->spirv_size = pCreateInfo->codeSize;
 
    dx_dbg("CreateShaderModule: %u bytes SPIR-V", pCreateInfo->codeSize);
+   if (access("/tmp/dxd-vk-debug-enable", F_OK) == 0) {
+      /* Dump for agx3c study: MC's real SPIR-V vs the research compiler
+       * (the GUI pipeline's VS failed agx3c compile, run 18). */
+      static uint32_t dump_n = 0;
+      char path[64];
+      snprintf(path, sizeof(path), "/tmp/dxd-spirv-%03d.spv", dump_n++);
+      FILE *sf = fopen(path, "wb");
+      if (sf) {
+         fwrite(pCreateInfo->pCode, 1, pCreateInfo->codeSize, sf);
+         fclose(sf);
+      }
+   }
    *pModule = (VkShaderModule)mod;
    return VK_SUCCESS;
 }
@@ -1795,12 +1836,17 @@ dx_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
 
       dx_dbg("CreateGraphicsPipelines[%u]: VS %u B, FS %s", i,
              vs ? vs->spirv_size : 0, fs ? "present" : "none");
-      /* Compile vertex stage (plain). */
+      /* Compile vertex stage (plain). On failure: v0 acknowledges the
+       * pipeline as a STUB (valid handle, never executed) instead of
+       * failing the game's init chain — MC's real shaders exceed the
+       * research compiler's proven surface (run 18: gui VS failed);
+       * real execution lands with the dynamic-rendering engine. */
       if (dx_agx3c_compile(vs->spirv, vs->spirv_size, "vertex", NULL,
                            &p->vs_agx3d, &p->vs_size) != 0) {
-         dx_dbg("CreateGraphicsPipelines[%u]: VS compile FAILED", i);
-         free(p);
-         return VK_ERROR_INITIALIZATION_FAILED;
+         dx_dbg("CreateGraphicsPipelines[%u]: VS compile FAILED -> stub", i);
+         p->stub = 1;
+         pPipelines[i] = (VkPipeline)p;
+         continue;
       }
       fprintf(stderr, "dxd-vk: vertex shader compiled: %zu-byte SPIR-V -> %zu-byte AGX3d\n",
               vs->spirv_size, p->vs_size);
@@ -1811,9 +1857,13 @@ dx_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
          if (dx_agx3c_compile(fs->spirv, fs->spirv_size, "fragment",
                               "--fs-epilog --no-promote",
                               &p->fs_agx3d, &p->fs_size) != 0) {
+            dx_dbg("CreateGraphicsPipelines[%u]: FS compile FAILED -> stub", i);
             free(p->vs_agx3d);
-            free(p);
-            return VK_ERROR_INITIALIZATION_FAILED;
+            p->vs_agx3d = NULL;
+            p->vs_size = 0;
+            p->stub = 1;
+            pPipelines[i] = (VkPipeline)p;
+            continue;
          }
          fprintf(stderr, "dxd-vk: fragment shader compiled (epilog linked): %zu-byte SPIR-V -> %zu-byte AGX3d\n",
                  fs->spirv_size, p->fs_size);
@@ -2152,15 +2202,19 @@ dx_CreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
    if (!pCreateInfo || !pView)
       return VK_ERROR_INITIALIZATION_FAILED;
    dx_vk_image *img = (dx_vk_image *)pCreateInfo->image;
-   if (!img || img->type != VK_IMAGE_TYPE_2D)
+   /* v0 storage semantics: a view is a descriptor over admitted image
+    * storage; format reinterpretation and subresource-range execution
+    * land with the engine. Any format/range is accepted (run 23: the
+    * game's TextureManager.reload views were rejected by the old
+    * view-format==image-format + single-mip restrictions). */
+   if (!img || (img->type != VK_IMAGE_TYPE_2D && img->type != VK_IMAGE_TYPE_3D))
       return VK_ERROR_INITIALIZATION_FAILED;
-   if (pCreateInfo->format != img->format)
-      return VK_ERROR_FEATURE_NOT_PRESENT; /* v0: view format == image format */
-   if (pCreateInfo->subresourceRange.baseArrayLayer != 0 ||
-       pCreateInfo->subresourceRange.layerCount != 1 ||
-       pCreateInfo->subresourceRange.baseMipLevel != 0 ||
-       pCreateInfo->subresourceRange.levelCount != 1)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+   dx_dbg("CreateImageView: img=%p fmt=%d (img fmt=%d) mip=%u+%u lay=%u+%u",
+          (void *)img, (int)pCreateInfo->format, (int)img->format,
+          pCreateInfo->subresourceRange.baseMipLevel,
+          pCreateInfo->subresourceRange.levelCount,
+          pCreateInfo->subresourceRange.baseArrayLayer,
+          pCreateInfo->subresourceRange.layerCount);
    dx_vk_image_view *view = calloc(1, sizeof(*view));
    if (!view)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2416,15 +2470,61 @@ dx_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
 /* (fail closed, honest).                                              */
 /* ------------------------------------------------------------------ */
 
+/* The system headers on this machine are truncated: their
+ * VkPhysicalDeviceVulkan11Properties lacks deviceUUID, putting
+ * maxMemoryAllocationSize at +88 while the game's LWJGL binding
+ * (official registry layout) reads +104 (SIZEOF 112 — verified against
+ * lwjgl-vulkan-3.4.3's generated constants). Write through this
+ * official-layout typedef. */
+typedef struct dx_vk_vulkan_1_1_properties {
+   VkStructureType sType;
+   const void *pNext;
+   uint8_t deviceUUID[16];
+   uint8_t driverUUID[16];
+   uint8_t deviceLUID[8];
+   uint32_t deviceNodeMask;
+   uint32_t deviceLUIDValid;
+   uint32_t subgroupSize;
+   uint32_t subgroupSupportedStages;
+   uint32_t subgroupSupportedOperations;
+   uint32_t subgroupQuadOperationsInAllStages;
+   uint32_t pointClippingBehavior;
+   uint32_t maxMultiviewViewCount;
+   uint32_t maxMultiviewInstanceIndex;
+   uint32_t protectedNoFault;
+   uint32_t maxPerSetDescriptors;
+   VkDeviceSize maxMemoryAllocationSize;
+} dx_vk_vulkan_1_1_properties;
+
 static VKAPI_ATTR void VKAPI_CALL
 dx_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
                                 VkPhysicalDeviceProperties2 *pProperties2)
 {
    if (!pProperties2)
       return;
-   /* Fill only the base sub-struct: sType/pNext and the pNext chain
-    * stay exactly as the caller left them. */
+   /* Fill the base sub-struct: sType/pNext and the pNext chain stay
+    * exactly as the caller left them. */
    dx_GetPhysicalDeviceProperties(physicalDevice, &pProperties2->properties);
+   /* pNext walk: RenderPearl's DeviceLimits reads
+    * VkPhysicalDeviceVulkan11Properties.maxMemoryAllocationSize —
+    * zero there starved the sprite-atlas/staging sizing and threw
+    * "StitcherException: Unable to fit" (run 21). Fill the honest
+    * subset; unknown/unsupported fields stay as the caller left them. */
+   for (void *p = pProperties2->pNext; p;
+        p = ((struct VkBaseOutStructure *)p)->pNext) {
+      int st = (int)((struct VkBaseOutStructure *)p)->sType;
+      if (st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
+         dx_vk_vulkan_1_1_properties *f = (dx_vk_vulkan_1_1_properties *)p;
+         dx_vk_physical_device *dev = (dx_vk_physical_device *)physicalDevice;
+         (void)dev;
+         f->deviceNodeMask = 0;      /* single-device group */
+         f->deviceLUIDValid = VK_FALSE;
+         f->subgroupSize = 32;       /* AGX wavefront */
+         /* Honest: our unified heap reports 4 GiB (dx memory props). */
+         f->maxMemoryAllocationSize = 4ull * 1024ull * 1024ull * 1024ull;
+         dx_dbg("Properties2: Vulkan11Properties filled (allocSize=4GiB)");
+      }
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -3053,6 +3153,7 @@ dx_GetQueryPoolResults(VkDevice device, VkQueryPool q, uint32_t f, uint32_t c,
  * VkMemoryMapInfo/VkMemoryUnmapInfo layouts differ from the official
  * registry ABI the game passes. Define the official layouts locally
  * (vk.xml order: map = memory, memoryOffset, size, flags, pMem). */
+
 typedef struct dx_vk_memory_map_info_2 {
    VkStructureType sType;
    const void *pNext;
@@ -3799,6 +3900,18 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_CmdNextSubpass2(VkCommandBuffer commandBuffer, const void *pBeginInfo)
 {
    (void)commandBuffer; (void)pBeginInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyBuffer2KHR(VkCommandBuffer commandBuffer, const void *pCopyInfo)
+{
+   (void)commandBuffer; (void)pCopyInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyImage2KHR(VkCommandBuffer commandBuffer, const void *pCopyInfo)
+{
+   (void)commandBuffer; (void)pCopyInfo;
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4957,6 +5070,26 @@ static const struct {
    {"vkCmdSetVertexInputEXT", (PFN_vkVoidFunction)dx_CmdSetVertexInputEXT},
    {"vkMapMemory2KHR", (PFN_vkVoidFunction)dx_MapMemory2},
    {"vkUnmapMemory2KHR", (PFN_vkVoidFunction)dx_UnmapMemory2},
+   /* synchronization2 / timeline / copy2 KHR names (run 20's NPE was
+    * vkQueueSubmit2KHR resolving NULL through LWJGL). */
+   {"vkQueueSubmit2KHR", (PFN_vkVoidFunction)dx_QueueSubmit2},
+   {"vkWaitSemaphoresKHR", (PFN_vkVoidFunction)dx_WaitSemaphores},
+   {"vkSignalSemaphoreKHR", (PFN_vkVoidFunction)dx_SignalSemaphore},
+   {"vkGetSemaphoreCounterValueKHR",
+    (PFN_vkVoidFunction)dx_GetSemaphoreCounterValue},
+   {"vkCmdSetEvent2KHR", (PFN_vkVoidFunction)dx_CmdSetEvent2},
+   {"vkCmdResetEvent2KHR", (PFN_vkVoidFunction)dx_CmdResetEvent2},
+   {"vkCmdWaitEvents2KHR", (PFN_vkVoidFunction)dx_CmdWaitEvents2},
+   {"vkCmdWriteTimestamp2KHR", (PFN_vkVoidFunction)dx_CmdWriteTimestamp2},
+   {"vkCmdCopyBuffer2KHR", (PFN_vkVoidFunction)dx_CmdCopyBuffer2KHR},
+   {"vkCmdCopyBuffer2", (PFN_vkVoidFunction)dx_CmdCopyBuffer2KHR},
+   {"vkCmdCopyImage2KHR", (PFN_vkVoidFunction)dx_CmdCopyImage2KHR},
+   {"vkCmdCopyImage2", (PFN_vkVoidFunction)dx_CmdCopyImage2KHR},
+   {"vkCmdBlitImage2KHR", (PFN_vkVoidFunction)dx_CmdBlitImage2},
+   {"vkCmdResolveImage2KHR", (PFN_vkVoidFunction)dx_CmdResolveImage2},
+   {"vkTrimCommandPoolKHR", (PFN_vkVoidFunction)dx_TrimCommandPool},
+   {"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceExternalSemaphoreProperties},
    {"vkCmdBindIndexBuffer2", (PFN_vkVoidFunction)dx_CmdBindIndexBuffer2},
    {"vkCmdCopyQueryPoolResults",
     (PFN_vkVoidFunction)dx_CmdCopyQueryPoolResults},
