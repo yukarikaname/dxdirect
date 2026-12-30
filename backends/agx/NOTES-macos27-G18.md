@@ -6211,3 +6211,46 @@ separate from dimensions, and the 0x9b4 mirror's role.
 Tooling: cap_dump --calls (decoded NEW_RESOURCE requests, queue-create
 structs, TRAP0 snaps); metal_tri_sz variant builder pattern (env-sized
 RT -> differential capture).
+
+## Clear color + format carriers located; the full authored-render trifecta in ONE frame (2026-12-30)
+
+### Differential captures (metal_tri2.m — env-parameterized variant, now in backends/agx/tools/)
+
+TRI_W/TRI_H/TRI_CR/CG/CB/CA/TRI_FMT(bgra|rgba)/TRI_SMALL controls; each
+variant capture is 3304200B with the SAME 29-region layout (the
+differential method stays razor-sharp). Rebuild:
+`clang -O2 -framework Metal -framework Foundation -I<applegpu/experimental> -o /tmp/metal_tri2 /tmp/metal_tri2.m`
+(the variant source; capture via CAPTURE_PATH=... DYLD_INSERT_LIBRARIES=iokit_capture.dylib).
+
+### Carrier map (res.13 = 0x104dbc000, 32KB surface/state directory)
+
+- **Clear color**: float4 (R,G,B,A) at **0x170** (record copy) AND
+  **0x470** (LIVE — GPU-proven); record header at 0x160:
+  `[u32 0x00100168][u32 0x100][u32 2][u32 1][clear float4]`.
+- **Format bytes** (candidates, NOT yet GPU-verified): stride-0x300
+  surface records at 0x20/0x320/0x620; the byte at +0x24 of each
+  record differs bgra(0x0a) vs rgba(0x88) for records 1-2 and
+  c6 vs e4 for record 3. (Also +0x23 = 0x0a constant, +0x22 = 02.)
+- Dimensions live in shmem#2 0x60c/0x610 (previous section); res.16
+  header {W,H,0,1.0f} is an inert copy at replay.
+
+### GPU probes (one-shot, watchdog, centered-triangle verts for clear visibility)
+
+| probe | result |
+|---|---|
+| verts->centered (heap+0x800) + clear res.13@0x170 -> green | triangle 8px red, background BLACK — 0x170 NOT live |
+| verts->centered + clear res.13@**0x470** -> green | **GREEN background + 8px red centered triangle — LIVE** |
+
+One frame now shows dxdirect-authored: render-target dimensions
+(shmem#2 record), clear color (res.13@0x470), vertex geometry
+(heap+0x800 payload) — plus, from earlier today, authored FS (green
+64/64) and authored VS (half-triangle pixel-exact) via library-slot
+code swaps. The M2 resource-management layer is real and GPU-proven.
+
+### Remaining carrier questions (next differential captures)
+
+- Format byte verification (patch res.13 0x24 0a->88 on the m6 replay:
+  expect R/B channel swap in the output if live).
+- Viewport/scissor carrier (not yet isolated; dimensions currently
+  imply full-viewport).
+- MSAA/sample count, depth/stencil carriers (unused by metal_tri*).
