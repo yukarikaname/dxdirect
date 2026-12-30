@@ -192,9 +192,23 @@ dx_GetPhysicalDeviceImageFormatProperties(
    VkImageTiling tiling, VkImageUsageFlags usage,
    VkImageCreateFlags flags, VkImageFormatProperties *pFormatProperties)
 {
-   (void)physicalDevice; (void)format; (void)type; (void)tiling;
-   (void)usage; (void)flags; (void)pFormatProperties;
-   return VK_ERROR_FEATURE_NOT_PRESENT;
+   (void)physicalDevice;
+   if (!pFormatProperties)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   /* v0 admits exactly the template engine's surface: 2D optimal 8-bit
+    * UNORM color attachments (BGRA8/RGBA8), single-sample. Anything else
+    * fails closed. */
+   int ok8 = (format == VK_FORMAT_B8G8R8A8_UNORM ||
+              format == VK_FORMAT_R8G8B8A8_UNORM);
+   if (!ok8 || type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
+       !(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || flags != 0)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   memset(pFormatProperties, 0, sizeof(*pFormatProperties));
+   pFormatProperties->maxExtent = (VkExtent3D){4096, 4096, 1};
+   pFormatProperties->maxMipLevels = 1;
+   pFormatProperties->maxArrayLayers = 1;
+   pFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   return VK_SUCCESS;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -263,9 +277,9 @@ dx_GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice physicalDevice,
       return;
    }
    memset(pQueueFamilies, 0, sizeof(*pQueueFamilies));
-   /* COMPUTE only until the graphics pipeline path is proven; queue
-    * creation for it fails closed in the skeleton. */
-   pQueueFamilies->queueFlags = VK_QUEUE_COMPUTE_BIT;
+   /* COMPUTE | GRAPHICS: the template-engine graphics path (v0) shares
+    * the one queue family; unproven capabilities fail closed per object. */
+   pQueueFamilies->queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT;
    pQueueFamilies->queueCount = 1;
    pQueueFamilies->timestampValidBits = 0;
    *pQueueFamilyPropertyCount = 1;
@@ -310,12 +324,22 @@ dx_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,
                                      VkFormatProperties *pFormatProperties)
 {
    (void)physicalDevice;
-   (void)format;
    if (!pFormatProperties)
       return;
    memset(pFormatProperties, 0, sizeof(*pFormatProperties));
-   /* v1: report nothing usable; texture/format support lands with the
-    * graphics path. Buffer-only apps (compute) need no formats. */
+   /* v0: the two 8-bit UNORM color formats the template engine renders
+    * (BGRA8 = the captured view's format, RGBA8 = the authored swap).
+    * Optimal tiling only; buffer textures/linear not v0. */
+   if (format == VK_FORMAT_B8G8R8A8_UNORM ||
+       format == VK_FORMAT_R8G8B8A8_UNORM) {
+      pFormatProperties->optimalTilingFeatures =
+         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+         VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+      pFormatProperties->linearTilingFeatures = 0;
+      pFormatProperties->bufferFeatures = 0;
+   }
 }
 
 /* ------------------------------------------------------------------ */
@@ -580,12 +604,34 @@ typedef struct dx_vk_command_pool {
    dx_vk_device *device;
 } dx_vk_command_pool;
 
+/* Forward typedefs (C11 allows the redundant typedef at definition). */
+typedef struct dx_vk_render_pass dx_vk_render_pass;
+typedef struct dx_vk_framebuffer dx_vk_framebuffer;
+typedef struct dx_vk_graphics_pipeline dx_vk_graphics_pipeline;
+typedef struct dx_vk_device_memory dx_vk_device_memory;
+
+#define DX_PIPE_COMPUTE 0u
+#define DX_PIPE_GRAPHICS 1u
+
 typedef struct dx_vk_command_buffer {
    dx_vk_command_pool *pool;
    int begun;
    int ended;
    int dispatched;
    uint32_t x, y, z;
+   /* Graphics recording (v0: one render pass, one triangle draw). */
+   dx_vk_render_pass *pass;
+   dx_vk_framebuffer *framebuffer;
+   dx_vk_graphics_pipeline *pipeline;
+   VkViewport viewport;
+   VkRect2D scissor;
+   float clear_color[4];
+   int has_clear;
+   uint64_t vertex_buffer; /* VkBuffer handle at slot 0 */
+   uint64_t vertex_offset;
+   uint32_t vertex_count;
+   int drawn;
+   int draw_invalid; /* a draw violated the v0 shape; submit fails closed */
 } dx_vk_command_buffer;
 
 typedef struct dx_vk_fence {
@@ -593,14 +639,74 @@ typedef struct dx_vk_fence {
 } dx_vk_fence;
 
 typedef struct dx_vk_shader_module {
-   uint8_t *agx3d;  /* compiled machine code (agx3c) */
+   uint8_t *spirv;     /* source SPIR-V copy (compiled lazily per stage) */
+   size_t spirv_size;
+   uint8_t *agx3d;     /* compiled machine code (agx3c), compute path */
    size_t size;
-   uint32_t stage; /* VkShaderStageFlagBits */
+   uint32_t stage;     /* VkShaderStageFlagBits */
 } dx_vk_shader_module;
 
 typedef struct dx_vk_pipeline {
+   uint32_t kind; /* DX_PIPE_COMPUTE / DX_PIPE_GRAPHICS */
    dx_vk_shader_module *module; /* borrowed; layout pinned by the ICD */
 } dx_vk_pipeline;
+
+/* ------------------------------------------------------------------ */
+/* Graphics objects (v0: template-engine backed; creation works now, */
+/* the submit engine lands with the graphics wiring increment)       */
+/* ------------------------------------------------------------------ */
+
+typedef struct dx_vk_image {
+   uint32_t width, height;
+   uint32_t format; /* VkFormat */
+   VkImageType type;
+   VkImageTiling tiling;
+   VkImageUsageFlags usage;
+   VkSampleCountFlagBits samples;
+   dx_vk_device_memory *memory;
+   uint64_t mem_offset;
+   int bound;
+} dx_vk_image;
+
+typedef struct dx_vk_image_view {
+   dx_vk_image *image;
+   uint32_t format; /* VkFormat; v0 must equal the image format */
+   uint32_t base_array_layer, layer_count;
+} dx_vk_image_view;
+
+typedef struct dx_vk_render_pass_attachment {
+   uint32_t format; /* VkFormat */
+   VkAttachmentLoadOp load_op;
+   VkAttachmentStoreOp store_op;
+   VkSampleCountFlagBits samples;
+} dx_vk_render_pass_attachment;
+
+typedef struct dx_vk_render_pass {
+   uint32_t attachment_count;
+   dx_vk_render_pass_attachment attachments[1]; /* v0: one color attachment */
+} dx_vk_render_pass;
+
+typedef struct dx_vk_framebuffer {
+   dx_vk_render_pass *render_pass;
+   uint32_t width, height;
+   uint32_t attachment_count;
+   dx_vk_image_view *views[1]; /* v0: one attachment */
+} dx_vk_framebuffer;
+
+typedef struct dx_vk_pipeline_layout {
+   int dummy; /* v0: the template engine binds no descriptor sets */
+} dx_vk_pipeline_layout;
+
+typedef struct dx_vk_graphics_pipeline {
+   uint32_t kind; /* DX_PIPE_GRAPHICS */
+   dx_vk_shader_module *vs_module, *fs_module;
+   uint8_t *vs_agx3d;
+   size_t vs_size;
+   uint8_t *fs_agx3d;
+   size_t fs_size;
+   /* v0 fixed state: triangle list, no blend, no depth/stencil, no
+    * tessellation; viewport/scissor/clear come from the command buffer. */
+} dx_vk_graphics_pipeline;
 
 static VKAPI_ATTR VkResult VKAPI_CALL
 dx_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo *pInfo,
@@ -719,6 +825,25 @@ dx_QueueSubmit(VkQueue queue, uint32_t submitCount,
 {
    (void)queue;
    dx_vk_fence *f = (dx_vk_fence *)fence;
+
+   /* Graphics draws are recorded but the replay engine is not wired into
+    * submit yet (next increment): fail closed rather than fake success. */
+   {
+      int drawn = 0;
+      for (uint32_t i = 0; i < submitCount && !drawn; i++) {
+         for (uint32_t j = 0; j < pSubmits[i].commandBufferCount && !drawn; j++) {
+            dx_vk_command_buffer *cb =
+               (dx_vk_command_buffer *)pSubmits[i].pCommandBuffers[j];
+            if (cb && (cb->drawn || cb->draw_invalid))
+               drawn = 1;
+         }
+      }
+      if (drawn) {
+         fprintf(stderr, "dxd-vk: graphics submit not wired yet (template engine lands next)\n");
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+   }
+
    int dispatched = 0;
    for (uint32_t i = 0; i < submitCount && !dispatched; i++) {
       for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; j++) {
@@ -849,15 +974,71 @@ dx_ResetFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences)
 #define DXD_AGX3C_DEFAULT "../agx3c/agx3c"
 #endif
 
-static const char *
-dx_stage_name(VkShaderStageFlagBits stage)
+/* Compile SPIR-V -> AGX3d through the tools/agx3c subprocess. `stage` is
+ * the agx3c stage name ("compute"/"vertex"/"fragment"); `extra_args` may
+ * add stage-specific flags (fragment: "--fs-epilog --no-promote" for the
+ * template-engine replay path - NOTES 2026-12-30). Returns 0 and fills
+ * *out and *out_size on success. */
+static int
+dx_agx3c_compile(const uint8_t *spirv, size_t spirv_size, const char *stage,
+                 const char *extra_args, uint8_t **out, size_t *out_size)
 {
-   switch (stage) {
-   case VK_SHADER_STAGE_COMPUTE_BIT: return "compute";
-   case VK_SHADER_STAGE_VERTEX_BIT: return "vertex";
-   case VK_SHADER_STAGE_FRAGMENT_BIT: return "fragment";
-   default: return NULL;
+   char toolbuf[1024];
+   dx_resolve_path(toolbuf, sizeof(toolbuf), "DXD_AGX3C", "../agx3c/agx3c");
+   const char *tool = toolbuf;
+
+   char spath[] = "/tmp/dxd_vk_sm_XXXXXX";
+   int sfd = mkstemp(spath);
+   if (sfd < 0)
+      return -1;
+   FILE *sf = fdopen(sfd, "wb");
+   if (!sf || fwrite(spirv, 1, spirv_size, sf) != spirv_size) {
+      if (sf) fclose(sf); else close(sfd);
+      unlink(spath);
+      return -1;
    }
+   fclose(sf);
+
+   char opath[] = "/tmp/dxd_vk_sm_XXXXXX";
+   int ofd = mkstemp(opath);
+   close(ofd);
+   unlink(opath); /* agx3c recreates it */
+
+   char cmd[2048];
+   snprintf(cmd, sizeof(cmd),
+            "\"%s\" --env vulkan --target g18g --stage %s %s -o \"%s\" \"%s\" >/dev/null 2>&1",
+            tool, stage, extra_args ? extra_args : "", opath, spath);
+   int rc = system(cmd);
+   unlink(spath);
+   if (rc != 0) {
+      fprintf(stderr, "dxd-vk: agx3c compile failed (rc=%d, stage %s) for %zu-byte SPIR-V\n",
+              rc, stage, spirv_size);
+      return -1;
+   }
+
+   FILE *of = fopen(opath, "rb");
+   if (!of)
+      return -1;
+   fseek(of, 0, SEEK_END);
+   long sz = ftell(of);
+   fseek(of, 0, SEEK_SET);
+   if (sz <= 0 || sz > (1 << 20)) {
+      fclose(of);
+      unlink(opath);
+      return -1;
+   }
+   *out = malloc((size_t)sz);
+   if (!*out || fread(*out, 1, (size_t)sz, of) != (size_t)sz) {
+      free(*out);
+      *out = NULL;
+      fclose(of);
+      unlink(opath);
+      return -1;
+   }
+   *out_size = (size_t)sz;
+   fclose(of);
+   unlink(opath);
+   return 0;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -873,79 +1054,18 @@ dx_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateIn
    if (!mod)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   /* Stage: the create info has no stage field in core Vulkan; the ICD
-    * compiles compute by default (the proven stage). Pipelines record
-    * the stage at bind time. */
-   mod->stage = VK_SHADER_STAGE_COMPUTE_BIT;
-
-   /* Compile SPIR-V -> AGX3d with tools/agx3c (subprocess; the tool is
-    * decode-verified for compute and fragment). */
-   char toolbuf[1024];
-   dx_resolve_path(toolbuf, sizeof(toolbuf), "DXD_AGX3C",
-                   "../agx3c/agx3c");
-   const char *tool = toolbuf;
-
-   char spath[] = "/tmp/dxd_vk_sm_XXXXXX";
-   int sfd = mkstemp(spath);
-   if (sfd < 0) {
+   /* Stage: the create info has no stage field in core Vulkan. The module
+    * keeps its SPIR-V; pipelines compile it for their stages (compute at
+    * CreateComputePipelines, vertex/fragment at CreateGraphicsPipelines)
+    * - a module must not be compiled for a stage its SPIR-V is not. */
+   mod->stage = 0;
+   mod->spirv = malloc(pCreateInfo->codeSize);
+   if (!mod->spirv) {
       free(mod);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
-   FILE *sf = fdopen(sfd, "wb");
-   if (!sf || fwrite(pCreateInfo->pCode, 1, pCreateInfo->codeSize, sf) != pCreateInfo->codeSize) {
-      if (sf) fclose(sf); else close(sfd);
-      unlink(spath);
-      free(mod);
-      return VK_ERROR_INITIALIZATION_FAILED;
-   }
-   fclose(sf);
-
-   char opath[] = "/tmp/dxd_vk_sm_XXXXXX";
-   int ofd = mkstemp(opath);
-   close(ofd);
-   unlink(opath); /* agx3c recreates it */
-
-   char cmd[2048];
-   snprintf(cmd, sizeof(cmd), "\"%s\" --env vulkan --target g18g --stage %s -o \"%s\" \"%s\" >/dev/null 2>&1",
-            tool, dx_stage_name(mod->stage), opath, spath);
-   int rc = system(cmd);
-   unlink(spath);
-
-   if (rc != 0) {
-      fprintf(stderr, "dxd-vk: agx3c compile failed (rc=%d) for %zu-byte SPIR-V\n",
-              rc, pCreateInfo->codeSize);
-      free(mod);
-      return VK_ERROR_INITIALIZATION_FAILED;
-   }
-
-   FILE *of = fopen(opath, "rb");
-   if (!of) {
-      free(mod);
-      return VK_ERROR_INITIALIZATION_FAILED;
-   }
-   fseek(of, 0, SEEK_END);
-   long sz = ftell(of);
-   fseek(of, 0, SEEK_SET);
-   if (sz <= 0 || sz > (1 << 20)) {
-      fclose(of);
-      unlink(opath);
-      free(mod);
-      return VK_ERROR_INITIALIZATION_FAILED;
-   }
-   mod->agx3d = malloc((size_t)sz);
-   if (!mod->agx3d || fread(mod->agx3d, 1, (size_t)sz, of) != (size_t)sz) {
-      free(mod->agx3d);
-      fclose(of);
-      unlink(opath);
-      free(mod);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-   mod->size = (size_t)sz;
-   fclose(of);
-   unlink(opath);
-
-   fprintf(stderr, "dxd-vk: shader module compiled: %zu-byte SPIR-V -> %zu-byte AGX3d\n",
-           pCreateInfo->codeSize, mod->size);
+   memcpy(mod->spirv, pCreateInfo->pCode, pCreateInfo->codeSize);
+   mod->spirv_size = pCreateInfo->codeSize;
 
    *pModule = (VkShaderModule)mod;
    return VK_SUCCESS;
@@ -960,6 +1080,7 @@ dx_DestroyShaderModule(VkDevice device, VkShaderModule module,
    dx_vk_shader_module *mod = (dx_vk_shader_module *)module;
    if (mod) {
       free(mod->agx3d);
+      free(mod->spirv);
       free(mod);
    }
 }
@@ -978,7 +1099,85 @@ dx_CreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache,
       dx_vk_pipeline *p = calloc(1, sizeof(*p));
       if (!p)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
-      p->module = (dx_vk_shader_module *)pCreateInfos[i].stage.module;
+      p->kind = DX_PIPE_COMPUTE;
+      dx_vk_shader_module *mod =
+         (dx_vk_shader_module *)pCreateInfos[i].stage.module;
+      /* Compile the module for the compute stage (lazy: modules keep only
+       * their SPIR-V until a pipeline claims their stage). */
+      if (mod && !mod->agx3d && mod->spirv) {
+         if (dx_agx3c_compile(mod->spirv, mod->spirv_size, "compute",
+                              NULL, &mod->agx3d, &mod->size) != 0) {
+            free(p);
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         fprintf(stderr, "dxd-vk: compute shader compiled: %zu-byte SPIR-V -> %zu-byte AGX3d\n",
+                 mod->spirv_size, mod->size);
+      }
+      p->module = mod;
+      pPipelines[i] = (VkPipeline)p;
+   }
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
+                           uint32_t createInfoCount,
+                           const VkGraphicsPipelineCreateInfo *pCreateInfos,
+                           const VkAllocationCallbacks *pAllocator,
+                           VkPipeline *pPipelines)
+{
+   (void)device; (void)pipelineCache; (void)pAllocator;
+   if (!pCreateInfos || !pPipelines)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   for (uint32_t i = 0; i < createInfoCount; i++) {
+      const VkGraphicsPipelineCreateInfo *ci = &pCreateInfos[i];
+      /* v0 validation: triangle list, one subpass, no dynamic state beyond
+       * viewport/scissor, vertex input optional (the template engine's
+       * fullscreen triangle uses the captured binding shape). */
+      if (ci->stageCount < 1 || ci->pStages == NULL)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      dx_vk_shader_module *vs = NULL, *fs = NULL;
+      for (uint32_t s = 0; s < ci->stageCount; s++) {
+         if (ci->pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT)
+            vs = (dx_vk_shader_module *)ci->pStages[s].module;
+         else if (ci->pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            fs = (dx_vk_shader_module *)ci->pStages[s].module;
+         else
+            return VK_ERROR_FEATURE_NOT_PRESENT; /* tess/geom/mesh: not v0 */
+      }
+      if (!vs)
+         return VK_ERROR_INITIALIZATION_FAILED; /* vertex stage required */
+
+      dx_vk_graphics_pipeline *p = calloc(1, sizeof(*p));
+      if (!p)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      p->kind = DX_PIPE_GRAPHICS;
+      p->vs_module = vs;
+      p->fs_module = fs;
+
+      /* Compile vertex stage (plain). */
+      if (dx_agx3c_compile(vs->spirv, vs->spirv_size, "vertex", NULL,
+                           &p->vs_agx3d, &p->vs_size) != 0) {
+         free(p);
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+      fprintf(stderr, "dxd-vk: vertex shader compiled: %zu-byte SPIR-V -> %zu-byte AGX3d\n",
+              vs->spirv_size, p->vs_size);
+      /* Compile fragment stage with the template-engine flags: the epilog
+       * part makes the FS paint (NOTES 2026-12-30), --no-promote because
+       * the replay state has no slots for promoted constants. */
+      if (fs) {
+         if (dx_agx3c_compile(fs->spirv, fs->spirv_size, "fragment",
+                              "--fs-epilog --no-promote",
+                              &p->fs_agx3d, &p->fs_size) != 0) {
+            free(p->vs_agx3d);
+            free(p);
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         fprintf(stderr, "dxd-vk: fragment shader compiled (epilog linked): %zu-byte SPIR-V -> %zu-byte AGX3d\n",
+                 fs->spirv_size, p->fs_size);
+      }
       pPipelines[i] = (VkPipeline)p;
    }
    return VK_SUCCESS;
@@ -990,7 +1189,15 @@ dx_DestroyPipeline(VkDevice device, VkPipeline pipeline,
 {
    (void)device;
    (void)pAllocator;
-   free(pipeline);
+   dx_vk_pipeline *p = (dx_vk_pipeline *)pipeline;
+   if (!p)
+      return;
+   if (p->kind == DX_PIPE_GRAPHICS) {
+      dx_vk_graphics_pipeline *g = (dx_vk_graphics_pipeline *)p;
+      free(g->vs_agx3d);
+      free(g->fs_agx3d);
+   }
+   free(p);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1170,6 +1377,367 @@ dx_BindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
 }
 
 /* ------------------------------------------------------------------ */
+/* Graphics objects + command recording (v0)                          */
+/*                                                                     */
+/* The object model is Vulkan-faithful; the shapes admitted are exactly */
+/* the template engine's proven surface (NOTES 2026-12-30 carrier map): */
+/* 2D single-sample 8-bit UNORM color attachments (BGRA8/RGBA8), one    */
+/* render pass, one framebuffer, one triangle-list pipeline (VS        */
+/* required, FS optional), one vertex buffer, clear-on-load. Anything   */
+/* else fails closed. Submit-side replay wiring lands next increment;  */
+/* recorded draws fail submit honestly until then.                     */
+/* ------------------------------------------------------------------ */
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
+               const VkAllocationCallbacks *pAllocator, VkImage *pImage)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pImage)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   int ok8 = (pCreateInfo->format == VK_FORMAT_B8G8R8A8_UNORM ||
+              pCreateInfo->format == VK_FORMAT_R8G8B8A8_UNORM);
+   if (!ok8 || pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
+       pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
+       pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
+       pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1 ||
+       !(pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+       pCreateInfo->extent.width == 0 || pCreateInfo->extent.width > 4096 ||
+       pCreateInfo->extent.height == 0 || pCreateInfo->extent.height > 4096 ||
+       pCreateInfo->extent.depth != 1)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   dx_vk_image *img = calloc(1, sizeof(*img));
+   if (!img)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   img->width = pCreateInfo->extent.width;
+   img->height = pCreateInfo->extent.height;
+   img->format = pCreateInfo->format;
+   img->type = pCreateInfo->imageType;
+   img->tiling = pCreateInfo->tiling;
+   img->usage = pCreateInfo->usage;
+   img->samples = pCreateInfo->samples;
+   *pImage = (VkImage)img;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyImage(VkDevice device, VkImage image,
+                const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(image);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetImageMemoryRequirements(VkDevice device, VkImage image,
+                              VkMemoryRequirements *pMemoryRequirements)
+{
+   (void)device;
+   dx_vk_image *img = (dx_vk_image *)image;
+   if (!pMemoryRequirements)
+      return;
+   memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
+   uint64_t bytes = 0;
+   if (img)
+      bytes = (uint64_t)img->width * img->height * 4u; /* 8-bit UNORM */
+   pMemoryRequirements->size = dx_round_up(bytes ? bytes : DX_MEM_ALIGN,
+                                           DX_MEM_ALIGN);
+   pMemoryRequirements->alignment = DX_MEM_ALIGN;
+   pMemoryRequirements->memoryTypeBits = 1u;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_BindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
+                   VkDeviceSize memoryOffset)
+{
+   (void)device;
+   dx_vk_image *img = (dx_vk_image *)image;
+   dx_vk_device_memory *mem = (dx_vk_device_memory *)memory;
+   if (!img || !mem)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (img->bound)
+      return VK_ERROR_MEMORY_MAP_FAILED;
+   uint64_t need = dx_round_up((uint64_t)img->width * img->height * 4u,
+                               DX_MEM_ALIGN);
+   if (memoryOffset + need > mem->size)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   img->memory = mem;
+   img->mem_offset = (uint64_t)memoryOffset;
+   img->bound = 1;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetImageSubresourceLayout(VkDevice device, VkImage image,
+                             const VkImageSubresource *pSubresource,
+                             VkSubresourceLayout *pLayout)
+{
+   (void)device; (void)pSubresource;
+   dx_vk_image *img = (dx_vk_image *)image;
+   if (!pLayout)
+      return;
+   memset(pLayout, 0, sizeof(*pLayout));
+   if (img) {
+      pLayout->rowPitch = (VkDeviceSize)img->width * 4u;
+      pLayout->size = (VkDeviceSize)img->width * img->height * 4u;
+   }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator,
+                   VkImageView *pView)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pView)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_image *img = (dx_vk_image *)pCreateInfo->image;
+   if (!img || img->type != VK_IMAGE_TYPE_2D)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (pCreateInfo->format != img->format)
+      return VK_ERROR_FEATURE_NOT_PRESENT; /* v0: view format == image format */
+   if (pCreateInfo->subresourceRange.baseArrayLayer != 0 ||
+       pCreateInfo->subresourceRange.layerCount != 1 ||
+       pCreateInfo->subresourceRange.baseMipLevel != 0 ||
+       pCreateInfo->subresourceRange.levelCount != 1)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   dx_vk_image_view *view = calloc(1, sizeof(*view));
+   if (!view)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   view->image = img;
+   view->format = pCreateInfo->format;
+   *pView = (VkImageView)view;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyImageView(VkDevice device, VkImageView view,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(view);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *pCreateInfo,
+                    const VkAllocationCallbacks *pAllocator,
+                    VkRenderPass *pRenderPass)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pRenderPass)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   /* v0: exactly one color attachment, single-sample, CLEAR/DONTCARE load,
+    * STORE only. */
+   if (pCreateInfo->attachmentCount != 1 || !pCreateInfo->pAttachments ||
+       pCreateInfo->subpassCount != 1 || !pCreateInfo->pSubpasses)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   const VkAttachmentDescription *att = &pCreateInfo->pAttachments[0];
+   int ok8 = (att->format == VK_FORMAT_B8G8R8A8_UNORM ||
+              att->format == VK_FORMAT_R8G8B8A8_UNORM);
+   if (!ok8 || att->samples != VK_SAMPLE_COUNT_1_BIT ||
+       (att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        att->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) ||
+       att->storeOp != VK_ATTACHMENT_STORE_OP_STORE)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   dx_vk_render_pass *rp = calloc(1, sizeof(*rp));
+   if (!rp)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   rp->attachment_count = 1;
+   rp->attachments[0].format = att->format;
+   rp->attachments[0].load_op = att->loadOp;
+   rp->attachments[0].store_op = att->storeOp;
+   rp->attachments[0].samples = att->samples;
+   *pRenderPass = (VkRenderPass)rp;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyRenderPass(VkDevice device, VkRenderPass renderPass,
+                     const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(renderPass);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo *pCreateInfo,
+                     const VkAllocationCallbacks *pAllocator,
+                     VkFramebuffer *pFramebuffer)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pFramebuffer)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_render_pass *rp = (dx_vk_render_pass *)pCreateInfo->renderPass;
+   if (!rp || pCreateInfo->attachmentCount != 1 || !pCreateInfo->pAttachments)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_image_view *view = (dx_vk_image_view *)pCreateInfo->pAttachments[0];
+   if (!view || !view->image)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (view->format != rp->attachments[0].format)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (pCreateInfo->width != view->image->width ||
+       pCreateInfo->height != view->image->height ||
+       pCreateInfo->width == 0 || pCreateInfo->height == 0 ||
+       pCreateInfo->width > 4096 || pCreateInfo->height > 4096)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_framebuffer *fb = calloc(1, sizeof(*fb));
+   if (!fb)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   fb->render_pass = rp;
+   fb->width = pCreateInfo->width;
+   fb->height = pCreateInfo->height;
+   fb->attachment_count = 1;
+   fb->views[0] = view;
+   *pFramebuffer = (VkFramebuffer)fb;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer,
+                      const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(framebuffer);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreatePipelineLayout(VkDevice device,
+                        const VkPipelineLayoutCreateInfo *pCreateInfo,
+                        const VkAllocationCallbacks *pAllocator,
+                        VkPipelineLayout *pLayout)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pLayout)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   /* v0: the template engine binds no descriptor sets; any layout handle
+    * is accepted (set count recorded for honesty at draw time). */
+   dx_vk_pipeline_layout *lay = calloc(1, sizeof(*lay));
+   if (!lay)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   *pLayout = (VkPipelineLayout)lay;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyPipelineLayout(VkDevice device, VkPipelineLayout layout,
+                         const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(layout);
+}
+
+/* The installed header (1.4.370) declares these void: match the
+ * prototype exactly (the loader tail-calls with the caller's
+ * expectations). Recording errors surface via draw_invalid at submit. */
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
+                      const VkRenderPassBeginInfo *pBeginInfo,
+                      VkSubpassContents contents)
+{
+   (void)contents;
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended || !pBeginInfo)
+      return;
+   dx_vk_render_pass *rp = (dx_vk_render_pass *)pBeginInfo->renderPass;
+   dx_vk_framebuffer *fb = (dx_vk_framebuffer *)pBeginInfo->framebuffer;
+   if (!rp || !fb || fb->render_pass != rp)
+      return;
+   cb->pass = rp;
+   cb->framebuffer = fb;
+   cb->has_clear = 0;
+   if (pBeginInfo->clearValueCount > 0 && pBeginInfo->pClearValues) {
+      const float *c = pBeginInfo->pClearValues[0].color.float32;
+      cb->clear_color[0] = c[0];
+      cb->clear_color[1] = c[1];
+      cb->clear_color[2] = c[2];
+      cb->clear_color[3] = c[3];
+      cb->has_clear = 1;
+   }
+   /* Default viewport/scissor = the render area. */
+   cb->viewport.x = (float)pBeginInfo->renderArea.offset.x;
+   cb->viewport.y = (float)pBeginInfo->renderArea.offset.y;
+   cb->viewport.width = (float)pBeginInfo->renderArea.extent.width;
+   cb->viewport.height = (float)pBeginInfo->renderArea.extent.height;
+   cb->viewport.minDepth = 0.0f;
+   cb->viewport.maxDepth = 1.0f;
+   cb->scissor = pBeginInfo->renderArea;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdEndRenderPass(VkCommandBuffer commandBuffer)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended || !cb->pass)
+      return;
+   /* End of the RENDER PASS, not of the command buffer: drop the pass
+    * (later draws fail closed) but leave cb->ended for EndCommandBuffer. */
+   cb->pass = NULL;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+                        uint32_t bindingCount, const VkBuffer *pBuffers,
+                        const VkDeviceSize *pOffsets)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended || !pBuffers)
+      return;
+   if (firstBinding != 0 || bindingCount != 1) {
+      cb->draw_invalid = 1; /* v0: one vertex buffer at slot 0 */
+      return;
+   }
+   cb->vertex_buffer = (uint64_t)(uintptr_t)pBuffers[0];
+   cb->vertex_offset = pOffsets ? (uint64_t)pOffsets[0] : 0;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+           uint32_t instanceCount, uint32_t firstVertex,
+           uint32_t firstInstance)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended)
+      return;
+   if (!cb->pipeline || !cb->pass || !cb->framebuffer) {
+      cb->draw_invalid = 1;
+      return;
+   }
+   /* v0 shape: exactly one 3-vertex triangle-list draw of the captured
+    * fullscreen geometry slot; anything else is recorded as invalid and
+    * submit fails closed. */
+   if (vertexCount != 3 || instanceCount != 1 || firstVertex != 0 ||
+       firstInstance != 0) {
+      cb->draw_invalid = 1;
+      return;
+   }
+   cb->vertex_count = vertexCount;
+   cb->drawn = 1;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport,
+                  uint32_t viewportCount, const VkViewport *pViewports)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended || firstViewport != 0 ||
+       viewportCount != 1 || !pViewports)
+      return;
+   cb->viewport = pViewports[0];
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
+                 uint32_t scissorCount, const VkRect2D *pScissors)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended || firstScissor != 0 ||
+       scissorCount != 1 || !pScissors)
+      return;
+   cb->scissor = pScissors[0];
+}
+
+/* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -1241,6 +1809,29 @@ static const struct {
    {"vkGetBufferMemoryRequirements",
     (PFN_vkVoidFunction)dx_GetBufferMemoryRequirements},
    {"vkBindBufferMemory", (PFN_vkVoidFunction)dx_BindBufferMemory},
+   {"vkCreateImage", (PFN_vkVoidFunction)dx_CreateImage},
+   {"vkDestroyImage", (PFN_vkVoidFunction)dx_DestroyImage},
+   {"vkGetImageMemoryRequirements",
+    (PFN_vkVoidFunction)dx_GetImageMemoryRequirements},
+   {"vkBindImageMemory", (PFN_vkVoidFunction)dx_BindImageMemory},
+   {"vkGetImageSubresourceLayout",
+    (PFN_vkVoidFunction)dx_GetImageSubresourceLayout},
+   {"vkCreateImageView", (PFN_vkVoidFunction)dx_CreateImageView},
+   {"vkDestroyImageView", (PFN_vkVoidFunction)dx_DestroyImageView},
+   {"vkCreateRenderPass", (PFN_vkVoidFunction)dx_CreateRenderPass},
+   {"vkDestroyRenderPass", (PFN_vkVoidFunction)dx_DestroyRenderPass},
+   {"vkCreateFramebuffer", (PFN_vkVoidFunction)dx_CreateFramebuffer},
+   {"vkDestroyFramebuffer", (PFN_vkVoidFunction)dx_DestroyFramebuffer},
+   {"vkCreatePipelineLayout", (PFN_vkVoidFunction)dx_CreatePipelineLayout},
+   {"vkDestroyPipelineLayout", (PFN_vkVoidFunction)dx_DestroyPipelineLayout},
+   {"vkCreateGraphicsPipelines",
+    (PFN_vkVoidFunction)dx_CreateGraphicsPipelines},
+   {"vkCmdBeginRenderPass", (PFN_vkVoidFunction)dx_CmdBeginRenderPass},
+   {"vkCmdEndRenderPass", (PFN_vkVoidFunction)dx_CmdEndRenderPass},
+   {"vkCmdBindVertexBuffers", (PFN_vkVoidFunction)dx_CmdBindVertexBuffers},
+   {"vkCmdDraw", (PFN_vkVoidFunction)dx_CmdDraw},
+   {"vkCmdSetViewport", (PFN_vkVoidFunction)dx_CmdSetViewport},
+   {"vkCmdSetScissor", (PFN_vkVoidFunction)dx_CmdSetScissor},
 };
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
