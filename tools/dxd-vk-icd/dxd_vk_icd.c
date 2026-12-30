@@ -80,7 +80,13 @@ static void dx_dbg(const char *fmt, ...) {
     * Prism). Off by default so production runs stay silent. */
    static int enabled = -1;
    if (enabled < 0)
-      enabled = getenv("DXD_VK_DEBUG") ? 1 : 0;
+      /* access() == 0 means the file EXISTS (false in C terms —
+       * the first version of this gate had it inverted and silently
+       * disabled every trace). */
+      enabled = (getenv("DXD_VK_DEBUG") ||
+                 access("/tmp/dxd-vk-debug-enable", F_OK) == 0)
+                   ? 1
+                   : 0;
    if (!enabled)
       return;
    FILE *f = fopen("/tmp/dxd-icd-debug.log", "a");
@@ -711,6 +717,9 @@ dx_CreateDevice(VkPhysicalDevice physicalDevice,
 {
    (void)pAllocator;
    dx_vk_physical_device *phys = (dx_vk_physical_device *)physicalDevice;
+   dx_dbg("CreateDevice ENTER extCount=%u queueCount=%u",
+          pCreateInfo ? pCreateInfo->enabledExtensionCount : 0,
+          pCreateInfo ? pCreateInfo->queueCreateInfoCount : 0);
    if (!phys || !pCreateInfo || !pDevice)
       return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -818,6 +827,7 @@ dx_CreateDevice(VkPhysicalDevice physicalDevice,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    dev->physical = phys;
    *pDevice = (VkDevice)dev;
+   dx_dbg("CreateDevice SUCCESS");
    return VK_SUCCESS;
 }
 
@@ -3009,6 +3019,7 @@ dx_GetInstanceProcAddr(VkInstance instance, const char *pName)
       if (kDxEntries[i].fn && !strcmp(kDxEntries[i].name, pName))
          return kDxEntries[i].fn;
    }
+   dx_dbg("gpa MISSING: %s", pName);
    return NULL;
 }
 
