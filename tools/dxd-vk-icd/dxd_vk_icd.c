@@ -2724,7 +2724,10 @@ dx_GetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice physicalDevice,
 
 typedef struct dx_vk_surface {
    int is_metal;      /* VK_EXT_metal_surface */
-   void *metal_layer; /* CAMetalLayer* stored opaquely (not dereferenced) */
+   void *metal_layer; /* CAMetalLayer* */
+   void *device;      /* id<MTLDevice> we configured the layer with */
+   unsigned pixfmt;   /* MTLPixelFormat last set on the layer */
+   uint32_t cfgW, cfgH; /* drawableSize last set */
 } dx_vk_surface;
 
 typedef struct dx_vk_swapchain {
@@ -2796,12 +2799,78 @@ static void dx_clear_image(dx_vk_image *img, const VkClearColorValue *c)
    dx_dbg("clear_image: %ux%u fmt=%d bgra=%d", w, h, (int)f, bgra);
 }
 
+static id dx_metal_device(void) {
+   static id cached;
+   if (cached)
+      return cached;
+   void *h = dlopen("/System/Library/Frameworks/Metal.framework/Metal",
+                    RTLD_LAZY | RTLD_GLOBAL);
+   void *p = h ? dlsym(h, "MTLCreateSystemDefaultDevice")
+               : dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+   if (!p)
+      return NULL;
+   id (*fn)(void) = (id (*)(void))p;
+   cached = fn();
+   return cached;
+}
+
+/* VK_FORMAT_* -> MTLPixelFormat (MTLPixelFormat.h: RGBA8Unorm=70,
+ * RGBA8Unorm_sRGB=71, BGRA8Unorm=80, BGRA8Unorm_sRGB=81). */
+static unsigned dx_mtl_pixfmt(VkFormat f) {
+   switch (f) {
+   case VK_FORMAT_R8G8B8A8_UNORM: return 70;
+   case VK_FORMAT_R8G8B8A8_SRGB:  return 71;
+   case VK_FORMAT_B8G8R8A8_UNORM: return 80;
+   case VK_FORMAT_B8G8R8A8_SRGB:  return 81;
+   default: return 0;
+   }
+}
+
+typedef struct dx_ns_size { double width, height; } dx_ns_size;
+
+/* Configure the CAMetalLayer the app handed us. Nobody else does:
+ * SDL/RenderPearl create the layer but leave device/pixelFormat/
+ * drawableSize unset, so nextDrawable returns nil forever (run 25:
+ * 4068 consecutive "no drawable" presents). We own presentation, so
+ * we own the layer setup. */
+static void dx_metal_configure(dx_vk_surface *surf, VkFormat fmt,
+                               uint32_t w, uint32_t h) {
+   id layer = (id)surf->metal_layer;
+   void (*setDevice)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+   void (*setPixelFormat)(id, SEL, unsigned) =
+      (void (*)(id, SEL, unsigned))objc_msgSend;
+   void (*setDrawableSize)(id, SEL, dx_ns_size) =
+      (void (*)(id, SEL, dx_ns_size))objc_msgSend;
+   if (!surf->device) {
+      surf->device = dx_metal_device();
+      if (surf->device) {
+         setDevice(layer, sel_registerName("setDevice:"), surf->device);
+         dx_dbg("metal: layer device set (%p)", surf->device);
+      }
+   }
+   unsigned want = dx_mtl_pixfmt(fmt);
+   if (want && want != surf->pixfmt) {
+      setPixelFormat(layer, sel_registerName("setPixelFormat:"), want);
+      surf->pixfmt = want;
+      dx_dbg("metal: pixelFormat=%u", want);
+   }
+   if (w && h && (w != surf->cfgW || h != surf->cfgH)) {
+      dx_ns_size sz = {(double)w, (double)h};
+      setDrawableSize(layer, sel_registerName("setDrawableSize:"), sz);
+      surf->cfgW = w;
+      surf->cfgH = h;
+      dx_dbg("metal: drawableSize=%ux%u", w, h);
+   }
+}
+
 /* Copy host pixels into the layer's next drawable and present. All
  * Metal calls go through the Objective-C runtime (the layer pointer
  * was stored opaquely at vkCreateMetalSurfaceEXT). */
-static void dx_metal_present(void *layer, const void *pixels,
-                             uint32_t w, uint32_t h)
+static void dx_metal_present(dx_vk_surface *surf, const void *pixels,
+                             uint32_t w, uint32_t h, VkFormat fmt)
 {
+   dx_metal_configure(surf, fmt, w, h);
+   void *layer = surf->metal_layer;
    SEL sNext = sel_registerName("nextDrawable");
    SEL sTex = sel_registerName("texture");
    SEL sReplace =
@@ -2824,6 +2893,9 @@ static void dx_metal_present(void *layer, const void *pixels,
       return;
    }
    id tex = msg_obj(drawable, sTex);
+   if (!tex || !pixels || !w || !h)
+      dx_dbg("metal_present: skip copy tex=%p pixels=%p %ux%u", (void *)tex,
+             pixels, w, h);
    if (tex && pixels && w && h) {
       unsigned long tw = msg_ulong(tex, sWidth);
       unsigned long th = msg_ulong(tex, sHeight);
@@ -3005,15 +3077,56 @@ dx_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCreateIn
       img->usage = pCreateInfo->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       img->samples = VK_SAMPLE_COUNT_1_BIT;
       img->swapchain_owned = 1;
+      /* Spec: swapchain image memory is IMPLEMENTATION-managed — the
+       * game never binds it (run 27: pixels=0x0 at present). Give
+       * every image host backing here so clears land somewhere and
+       * the present path has bytes to copy into the drawable. */
+      {
+         size_t bytes = dx_round_up((size_t)w * h * 4u, DX_MEM_ALIGN);
+         void *base = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON, -1, 0);
+         if (base == MAP_FAILED) {
+            for (uint32_t j = 0; j <= i; j++)
+               free(sc->images[j]);
+            free(sc->images);
+            free(sc);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+         dx_vk_device_memory *mem = calloc(1, sizeof(*mem));
+         if (!mem) {
+            munmap(base, bytes);
+            for (uint32_t j = 0; j <= i; j++)
+               free(sc->images[j]);
+            free(sc->images);
+            free(sc);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+         mem->base = base;
+         mem->size = bytes;
+         mem->memory_type = 0;
+         img->memory = mem;
+         img->mem_offset = 0;
+         img->bound = 1;
+      }
       sc->images[i] = (VkImage)img;
    }
+   dx_dbg("swapchain: images=%p count=%u (first img %p %ux%u)",
+          (void *)sc->images, count, (void *)sc->images[0], w, h);
    /* oldSwapchain: retire it (test-engine semantics; the game recreates
     * on window resize). */
    if (pCreateInfo->oldSwapchain) {
       dx_vk_swapchain *old = (dx_vk_swapchain *)pCreateInfo->oldSwapchain;
       if (old->images) {
-         for (uint32_t i = 0; i < old->image_count; i++)
-            free(old->images[i]);
+         for (uint32_t i = 0; i < old->image_count; i++) {
+            dx_vk_image *oimg = (dx_vk_image *)old->images[i];
+            if (oimg && oimg->memory) {
+               if (oimg->memory->base && oimg->memory->base != MAP_FAILED)
+                  munmap(oimg->memory->base, oimg->memory->size);
+               free(oimg->memory);
+               oimg->memory = NULL;
+            }
+            free(oimg);
+         }
          free(old->images);
       }
       free(old);
@@ -3031,8 +3144,16 @@ dx_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
    if (!sc)
       return;
    if (sc->images) {
-      for (uint32_t i = 0; i < sc->image_count; i++)
-         free(sc->images[i]);
+      for (uint32_t i = 0; i < sc->image_count; i++) {
+         dx_vk_image *img = (dx_vk_image *)sc->images[i];
+         if (img && img->memory) {
+            if (img->memory->base && img->memory->base != MAP_FAILED)
+               munmap(img->memory->base, img->memory->size);
+            free(img->memory);
+            img->memory = NULL;
+         }
+         free(img);
+      }
       free(sc->images);
    }
    free(sc);
@@ -3104,8 +3225,8 @@ dx_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
             const void *pixels = NULL;
             if (img->bound && img->memory && img->memory->base)
                pixels = img->memory->base + img->mem_offset;
-            dx_metal_present(surf->metal_layer, pixels, img->width,
-                             img->height);
+            dx_metal_present(surf, pixels, img->width, img->height,
+                             (VkFormat)img->format);
          }
       }
    }
