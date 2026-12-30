@@ -6571,3 +6571,38 @@ OverrideJavaArgs=false (backup /tmp/instance.cfg.bak-dxd). Re-apply
 the JvmArgs + VK_ICD_FILENAMES + backend=vulkan + mod-disable for
 each dxdirect game test; the natives-jar backup
 (/tmp/lwjgl-vulkan-natives-backup.jar) is moot (Prism restores jars).
+
+## Loader dispatch gates (2026-12-30, Khronos loader 1.4.370 source-read)
+
+Three gates in the real Khronos loader explain every "ICD function not
+reached" symptom seen while wiring the game's init chain; all are
+loader-side, none are ICD bugs:
+
+1. **Features2 gated on app apiVersion.** `terminator_GetPhysicalDeviceFeatures2`
+   only calls the ICD's `GetPhysicalDeviceFeatures2` when
+   `app_api_version >= 1.1` (VkApplicationInfo.apiVersion at
+   vkCreateInstance); otherwise it EMULATES via the 1.0
+   `GetPhysicalDeviceFeatures` and logs "Emulating call ... using
+   vkGetPhysicalDeviceFeatures". An instance created without
+   VkApplicationInfo therefore never reaches the ICD's pNext feature
+   walk. Games always set apiVersion; selftests must too.
+2. **Known-extension entry points gated on enabled extensions.** The
+   loader only populates dispatch slots for extensions the app
+   ENABLES: `vkCreateMetalSurfaceEXT` needs VK_EXT_metal_surface at
+   instance creation, swapchain entry points need VK_KHR_swapchain at
+   device creation. Unmet, the loader returns an error stub — or for
+   swapchain ABORTS (wsi.c: "Driver's function pointer was NULL ...
+   Was the VK_KHR_swapchain extension enabled?").
+3. **Physical-device core functions come through the INSTANCE gpa.**
+   `loader_icd_init_entries` fills the ICD dispatch by calling
+   `vk_icdGetInstanceProcAddr(NULL, "vkGetPhysicalDeviceFeatures2")`
+   etc. — `vk_icdGetPhysicalDeviceProcAddr` is only consulted for
+   UNKNOWN physical-device extension functions (interface v>=7 via
+   gia, else dlsym). Serving the full name table from the instance
+   gpa is sufficient and required.
+
+ICD surface/swapchain/semaphore/dynamic-rendering v0 skeleton landed
+with these gates verified by icd_graphics_selftest phase 2 (instance
+exts 6, device exts 6, features2 chain all TRUE, dummy-CAMetalLayer
+surface, 64x64 swapchain create/images/acquire/present/destroy).
+Present remains a no-op until the IOSurface/CAMetalLayer resolve.

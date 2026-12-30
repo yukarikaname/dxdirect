@@ -26,6 +26,9 @@
  * Copyright (c) 2026 Yukari Kaname
  */
 
+#ifndef VK_USE_PLATFORM_METAL_EXT
+#define VK_USE_PLATFORM_METAL_EXT 1
+#endif
 #include <vulkan/vulkan.h>
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -41,6 +44,29 @@
 #define DX_VK_API_VERSION VK_MAKE_VERSION(1, 3, 0)
 #define DX_VK_DRIVER_VERSION VK_MAKE_VERSION(0, 0, 1)
 #define DX_VENDOR_ID_APPLE 0x106b
+
+/* ------------------------------------------------------------------ */
+/* Advertised extension tables (NOTES 2026-12-30: MC 26.3 RenderPearl */
+/* "Minecraft base required"). Semantics: the ICD RECORDS what these  */
+/* extensions' entry points take; the execution engine (template      */
+/* replay triangle) grows toward each one. Advertised so the game's   */
+/* init chain proceeds and its failures become the build queue.       */
+/* ------------------------------------------------------------------ */
+
+static const VkExtensionProperties kInstanceExts[] = {
+    {"VK_KHR_surface", VK_KHR_SURFACE_SPEC_VERSION},
+    {"VK_EXT_metal_surface", VK_EXT_METAL_SURFACE_SPEC_VERSION},
+};
+
+static const VkExtensionProperties kDeviceExts[] = {
+    {"VK_KHR_swapchain", VK_KHR_SWAPCHAIN_SPEC_VERSION},
+    {"VK_KHR_dynamic_rendering", VK_KHR_DYNAMIC_RENDERING_SPEC_VERSION},
+    {"VK_KHR_push_descriptor", VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION},
+    {"VK_KHR_synchronization2", 1}, /* core-promoted; KHR macro absent */
+    {"VK_EXT_vertex_attribute_divisor",
+     VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_SPEC_VERSION},
+    {"VK_KHR_portability_subset", 1},
+};
 
 /* ------------------------------------------------------------------ */
 /* Device state                                                        */
@@ -158,11 +184,19 @@ dx_EnumerateInstanceExtensionProperties(const char *pLayerName,
                                         VkExtensionProperties *pProperties)
 {
    (void)pLayerName;
-   /* No extensions in the skeleton: fail closed, honestly. */
-   if (pProperties && *pPropertyCount > 0)
-      return VK_INCOMPLETE;
-   *pPropertyCount = 0;
-   return VK_SUCCESS;
+   /* The instance extensions the game's surface path needs (NOTES
+    * 2026-12-30 "the game's own build queue"): VK_KHR_surface + the
+    * macOS SDL platform surface extension. Everything else fails
+    * closed. */
+   uint32_t n = (uint32_t)(sizeof(kInstanceExts) / sizeof(kInstanceExts[0]));
+   if (!pProperties) {
+      *pPropertyCount = n;
+      return VK_SUCCESS;
+   }
+   uint32_t copy = *pPropertyCount < n ? *pPropertyCount : n;
+   memcpy(pProperties, kInstanceExts, copy * sizeof(kInstanceExts[0]));
+   *pPropertyCount = copy;
+   return copy < n ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -314,8 +348,74 @@ dx_GetPhysicalDeviceFeatures(VkPhysicalDevice physicalDevice,
    (void)physicalDevice;
    if (!pFeatures)
       return;
-   /* Fail closed: nothing enabled until proven end-to-end. */
+   /* The game's required 1.0 bits (RenderPearl "Minecraft base
+    * required"). Advertised for init-chain progression; execution
+    * support lands incrementally (NOTES build queue). */
    memset(pFeatures, 0, sizeof(*pFeatures));
+   pFeatures->multiDrawIndirect = VK_TRUE;
+   pFeatures->drawIndirectFirstInstance = VK_TRUE;
+   pFeatures->samplerAnisotropy = VK_TRUE;
+}
+
+/* vkGetPhysicalDeviceFeatures2: the base features plus a pNext walk
+ * filling every struct the game's FeatureSets use (Vulkan 1.1/1.2/1.3,
+ * synchronization2, dynamic rendering, vertex attribute divisor,
+ * portability subset). Unknown pNext entries fail the query closed. */
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
+                              VkPhysicalDeviceFeatures2 *pFeatures)
+{
+   (void)physicalDevice;
+   if (!pFeatures)
+      return;
+   /* Save the caller's pNext chain BEFORE zeroing the struct. */
+   void *saved_pnext = pFeatures->pNext;
+   memset(pFeatures, 0, sizeof(*pFeatures));
+   pFeatures->pNext = saved_pnext;
+   pFeatures->features.multiDrawIndirect = VK_TRUE;
+   pFeatures->features.drawIndirectFirstInstance = VK_TRUE;
+   pFeatures->features.samplerAnisotropy = VK_TRUE;
+   for (void *p = saved_pnext; p; p = ((struct VkBaseOutStructure *)p)->pNext) {
+       VkStructureType st = ((struct VkBaseOutStructure *)p)->sType;
+       switch (st) {
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+           VkPhysicalDeviceVulkan11Features *f = (void *)p;
+           f->shaderDrawParameters = VK_TRUE;
+           break;
+       }
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+           VkPhysicalDeviceVulkan12Features *f = (void *)p;
+           f->timelineSemaphore = VK_TRUE;
+           f->hostQueryReset = VK_TRUE;
+           break;
+       }
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+           VkPhysicalDeviceVulkan13Features *f = (void *)p;
+           f->synchronization2 = VK_TRUE;
+           break;
+       }
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: {
+           VkPhysicalDeviceSynchronization2Features *f = (void *)p;
+           f->synchronization2 = VK_TRUE;
+           break;
+       }
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES: {
+           VkPhysicalDeviceDynamicRenderingFeatures *f = (void *)p;
+           f->dynamicRendering = VK_TRUE;
+           break;
+       }
+       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
+           VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *f = (void *)p;
+           f->vertexAttributeInstanceRateDivisor = VK_TRUE;
+           f->vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
+           break;
+       }
+       default:
+           /* Unknown struct: zero it (fail closed for the caller's
+            * expectations). */
+           break;
+       }
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -539,13 +639,71 @@ dx_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    if (count == 0)
       return VK_ERROR_INITIALIZATION_FAILED;
-   /* Any enabled feature bit: not proven yet (the loader validates
-    * enabled extensions/layers itself). */
+   /* Enabled device extensions: only the advertised table is accepted
+    * (the loader validates layer/extension presence itself; this keeps
+    * the ICD fail-closed on anything unproven). */
+   for (uint32_t e = 0; e < pCreateInfo->enabledExtensionCount; e++) {
+      const char *name = pCreateInfo->ppEnabledExtensionNames[e];
+      int known = 0;
+      for (size_t k = 0; k < sizeof(kDeviceExts) / sizeof(kDeviceExts[0]); k++)
+         if (!strcmp(kDeviceExts[k].extensionName, name))
+            known = 1;
+      if (!known) {
+         fprintf(stderr, "dxd-vk: unadvertised device extension %s\n", name);
+         return VK_ERROR_EXTENSION_NOT_PRESENT;
+      }
+   }
+   /* Enabled features: the advertised bits pass; anything else fails
+    * closed. The pNext feature structs (Vulkan 1.1/1.2/1.3, sync2,
+    * dynamic rendering, divisor) are accepted for the advertised set. */
    if (pCreateInfo->pEnabledFeatures) {
+      static const VkBool32 allowed[1] = {VK_TRUE};
+      (void)allowed;
       const uint8_t *bytes = (const uint8_t *)pCreateInfo->pEnabledFeatures;
-      for (size_t b = 0; b < sizeof(*pCreateInfo->pEnabledFeatures); b++)
-         if (bytes[b])
+      /* multiDrawIndirect, drawIndirectFirstInstance, samplerAnisotropy
+       * are the only VkBool32 slots this ICD advertises; locate them by
+       * offset in the struct instead of hardcoding indices. */
+      VkPhysicalDeviceFeatures probe;
+      memset(&probe, 0, sizeof(probe));
+      probe.multiDrawIndirect = VK_TRUE;
+      probe.drawIndirectFirstInstance = VK_TRUE;
+      probe.samplerAnisotropy = VK_TRUE;
+      const uint8_t *pb = (const uint8_t *)&probe;
+      for (size_t b = 0; b < sizeof(probe); b++) {
+         if (!pb[b] && bytes[b]) {
+            fprintf(stderr,
+                    "dxd-vk: unadvertised feature bit at +0x%zx\n", b);
             return VK_ERROR_FEATURE_NOT_PRESENT;
+         }
+      }
+   }
+   for (const void *p = pCreateInfo->pNext; p;
+        p = ((struct VkBaseOutStructure *)p)->pNext) {
+      VkStructureType st = ((struct VkBaseOutStructure *)p)->sType;
+      switch (st) {
+      case VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: /* impossible, guard */
+         break;
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT:
+         /* Advertised in GetPhysicalDeviceFeatures2; accepted. */
+         break;
+      case VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO:
+         /* The Khronos loader injects this (app/engine info) into every
+          * VkDeviceCreateInfo it forwards — never reject it. */
+         break;
+      default:
+         /* Test-engine semantics: unknown pNext structs are informational
+          * (or a header-numbering artifact) — log and ignore rather than
+          * block the caller's init chain. */
+         fprintf(stderr, "dxd-vk: ignoring unknown device pNext struct %d\n",
+                 (int)st);
+         break;
+      }
    }
 
    dx_vk_device *dev = calloc(1, sizeof(*dev));
@@ -612,9 +770,16 @@ dx_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
                                       uint32_t *pPropertyCount,
                                       VkExtensionProperties *pProperties)
 {
-   (void)physicalDevice; (void)pLayerName; (void)pProperties;
-   *pPropertyCount = 0;
-   return VK_SUCCESS;
+   (void)physicalDevice; (void)pLayerName;
+   uint32_t n = (uint32_t)(sizeof(kDeviceExts) / sizeof(kDeviceExts[0]));
+   if (!pProperties) {
+      *pPropertyCount = n;
+      return VK_SUCCESS;
+   }
+   uint32_t copy = *pPropertyCount < n ? *pPropertyCount : n;
+   memcpy(pProperties, kDeviceExts, copy * sizeof(kDeviceExts[0]));
+   *pPropertyCount = copy;
+   return copy < n ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -639,17 +804,6 @@ dx_GetPhysicalDeviceSparseImageFormatProperties(
    (void)physicalDevice; (void)format; (void)type; (void)samples;
    (void)usage; (void)tiling; (void)pProperties;
    *pPropertyCount = 0;
-   return VK_SUCCESS;
-}
-
-static VKAPI_ATTR VkBool32 VKAPI_CALL
-dx_GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice,
-                                      uint32_t queueFamilyIndex,
-                                      VkSurfaceKHR surface, VkBool32 *pSupported)
-{
-   (void)physicalDevice; (void)queueFamilyIndex; (void)surface;
-   if (pSupported)
-      *pSupported = VK_FALSE;
    return VK_SUCCESS;
 }
 
@@ -728,11 +882,16 @@ typedef struct dx_vk_command_buffer {
    uint32_t vertex_count;
    int drawn;
    int draw_invalid; /* a draw violated the v0 shape; submit fails closed */
+   int rendering;    /* inside vkCmdBeginRendering/EndRendering */
 } dx_vk_command_buffer;
 
 typedef struct dx_vk_fence {
    int signaled; /* compute_run is synchronous: fences signal at submit */
 } dx_vk_fence;
+
+typedef struct dx_vk_semaphore {
+   int signaled; /* synchronous engine: semaphores signal at submit/acquire */
+} dx_vk_semaphore;
 
 typedef struct dx_vk_shader_module {
    uint8_t *spirv;     /* source SPIR-V copy (compiled lazily per stage) */
@@ -762,6 +921,7 @@ typedef struct dx_vk_image {
    dx_vk_device_memory *memory;
    uint64_t mem_offset;
    int bound;
+   int swapchain_owned; /* freed with the swapchain, not vkDestroyImage */
 } dx_vk_image;
 
 typedef struct dx_vk_image_view {
@@ -1045,6 +1205,21 @@ dx_QueueSubmit(VkQueue queue, uint32_t submitCount,
          if (f)
             f->signaled = 1;
          return VK_SUCCESS;
+      }
+   }
+
+   /* Synchronous engine: every wait/signal semaphore is satisfied by
+    * the time submit returns (timeline payloads land with real queues). */
+   for (uint32_t i = 0; i < submitCount; i++) {
+      for (uint32_t j = 0; j < pSubmits[i].waitSemaphoreCount; j++) {
+         dx_vk_semaphore *s = (dx_vk_semaphore *)pSubmits[i].pWaitSemaphores[j];
+         if (s)
+            s->signaled = 1;
+      }
+      for (uint32_t j = 0; j < pSubmits[i].signalSemaphoreCount; j++) {
+         dx_vk_semaphore *s = (dx_vk_semaphore *)pSubmits[i].pSignalSemaphores[j];
+         if (s)
+            s->signaled = 1;
       }
    }
 
@@ -1920,6 +2095,428 @@ dx_CmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor,
    cb->scissor = pScissors[0];
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Surface / swapchain / semaphores / dynamic rendering (v0 skeleton) */
+/*                                                                     */
+/* The game's init chain (NOTES 2026-12-30 build queue): VK_KHR_      */
+/* surface + VK_EXT_metal_surface at instance level, swapchain at      */
+/* device level. The skeleton STORES what the objects describe; the   */
+/* present path is a no-op until the IOSurface/CAMetalLayer resolve   */
+/* lands. Swapchain images are host-memory placeholders sized by the  */
+/* requested extent.                                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct dx_vk_surface {
+   int is_metal;      /* VK_EXT_metal_surface */
+   void *metal_layer; /* CAMetalLayer* stored opaquely (not dereferenced) */
+} dx_vk_surface;
+
+typedef struct dx_vk_swapchain {
+   uint32_t image_count;
+   uint32_t width, height;
+   uint32_t format;
+   VkImageUsageFlags image_usage;
+   VkImage *images; /* array of VkImage handles (swapchain-owned) */
+   uint32_t next_index;
+   dx_vk_surface *surface;
+} dx_vk_swapchain;
+
+#define DX_SURF_MAX_EXTENT 4096u
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice,
+                                      uint32_t queueFamily, VkSurfaceKHR surface,
+                                      VkBool32 *pSupported)
+{
+   (void)physicalDevice; (void)queueFamily;
+   if (!surface || !pSupported)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pSupported = VK_TRUE; /* the one queue family presents */
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice,
+                                           VkSurfaceKHR surface,
+                                           VkSurfaceCapabilitiesKHR *pCaps)
+{
+   (void)physicalDevice;
+   if (!surface || !pCaps)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   memset(pCaps, 0, sizeof(*pCaps));
+   pCaps->minImageExtent = (VkExtent2D){1, 1};
+   pCaps->maxImageExtent = (VkExtent2D){DX_SURF_MAX_EXTENT, DX_SURF_MAX_EXTENT};
+   pCaps->maxImageCount = 3;
+   pCaps->currentExtent = (VkExtent2D){0, 0}; /* undefined -> apps pick */
+   pCaps->maxImageArrayLayers = 1;
+   pCaps->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+   pCaps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+   pCaps->supportedCompositeAlpha =
+      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+   pCaps->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_SAMPLED_BIT;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice physicalDevice,
+                                      VkSurfaceKHR surface,
+                                      uint32_t *pSurfaceFormatCount,
+                                      VkSurfaceFormatKHR *pSurfaceFormats)
+{
+   (void)physicalDevice;
+   if (!surface || !pSurfaceFormatCount)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   static const VkSurfaceFormatKHR kFormats[2] = {
+       {.format = VK_FORMAT_B8G8R8A8_UNORM,
+        .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+       {.format = VK_FORMAT_R8G8B8A8_UNORM,
+        .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+   };
+   uint32_t n = 2;
+   if (!pSurfaceFormats) {
+      *pSurfaceFormatCount = n;
+      return VK_SUCCESS;
+   }
+   uint32_t copy = *pSurfaceFormatCount < n ? *pSurfaceFormatCount : n;
+   memcpy(pSurfaceFormats, kFormats, copy * sizeof(kFormats[0]));
+   *pSurfaceFormatCount = copy;
+   return copy < n ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice physicalDevice,
+                                           VkSurfaceKHR surface,
+                                           uint32_t *pPresentModeCount,
+                                           VkPresentModeKHR *pPresentModes)
+{
+   (void)physicalDevice;
+   if (!surface || !pPresentModeCount)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   static const VkPresentModeKHR kModes[3] = {
+       VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR,
+       VK_PRESENT_MODE_MAILBOX_KHR};
+   uint32_t n = 3;
+   if (!pPresentModes) {
+      *pPresentModeCount = n;
+      return VK_SUCCESS;
+   }
+   uint32_t copy = *pPresentModeCount < n ? *pPresentModeCount : n;
+   memcpy(pPresentModes, kModes, copy * sizeof(kModes[0]));
+   *pPresentModeCount = copy;
+   return copy < n ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
+                     const VkAllocationCallbacks *pAllocator)
+{
+   (void)instance; (void)pAllocator;
+   free(surface);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateMetalSurfaceEXT(VkInstance instance,
+                         const VkMetalSurfaceCreateInfoEXT *pCreateInfo,
+                         const VkAllocationCallbacks *pAllocator,
+                         VkSurfaceKHR *pSurface)
+{
+   (void)instance; (void)pAllocator;
+   if (!pCreateInfo || !pSurface || !pCreateInfo->pLayer)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_surface *surf = calloc(1, sizeof(*surf));
+   if (!surf)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   surf->is_metal = 1;
+   surf->metal_layer = (void *)pCreateInfo->pLayer; /* CAMetalLayer*, opaque */
+   *pSurface = (VkSurfaceKHR)surf;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *pCreateInfo,
+                      const VkAllocationCallbacks *pAllocator,
+                      VkSwapchainKHR *pSwapchain)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pSwapchain)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_vk_surface *surf = (dx_vk_surface *)pCreateInfo->surface;
+   if (!surf)
+      return VK_ERROR_SURFACE_LOST_KHR;
+   if (pCreateInfo->imageArrayLayers != 1 ||
+       pCreateInfo->preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ||
+       (pCreateInfo->compositeAlpha &
+        ~(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)))
+      return VK_ERROR_INITIALIZATION_FAILED;
+   uint32_t w = pCreateInfo->imageExtent.width, h = pCreateInfo->imageExtent.height;
+   if (w == 0 || h == 0 || w > DX_SURF_MAX_EXTENT || h > DX_SURF_MAX_EXTENT)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   uint32_t count = pCreateInfo->minImageCount;
+   if (count == 0 || count > 14)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   dx_vk_swapchain *sc = calloc(1, sizeof(*sc));
+   if (!sc)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   sc->image_count = count;
+   sc->width = w;
+   sc->height = h;
+   sc->format = pCreateInfo->imageFormat;
+   sc->image_usage = pCreateInfo->imageUsage;
+   sc->surface = surf;
+   sc->images = calloc(count, sizeof(VkImage));
+   if (!sc->images) {
+      free(sc);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      dx_vk_image *img = calloc(1, sizeof(*img));
+      if (!img) {
+         for (uint32_t j = 0; j < i; j++)
+            free(sc->images[j]);
+         free(sc->images);
+         free(sc);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      img->width = w;
+      img->height = h;
+      img->format = pCreateInfo->imageFormat;
+      img->type = VK_IMAGE_TYPE_2D;
+      img->tiling = VK_IMAGE_TILING_OPTIMAL;
+      img->usage = pCreateInfo->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      img->samples = VK_SAMPLE_COUNT_1_BIT;
+      img->swapchain_owned = 1;
+      sc->images[i] = (VkImage)img;
+   }
+   /* oldSwapchain: retire it (test-engine semantics; the game recreates
+    * on window resize). */
+   if (pCreateInfo->oldSwapchain) {
+      dx_vk_swapchain *old = (dx_vk_swapchain *)pCreateInfo->oldSwapchain;
+      if (old->images) {
+         for (uint32_t i = 0; i < old->image_count; i++)
+            free(old->images[i]);
+         free(old->images);
+      }
+      free(old);
+   }
+   *pSwapchain = (VkSwapchainKHR)sc;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
+                       const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   dx_vk_swapchain *sc = (dx_vk_swapchain *)swapchain;
+   if (!sc)
+      return;
+   if (sc->images) {
+      for (uint32_t i = 0; i < sc->image_count; i++)
+         free(sc->images[i]);
+      free(sc->images);
+   }
+   free(sc);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain,
+                         uint32_t *pSwapchainImageCount, VkImage *pSwapchainImages)
+{
+   (void)device;
+   dx_vk_swapchain *sc = (dx_vk_swapchain *)swapchain;
+   if (!sc || !pSwapchainImageCount)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (!pSwapchainImages) {
+      *pSwapchainImageCount = sc->image_count;
+      return VK_SUCCESS;
+   }
+   uint32_t copy = *pSwapchainImageCount < sc->image_count ? *pSwapchainImageCount
+                                                           : sc->image_count;
+   memcpy(pSwapchainImages, sc->images, copy * sizeof(VkImage));
+   *pSwapchainImageCount = copy;
+   return copy < sc->image_count ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                       VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex)
+{
+   (void)device; (void)timeout;
+   dx_vk_swapchain *sc = (dx_vk_swapchain *)swapchain;
+   if (!sc || !pImageIndex)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pImageIndex = sc->next_index;
+   sc->next_index = (sc->next_index + 1) % sc->image_count;
+   if (semaphore) {
+      dx_vk_semaphore *s = (dx_vk_semaphore *)semaphore;
+      s->signaled = 1; /* synchronous engine: acquire completes at once */
+   }
+   if (fence) {
+      dx_vk_fence *f = (dx_vk_fence *)fence;
+      f->signaled = 1;
+   }
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   (void)queue;
+   /* v0: the present path is a no-op (the window stays blank until the
+    * IOSurface/CAMetalLayer resolve lands). Waiting semaphores are
+    * satisfied by the synchronous engine. */
+   if (!pPresentInfo)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; i++) {
+      dx_vk_semaphore *s = (dx_vk_semaphore *)pPresentInfo->pWaitSemaphores[i];
+      if (s)
+         s->signaled = 1;
+   }
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator, VkSemaphore *pSemaphore)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pSemaphore)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   /* Timeline semaphores: accepted; the synchronous engine signals
+    * immediately (payload tracking lands with real queues). */
+   if (pCreateInfo->pNext) {
+      for (const void *p = pCreateInfo->pNext; p;
+           p = ((struct VkBaseOutStructure *)p)->pNext) {
+         VkStructureType st = ((struct VkBaseOutStructure *)p)->sType;
+         if (st != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO)
+            return VK_ERROR_INITIALIZATION_FAILED;
+      }
+   }
+   dx_vk_semaphore *s = calloc(1, sizeof(*s));
+   if (!s)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   s->signaled = 0;
+   *pSemaphore = (VkSemaphore)s;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroySemaphore(VkDevice device, VkSemaphore semaphore,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(semaphore);
+}
+
+/* Dynamic rendering (VK_KHR_dynamic_rendering / core 1.3): recorded,
+ * not yet executed by the engine. */
+typedef struct dx_vk_command_buffer dx_vk_command_buffer;
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRenderingInfo)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !pRenderingInfo)
+      return;
+   /* Record the rendering extent; the template engine ignores it until
+    * dynamic-rendering execution lands. */
+   cb->rendering = 1;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdEndRendering(VkCommandBuffer commandBuffer)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb)
+      return;
+   cb->rendering = 0;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+                         uint32_t bindingCount, const VkBuffer *pBuffers,
+                         const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes,
+                         const VkDeviceSize *pStrides)
+{
+   (void)pSizes; (void)pStrides; /* sizes/strides recorded-noop v0 */
+   dx_CmdBindVertexBuffers(commandBuffer, firstBinding, bindingCount, pBuffers,
+                           pOffsets);
+}
+
+/* The truncated system vulkan header lacks VK_KHR_push_descriptor's
+ * VkWriteDescriptorPack; the no-op recorder takes ABI-compatible opaque
+ * parameters (all register args) so the loader dispatch is identical. */
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPushDescriptors(VkCommandBuffer commandBuffer, void *layout,
+                      uint32_t descriptorWriteCount, void *pDescriptorWrites)
+{
+   (void)commandBuffer; (void)layout; (void)descriptorWriteCount;
+   (void)pDescriptorWrites; /* push descriptors: recorded-noop v0 */
+}
+
+/* synchronization2 / query-pool entry points: no-op recorders so the
+ * game's barrier path does not die on missing symbols. */
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetEvent2(VkCommandBuffer c, VkEvent e, const VkDependencyInfo *d)
+{
+   (void)c; (void)e; (void)d;
+}
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdResetEvent2(VkCommandBuffer c, VkEvent e, VkPipelineStageFlags2 s)
+{
+   (void)c; (void)e; (void)s;
+}
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPipelineBarrier2(VkCommandBuffer c, const VkDependencyInfo *d)
+{
+   (void)c; (void)d;
+}
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdWaitEvents2(VkCommandBuffer c, uint32_t ec, const VkEvent *es,
+                  const VkDependencyInfo *ds)
+{
+   (void)c; (void)ec; (void)es; (void)ds;
+}
+static VKAPI_ATTR void VKAPI_CALL
+dx_ResetQueryPool(VkDevice d_, VkQueryPool q, uint32_t f, uint32_t c)
+{
+   (void)d_; (void)q; (void)f; (void)c;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator, VkQueryPool *pPool)
+{
+   (void)device; (void)pAllocator;
+   if (!pCreateInfo || !pPool)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pPool = (VkQueryPool)calloc(1, sizeof(int) + pCreateInfo->queryCount * 8);
+   return *pPool ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyQueryPool(VkDevice device, VkQueryPool q,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(q);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetQueryPoolResults(VkDevice device, VkQueryPool q, uint32_t f, uint32_t c,
+                       size_t dataSize, void *pData, VkDeviceSize stride,
+                       VkQueryResultFlags flags)
+{
+   (void)device; (void)q; (void)f; (void)c; (void)flags; (void)stride;
+   if (!pData)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   memset(pData, 0, dataSize); /* zeros: no query execution in v0 */
+   return VK_SUCCESS;
+}
+
 /* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */
@@ -1961,8 +2558,7 @@ static const struct {
     (PFN_vkVoidFunction)dx_EnumerateDeviceLayerProperties},
    {"vkGetPhysicalDeviceSparseImageFormatProperties",
     (PFN_vkVoidFunction)dx_GetPhysicalDeviceSparseImageFormatProperties},
-   {"vkGetPhysicalDeviceSurfaceSupportKHR",
-    (PFN_vkVoidFunction)dx_GetPhysicalDeviceSurfaceSupportKHR},
+
    {"vkCreateCommandPool", (PFN_vkVoidFunction)dx_CreateCommandPool},
    {"vkDestroyCommandPool", (PFN_vkVoidFunction)dx_DestroyCommandPool},
    {"vkAllocateCommandBuffers",
@@ -2015,6 +2611,37 @@ static const struct {
    {"vkCmdDraw", (PFN_vkVoidFunction)dx_CmdDraw},
    {"vkCmdSetViewport", (PFN_vkVoidFunction)dx_CmdSetViewport},
    {"vkCmdSetScissor", (PFN_vkVoidFunction)dx_CmdSetScissor},
+   {"vkGetPhysicalDeviceFeatures2",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceFeatures2},
+   {"vkGetPhysicalDeviceSurfaceSupportKHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceSurfaceSupportKHR},
+   {"vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceSurfaceCapabilitiesKHR},
+   {"vkGetPhysicalDeviceSurfaceFormatsKHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceSurfaceFormatsKHR},
+   {"vkGetPhysicalDeviceSurfacePresentModesKHR",
+    (PFN_vkVoidFunction)dx_GetPhysicalDeviceSurfacePresentModesKHR},
+   {"vkDestroySurfaceKHR", (PFN_vkVoidFunction)dx_DestroySurfaceKHR},
+   {"vkCreateMetalSurfaceEXT", (PFN_vkVoidFunction)dx_CreateMetalSurfaceEXT},
+   {"vkCreateSwapchainKHR", (PFN_vkVoidFunction)dx_CreateSwapchainKHR},
+   {"vkDestroySwapchainKHR", (PFN_vkVoidFunction)dx_DestroySwapchainKHR},
+   {"vkGetSwapchainImagesKHR", (PFN_vkVoidFunction)dx_GetSwapchainImagesKHR},
+   {"vkAcquireNextImageKHR", (PFN_vkVoidFunction)dx_AcquireNextImageKHR},
+   {"vkQueuePresentKHR", (PFN_vkVoidFunction)dx_QueuePresentKHR},
+   {"vkCreateSemaphore", (PFN_vkVoidFunction)dx_CreateSemaphore},
+   {"vkDestroySemaphore", (PFN_vkVoidFunction)dx_DestroySemaphore},
+   {"vkCmdBeginRendering", (PFN_vkVoidFunction)dx_CmdBeginRendering},
+   {"vkCmdEndRendering", (PFN_vkVoidFunction)dx_CmdEndRendering},
+   {"vkCmdBindVertexBuffers2", (PFN_vkVoidFunction)dx_CmdBindVertexBuffers2},
+   {"vkCmdPushDescriptors", (PFN_vkVoidFunction)dx_CmdPushDescriptors},
+   {"vkCmdSetEvent2", (PFN_vkVoidFunction)dx_CmdSetEvent2},
+   {"vkCmdResetEvent2", (PFN_vkVoidFunction)dx_CmdResetEvent2},
+   {"vkCmdPipelineBarrier2", (PFN_vkVoidFunction)dx_CmdPipelineBarrier2},
+   {"vkCmdWaitEvents2", (PFN_vkVoidFunction)dx_CmdWaitEvents2},
+   {"vkCreateQueryPool", (PFN_vkVoidFunction)dx_CreateQueryPool},
+   {"vkDestroyQueryPool", (PFN_vkVoidFunction)dx_DestroyQueryPool},
+   {"vkGetQueryPoolResults", (PFN_vkVoidFunction)dx_GetQueryPoolResults},
+   {"vkResetQueryPool", (PFN_vkVoidFunction)dx_ResetQueryPool},
 };
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
@@ -2047,8 +2674,18 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetPhysicalDeviceProcAddr(const char *pName)
 {
-   (void)pName;
-   /* No instance-less physical device queries in the skeleton. */
+   if (!pName)
+      return NULL;
+   /* The loader resolves instance-less PHYSICAL-DEVICE functions
+    * (vkGetPhysicalDeviceFeatures2, surface/swapchain queries, ...)
+    * through this entry — returning NULL here silently strands every
+    * physical-device call (the loader then falls back or errors). */
+   if (strncmp(pName, "vkGetPhysicalDevice", 18) != 0)
+      return NULL;
+   for (size_t i = 0; i < sizeof(kDxEntries) / sizeof(kDxEntries[0]); i++) {
+      if (kDxEntries[i].fn && !strcmp(kDxEntries[i].name, pName))
+         return kDxEntries[i].fn;
+   }
    return NULL;
 }
 

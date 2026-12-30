@@ -85,8 +85,24 @@ int main(int argc, char **argv)
           frag_path, frag_len);
 
    VkInstance inst = VK_NULL_HANDLE;
+   /* The loader gates vkGetPhysicalDeviceFeatures2 on the app's
+    * requested apiVersion (app_api_version >= 1.1); without
+    * VkApplicationInfo it emulates via the 1.0 entry and the pNext
+    * feature chain never reaches the ICD. */
+   static const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "dxdirect selftest",
+      .apiVersion = VK_API_VERSION_1_3,
+   };
+   /* The loader only dispatches known-extension entry points (e.g.
+    * vkCreateMetalSurfaceEXT) when the extension is enabled at
+    * instance creation — same gate the game passes through. */
+   static const char *inst_exts[] = {"VK_KHR_surface", "VK_EXT_metal_surface"};
    CHECK(vkCreateInstance(&(VkInstanceCreateInfo){
              .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+             .pApplicationInfo = &app_info,
+             .enabledExtensionCount = 2,
+             .ppEnabledExtensionNames = inst_exts,
          },
          NULL, &inst));
 
@@ -124,10 +140,20 @@ int main(int argc, char **argv)
       .pQueuePriorities = &prio,
    };
    VkDevice dev = VK_NULL_HANDLE;
+   /* The loader only populates device dispatch slots for extensions
+    * ENABLED here; without VK_KHR_swapchain the swapchain entry is
+    * NULL and the loader aborts (wsi.c). Enable the game's set. */
+   static const char *dev_exts[] = {
+      "VK_KHR_swapchain",           "VK_KHR_dynamic_rendering",
+      "VK_KHR_push_descriptor",     "VK_KHR_synchronization2",
+      "VK_EXT_vertex_attribute_divisor", "VK_KHR_portability_subset",
+   };
    CHECK(vkCreateDevice(phys, &(VkDeviceCreateInfo){
              .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
              .queueCreateInfoCount = 1,
              .pQueueCreateInfos = &qci,
+             .enabledExtensionCount = 6,
+             .ppEnabledExtensionNames = dev_exts,
          },
          NULL, &dev));
    VkQueue queue = VK_NULL_HANDLE;
@@ -370,6 +396,166 @@ int main(int argc, char **argv)
          failures++;
       }
       vkUnmapMemory(dev, mem);
+   }
+
+   /* ---- Phase 2: the game's init-chain surface (NOTES build queue) ---- */
+
+   /* Instance extensions: VK_KHR_surface + VK_EXT_metal_surface. */
+   {
+      uint32_t n = 0;
+      CHECK(vkEnumerateInstanceExtensionProperties(NULL, &n, NULL));
+      VkExtensionProperties exts[8];
+      if (n > 8)
+         n = 8;
+      CHECK(vkEnumerateInstanceExtensionProperties(NULL, &n, exts));
+      int has_surface = 0, has_metal = 0;
+      for (uint32_t i = 0; i < n; i++) {
+         if (!strcmp(exts[i].extensionName, "VK_KHR_surface"))
+            has_surface = 1;
+         if (!strcmp(exts[i].extensionName, "VK_EXT_metal_surface"))
+            has_metal = 1;
+      }
+      printf("instance extensions: %u (surface=%d metal=%d)\n", n,
+             has_surface, has_metal);
+      if (!has_surface || !has_metal) {
+         fprintf(stderr, "FAIL: missing instance surface extensions\n");
+         failures++;
+      }
+   }
+
+   /* Device extensions: the game's required set. */
+   {
+      uint32_t n = 0;
+      CHECK(vkEnumerateDeviceExtensionProperties(phys, NULL, &n, NULL));
+      VkExtensionProperties exts[16];
+      if (n > 16)
+         n = 16;
+      CHECK(vkEnumerateDeviceExtensionProperties(phys, NULL, &n, exts));
+      static const char *want[] = {
+         "VK_KHR_swapchain", "VK_KHR_dynamic_rendering",
+         "VK_KHR_push_descriptor", "VK_KHR_synchronization2",
+         "VK_EXT_vertex_attribute_divisor", "VK_KHR_portability_subset",
+      };
+      for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+         int found = 0;
+         for (uint32_t i = 0; i < n; i++)
+            if (!strcmp(exts[i].extensionName, want[w]))
+               found = 1;
+         if (!found) {
+            fprintf(stderr, "FAIL: device extension %s missing\n", want[w]);
+            failures++;
+         }
+      }
+      printf("device extensions: %u\n", n);
+   }
+
+   /* Features2: the pNext structs the game's FeatureSets use. */
+   {
+      VkPhysicalDeviceVulkan11Features f11 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+      VkPhysicalDeviceVulkan12Features f12 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+         .pNext = &f11};
+      VkPhysicalDeviceSynchronization2Features fsync = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+         .pNext = &f12};
+      VkPhysicalDeviceDynamicRenderingFeatures fdyn = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+         .pNext = &fsync};
+      VkPhysicalDeviceFeatures2 f2 = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+         .pNext = &fdyn};
+      vkGetPhysicalDeviceFeatures2(phys, &f2);
+      int ok = f2.features.multiDrawIndirect && f2.features.samplerAnisotropy
+            && f11.shaderDrawParameters && f12.timelineSemaphore
+            && f12.hostQueryReset && fsync.synchronization2
+            && fdyn.dynamicRendering;
+      printf("features2: multiDraw=%d sdp=%d timeline=%d hqr=%d sync2=%d dyn=%d\n",
+             f2.features.multiDrawIndirect, f11.shaderDrawParameters,
+             f12.timelineSemaphore, f12.hostQueryReset, fsync.synchronization2,
+             fdyn.dynamicRendering);
+      if (!ok) {
+         fprintf(stderr, "FAIL: features2 chain incomplete\n");
+         failures++;
+      }
+   }
+
+   /* Surface (dummy CAMetalLayer pointer — stored, not dereferenced). */
+   {
+      int dummy_layer = 0x1234;
+      VkSurfaceKHR surf = VK_NULL_HANDLE;
+      CHECK(vkCreateMetalSurfaceEXT(inst, &(VkMetalSurfaceCreateInfoEXT){
+                .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
+                .pNext = NULL,
+                .pLayer = &dummy_layer,
+            },
+            NULL, &surf));
+      VkBool32 supported = VK_FALSE;
+      CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(phys, 0, surf, &supported));
+      VkSurfaceCapabilitiesKHR caps;
+      CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, surf, &caps));
+      uint32_t fcount = 0;
+      CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surf, &fcount, NULL));
+      uint32_t pcount = 0;
+      CHECK(vkGetPhysicalDeviceSurfacePresentModesKHR(phys, surf, &pcount, NULL));
+      printf("surface: supported=%d caps=%ux%u..%ux%u formats=%u modes=%u\n",
+             supported, caps.minImageExtent.width, caps.minImageExtent.height,
+             caps.maxImageExtent.width, caps.maxImageExtent.height, fcount,
+             pcount);
+      if (!supported || caps.maxImageExtent.width < 64) {
+         fprintf(stderr, "FAIL: surface capabilities inadequate\n");
+         failures++;
+      }
+
+      /* Swapchain lifecycle: create, images, acquire, present, destroy. */
+      VkSwapchainKHR sc = VK_NULL_HANDLE;
+      CHECK(vkCreateSwapchainKHR(dev, &(VkSwapchainCreateInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                .pNext = NULL,
+                .surface = surf,
+                .minImageCount = 2,
+                .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
+                .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                .imageExtent = {64, 64},
+                .imageArrayLayers = 1,
+                .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .queueFamilyIndexCount = 0,
+                .pQueueFamilyIndices = NULL,
+                .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+                .clipped = VK_TRUE,
+                .oldSwapchain = VK_NULL_HANDLE,
+            },
+            NULL, &sc));
+      uint32_t icount = 0;
+      CHECK(vkGetSwapchainImagesKHR(dev, sc, &icount, NULL));
+      VkImage imgs[4];
+      if (icount > 4)
+         icount = 4;
+      CHECK(vkGetSwapchainImagesKHR(dev, sc, &icount, imgs));
+      VkSemaphore sem = VK_NULL_HANDLE;
+      CHECK(vkCreateSemaphore(dev, &(VkSemaphoreCreateInfo){
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO},
+            NULL, &sem));
+      uint32_t img_index = 0;
+      CHECK(vkAcquireNextImageKHR(dev, sc, 1000000, sem, VK_NULL_HANDLE,
+                                  &img_index));
+      VkPresentInfoKHR pi = {
+         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+         .waitSemaphoreCount = 1,
+         .pWaitSemaphores = &sem,
+         .swapchainCount = 1,
+         .pSwapchains = &sc,
+         .pImageIndices = &img_index,
+      };
+      CHECK(vkQueuePresentKHR(queue, &pi));
+      printf("swapchain: %u images (64x64), acquire idx=%u, present ok\n",
+             icount, img_index);
+      vkDestroySemaphore(dev, sem, NULL);
+      vkDestroySwapchainKHR(dev, sc, NULL);
+      vkDestroySurfaceKHR(inst, surf, NULL);
    }
 
    vkDestroyFence(dev, fence, NULL);

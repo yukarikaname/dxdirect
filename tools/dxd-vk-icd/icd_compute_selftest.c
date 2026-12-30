@@ -86,8 +86,18 @@ main(int argc, char **argv)
    printf("SPIR-V module: %s (%zu bytes)\n", spv_path, spv_len);
 
    VkInstance inst = VK_NULL_HANDLE;
+   /* The loader gates vkGetPhysicalDeviceFeatures2 on the app's
+    * requested apiVersion (app_api_version >= 1.1); without
+    * VkApplicationInfo it emulates via the 1.0 entry and the pNext
+    * feature chain never reaches the ICD. */
+   static const VkApplicationInfo app_info = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .pApplicationName = "dxdirect selftest",
+      .apiVersion = VK_API_VERSION_1_3,
+   };
    CHECK(vkCreateInstance(&(VkInstanceCreateInfo){
              .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+             .pApplicationInfo = &app_info,
          },
          NULL, &inst));
    printf("instance created through the Khronos loader\n");
