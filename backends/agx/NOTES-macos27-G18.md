@@ -6511,3 +6511,63 @@ Instance-state hygiene: instance.cfg backed up at /tmp/instance.cfg.bak-dxd
 /tmp/options.txt.bak-dxd; puremetal mod renamed .dxd-disabled; the
 natives-jar backup at /tmp/lwjgl-vulkan-natives-backup.jar (jar itself
 was restored by Prism — no action needed). Restore all after testing.
+
+## The game's own build queue: MC 26.3 tried dxdirect and named its requirements (2026-12-30)
+
+With the injection live (instance JvmArgs `-Dorg.lwjgl.util.NoHashChecks=true
+-Dorg.lwjgl.vulkan.libname=/opt/homebrew/opt/vulkan-loader/lib/libvulkan.1.4.370.dylib`
++ launch env VK_ICD_FILENAMES=<dxdirect manifest>), **Minecraft 26.3's
+RenderPearl VulkanBackend loaded the real Khronos loader and reached
+our ICD**. First failure, in the game's own words:
+
+```
+[Render thread/ERROR]: Failed to create backend Vulkan
+BackendCreationException: Vulkan is not supported: Installed Vulkan
+  Portability library doesn't implement the VK_KHR_surface extension
+  at VulkanBackend.loadLibrary(VulkanBackend.java:69)
+→ fell back: "Using graphics backend OpenGL, using drivers: 4.1 Metal"
+```
+
+From the RenderPearl bytecode (javap), the game's full requirement
+list — "Minecraft base required" feature set:
+
+**Instance extensions**: VK_KHR_surface + the SDL platform surface
+extension (on macOS = VK_EXT_metal_surface; "Failed to find the SDL
+platform surface extensions" is the guard). Validation layers are
+requested if present (warn-only when missing ✓ our empty VK_LAYER_PATH).
+
+**Device extensions**: VK_KHR_swapchain, VK_KHR_dynamic_rendering,
+VK_KHR_push_descriptor, VK_KHR_synchronization2,
+VK_EXT_vertex_attribute_divisor, VK_KHR_portability_subset (required
+feature set; PORTABILITY_SUBSET_FEATURES_STRUCT pnext).
+
+**Device features (bits)**: multiDrawIndirect, drawIndirectFirstInstance,
+samplerAnisotropy, shaderDrawParameters, timelineSemaphore,
+hostQueryReset, synchronization2 (+ VK10/11/12 feature structs via
+pnext chains).
+
+**The ICD build queue this defines** (each item = one increment):
+1. Extension enumeration that answers the game: instance
+   VK_KHR_surface/VK_EXT_metal_surface; device swapchain/
+   dynamic_rendering/push_descriptor/synchronization2/divisor/
+   portability_subset.
+2. Surface + swapchain: vkGetPhysicalDeviceSurfaceSupportKHR,
+   vkCreateMetalSurfaceEXT (CAMetalLayer), vkCreateSwapchainKHR
+   (IOSurface-backed images), vkAcquireNextImageKHR,
+   vkQueuePresentKHR — the template engine's view readback becomes
+   the present path until real tile resolve-to-surface lands.
+3. Dynamic rendering: vkCmdBeginRendering/EndRendering (+ the
+   VK12/dynamic-rendering pnext feature structs).
+4. Feature structs + CreateDevice that honestly enables the above
+   (the current all-false fail-closed must become a supported-features
+   advertisement).
+5. Then re-launch the game and harvest the NEXT failure (RenderPearl
+   will keep asking until the device pipeline works).
+
+User-state hygiene (all restored after the test): options.txt
+preferredGraphicsBackend="default" (backup /tmp/options.txt.bak-dxd),
+puremetal mod re-enabled, instance.cfg JvmArgs empty +
+OverrideJavaArgs=false (backup /tmp/instance.cfg.bak-dxd). Re-apply
+the JvmArgs + VK_ICD_FILENAMES + backend=vulkan + mod-disable for
+each dxdirect game test; the natives-jar backup
+(/tmp/lwjgl-vulkan-natives-backup.jar) is moot (Prism restores jars).
