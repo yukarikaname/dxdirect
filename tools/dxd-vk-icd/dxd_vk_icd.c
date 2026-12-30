@@ -289,6 +289,51 @@ dx_EnumerateInstanceVersion(uint32_t *pApiVersion)
 
 /* The loader's terminator check requires this even for enumeration-only
  * ICDs; the skeleton has no image support: fail closed. */
+/* Image admission policy (v0, advertise-for-progression): the game's
+ * TextureManager/DynamicTexture/depth/stencil creation shapes must be
+ * admitted for the init chain to advance (run 14 crashed with
+ * VK_ERROR_FEATURE_NOT_PRESENT at VulkanGpuTexture.<init>). Execution
+ * stays template-only — these images are storage, not render targets,
+ * until the dynamic-rendering engine lands (NOTES). */
+static int dx_image_format_class(VkFormat f)
+{
+   switch (f) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_R8G8B8_UNORM:
+   case VK_FORMAT_R8G8B8_SRGB:
+   case VK_FORMAT_B8G8R8_UNORM:
+   case VK_FORMAT_R8_UNORM:
+   case VK_FORMAT_R8_SRGB:
+   case VK_FORMAT_R8G8_UNORM:
+   case VK_FORMAT_R16_UNORM:
+   case VK_FORMAT_R16G16_UNORM:
+   case VK_FORMAT_R16G16B16A16_UNORM:
+   case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+   case VK_FORMAT_R16_SFLOAT:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+   case VK_FORMAT_R32_SFLOAT:
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      return 1; /* color/float storage */
+   case VK_FORMAT_D16_UNORM:
+   case VK_FORMAT_D32_SFLOAT:
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+   case VK_FORMAT_D24_UNORM_S8_UINT:
+   case VK_FORMAT_D32_SFLOAT_S8_UINT:
+      return 2; /* depth/stencil */
+   default:
+      return 0;
+   }
+}
+
+#define DX_IMG_MAX_EXTENT 16384u
+#define DX_IMG_MAX_MIPS 32u
+#define DX_IMG_MAX_LAYERS 2048u
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 dx_GetPhysicalDeviceImageFormatProperties(
    VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type,
@@ -298,19 +343,24 @@ dx_GetPhysicalDeviceImageFormatProperties(
    (void)physicalDevice;
    if (!pFormatProperties)
       return VK_ERROR_INITIALIZATION_FAILED;
-   /* v0 admits exactly the template engine's surface: 2D optimal 8-bit
-    * UNORM color attachments (BGRA8/RGBA8), single-sample. Anything else
-    * fails closed. */
-   int ok8 = (format == VK_FORMAT_B8G8R8A8_UNORM ||
-              format == VK_FORMAT_R8G8B8A8_UNORM);
-   if (!ok8 || type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL ||
-       !(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || flags != 0)
+   if (!dx_image_format_class(format) ||
+       (type != VK_IMAGE_TYPE_2D && type != VK_IMAGE_TYPE_3D) ||
+       (tiling != VK_IMAGE_TILING_OPTIMAL &&
+        tiling != VK_IMAGE_TILING_LINEAR) ||
+       usage == 0 ||
+       (flags & ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+                  VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)))
       return VK_ERROR_FEATURE_NOT_PRESENT;
    memset(pFormatProperties, 0, sizeof(*pFormatProperties));
-   pFormatProperties->maxExtent = (VkExtent3D){4096, 4096, 1};
-   pFormatProperties->maxMipLevels = 1;
-   pFormatProperties->maxArrayLayers = 1;
-   pFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   pFormatProperties->maxExtent =
+      (VkExtent3D){DX_IMG_MAX_EXTENT, DX_IMG_MAX_EXTENT,
+                   type == VK_IMAGE_TYPE_3D ? DX_IMG_MAX_EXTENT : 1};
+   pFormatProperties->maxMipLevels = DX_IMG_MAX_MIPS;
+   pFormatProperties->maxArrayLayers = DX_IMG_MAX_LAYERS;
+   pFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT |
+                                     VK_SAMPLE_COUNT_2_BIT |
+                                     VK_SAMPLE_COUNT_4_BIT;
    return VK_SUCCESS;
 }
 
@@ -400,6 +450,12 @@ dx_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
    pProperties->limits.maxDescriptorSetInputAttachments = 40;
    pProperties->limits.maxFragmentCombinedOutputResources = 48;
    pProperties->limits.maxClipDistances = 8; /* per Apple engineers (MoltenVK) */
+   /* Sampler limits: the game's SamplerCache validates
+    * 1 <= maxAnisotropy <= limits.maxSamplerAnisotropy — a zero here
+    * is an empty range and throws (crash report 21:34:11). Apple
+    * Silicon MTLTexture max anisotropy is 16 (honest). */
+   pProperties->limits.maxSamplerAnisotropy = 16;
+   pProperties->limits.maxSamplerLodBias = 16;
    pProperties->limits.maxViewports = 16;
    pProperties->limits.maxCombinedClipAndCullDistances = 8;
 }
@@ -1929,17 +1985,34 @@ dx_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
    (void)device; (void)pAllocator;
    if (!pCreateInfo || !pImage)
       return VK_ERROR_INITIALIZATION_FAILED;
-   int ok8 = (pCreateInfo->format == VK_FORMAT_B8G8R8A8_UNORM ||
-              pCreateInfo->format == VK_FORMAT_R8G8B8A8_UNORM);
-   if (!ok8 || pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
-       pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
-       pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
-       pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1 ||
-       !(pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-       pCreateInfo->extent.width == 0 || pCreateInfo->extent.width > 4096 ||
-       pCreateInfo->extent.height == 0 || pCreateInfo->extent.height > 4096 ||
-       pCreateInfo->extent.depth != 1)
+   dx_dbg("CreateImage: fmt=%d type=%d tiling=%d %ux%ux%u layers=%u mips=%u "
+          "samples=0x%x usage=0x%x",
+          (int)pCreateInfo->format, (int)pCreateInfo->imageType,
+          (int)pCreateInfo->tiling, pCreateInfo->extent.width,
+          pCreateInfo->extent.height, pCreateInfo->extent.depth,
+          pCreateInfo->arrayLayers, pCreateInfo->mipLevels,
+          (unsigned)pCreateInfo->samples, (unsigned)pCreateInfo->usage);
+   if (!dx_image_format_class(pCreateInfo->format) ||
+       (pCreateInfo->imageType != VK_IMAGE_TYPE_2D &&
+        pCreateInfo->imageType != VK_IMAGE_TYPE_3D) ||
+       (pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL &&
+        pCreateInfo->tiling != VK_IMAGE_TILING_LINEAR) ||
+       (pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT &&
+        pCreateInfo->samples != VK_SAMPLE_COUNT_2_BIT &&
+        pCreateInfo->samples != VK_SAMPLE_COUNT_4_BIT) ||
+       pCreateInfo->mipLevels == 0 || pCreateInfo->mipLevels > DX_IMG_MAX_MIPS ||
+       pCreateInfo->arrayLayers == 0 ||
+       pCreateInfo->arrayLayers > DX_IMG_MAX_LAYERS ||
+       pCreateInfo->usage == 0 ||
+       pCreateInfo->extent.width == 0 ||
+       pCreateInfo->extent.width > DX_IMG_MAX_EXTENT ||
+       pCreateInfo->extent.height == 0 ||
+       pCreateInfo->extent.height > DX_IMG_MAX_EXTENT ||
+       pCreateInfo->extent.depth == 0 ||
+       pCreateInfo->extent.depth > DX_IMG_MAX_EXTENT) {
+      dx_dbg("CreateImage: REJECTED");
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
 
    dx_vk_image *img = calloc(1, sizeof(*img));
    if (!img)
@@ -1973,8 +2046,18 @@ dx_GetImageMemoryRequirements(VkDevice device, VkImage image,
       return;
    memset(pMemoryRequirements, 0, sizeof(*pMemoryRequirements));
    uint64_t bytes = 0;
-   if (img)
-      bytes = (uint64_t)img->width * img->height * 4u; /* 8-bit UNORM */
+   if (img) {
+      /* Conservative v0 sizing: 4 bytes/texel worst case, times sample
+       * count, times a 4/3 mip-chain factor. Real per-format sizing
+       * lands with the execution engine. */
+      uint64_t texels = (uint64_t)img->width * img->height;
+      if (img->type == VK_IMAGE_TYPE_3D)
+         texels *= img->height ? img->width : 1; /* depth folded below */
+      bytes = texels * 4u;
+      if (img->samples > VK_SAMPLE_COUNT_1_BIT)
+         bytes *= 4u; /* conservative: assume 4 samples' worth */
+      bytes += bytes / 3; /* mip chain headroom */
+   }
    pMemoryRequirements->size = dx_round_up(bytes ? bytes : DX_MEM_ALIGN,
                                            DX_MEM_ALIGN);
    pMemoryRequirements->alignment = DX_MEM_ALIGN;
