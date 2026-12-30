@@ -5970,3 +5970,118 @@ TRAP0 handler chain (agxk_3d_command) to see how stream regions are
 consumed; (b) decode the NEW_RESOURCE heap/view objects to author
 attachment size/format (the ROADMAP's resource-management layer —
 needed regardless of which submit path wins).
+
+## Render-stream grammar: GPU probe matrix + the app-level command vocabulary (2026-12-30)
+
+One-shot GPU probes (render_probe --pmem ADDR=OFF=HEX extension, 70s
+watchdog, no wedge) on the tri_m6.cap replay, plus the offline kext RE
+continuation. render_probe now patches ANY region by address (--pmem);
+new cap_dump example extracts every region of any .cap.
+
+### Probe matrix (long stream 0x104dcc000 / short 0x104dc4000)
+
+| probe | result |
+|---|---|
+| baseline | red 64/64 |
+| zero long-stream header (16B @0x0) | red (TOLERATED) |
+| zero ENTIRE long stream (1998B) | **POISON** (view zeros = draw aborted, no resolve) |
+| zero ENTIRE short stream (138B) | **POISON** |
+| zero u1 (0x240..0x480) | **POISON** |
+| core-chain trail byte @0x38 (0x7070->0x7060) | red (tolerated, inert) |
+| core-chain sub byte @0x33 (0x5d->0x5c) | red (tolerated, inert) |
+| core-chain handle XX @0x34 (0x24->0x1e) | red (tolerated, inert) |
+| FS-bind word @0x78c (0x6c0->0x6c1) | red (tolerated, INERT - the stream word is NOT the live FS bind; the bind lives in setup-built pipeline state) |
+| zero tail (0x6c0..0x7cd) | **POISON** |
+| zero tail cluster (0x780..0x7cb) | **POISON** |
+| zero opcode block `11 03 00000000` @0x7a0 (6B) | **POISON** |
+| `11 03`->`11 04` @0x7a1 | red (tolerated) |
+| `11 01` operand @0x7b1 (02->04) | red (tolerated) |
+| c3-table first entry XX (06->07, rule kept) @0x6c8 | red (tolerated) |
+| short-stream a3 block u32 @+0x82 (0x10->0x20) | **POISON** |
+| short-stream a3 block u16 @+0x86 (0x30->0x40) | red (tolerated) |
+| short-stream a3 block u32 @+0x82 (0x10->0x00) | **POISON** |
+
+**Conclusions:**
+1. BOTH streams are consumed during replay; corrupting framing/opcodes
+   aborts the draw entirely (poison signature = no tile transaction ->
+   resolve skipped -> heap reads at allocation zeros, same as the FS
+   no-gate case).
+2. The grammar is STRICT on opcodes/framing and the a3-block u32
+   (must be 0x10; 0x00 and 0x20 both poison), LENIENT on operand values
+   (sub/trail/handle-XX/11-01/11-03-sub/c3-XX/a3-u16 all tolerated
+   without visible change). The probed value fields are inert FOR THIS
+   DRAW - the triangle's live semantics ride in the SETUP sequence
+   (kext-built pipeline state) + resource contents (shader code slots,
+   vertex payload, RT views), which is exactly where every dxdirect
+   authoring proof to date landed (FS/VS code swaps, vertex rewrite).
+3. The stream word at long+0x78c (0x6c0) is NOT the live FS bind
+   (shifting it changes nothing) - corrects the earlier "binds FS by
+   offset word" reading; the real bind is setup-built state.
+
+### The app-level command vocabulary (both streams, decoded shape)
+
+Short stream (138B) full map:
+- 0x00: `11 05 a0 00 0f 00` (header cmd: P1=0x000f00a0), `11 07 00 01
+  00 00`, `11 19 60 00` (S=0x19)
+- 0x10: `04 00 41` (0x41 WALL), `1b 00 01`
+- 0x14: `09 15 04 80 20 30 00 50` (state-write: op 09, sub 0x15,
+  handle 0x30208004, trail 0x5000), `09 19 18 80 20 30 00 50`
+- 0x24: `00 d4` marker; 0x30: `00 d1` + `81 07 00 00` + `00 01 60 30`;
+  0x38: `00 d0` + `01 00 80 00` (d0/d1/d4 = section markers; the long
+  stream uses d6/d1/d0)
+- 0x4a: tail cluster (near-identical to long's 0x7a0 cluster):
+  `11 03 00000000 | 21 02 01 00 00 08 00 00 | 11 01 00 04 00 00 |
+  2b 01 01 03 00 40 01 08 | 11 03 00 01 00 00 | 10 52 0d 00 ...`
+  (the long/short differ ONLY in the `11 01` operand: 02 vs 04 - inert)
+- 0x6c: `e3 00 14 10 02 00` + c3 table x3 (`c3 02 16 10 c3 04 18 10
+  c3 06 1a 10`, YY=XX+0x14 rule)
+- 0x7e: **`a3 00 01 00 | 10 00 00 00 | 30 00`** - the a3 PROGRAM block
+  (same 10 bytes as the library VS-container headers): u32=0x10 strict,
+  u16=0x30 free
+- 0x88: `08 04` end.
+
+Long stream (1998B): 3 units (0x240 each: header+0x41 wall+preambles
+(state 0x30208004 x2, `09 15` word, `29 65` trail 0x5000)+core chain
+(4x10B 0x29 + 4x8B 0x09, sub=(XX+0x39)-8i, trail=0x7070-16i, XX=0x24)
+@0x32) + tail: 8B @0x6c0 + c3 table x32 @0x6c8..0x747 (XX pattern:
+{06,08,00,02} then groups {42..48,3a..40,32..38,2a..30,22..28,1a..20,
+12..18,0a..10}) + `08 04` @0x748 + zeros + cluster @0x780..0x7cb
+(markers 00 d6/00 d1/00 d0, bind-word 0x78c=0x6c0 inert, opcodes 11/21/
+2b/10) + `08 04` @0x7cc.
+
+### Kext-side command grammar (offline RE, same session)
+
+- `AGXKernelCommand::parseAndValidate`: every kernel command = u64
+  header word (low u32 = command type) + payload; parser = {base, end,
+  cur}. Dispatch types seen: 3, 4, 0xb, 0xe, 0x10004 (3 = shared-event
+  family).
+- `AGXHardwareKernelCommand::parseAndValidate`: 192B fixed header
+  (copied q0..q19) + variable tail (u32 size @+0xac) + optional 16B
+  entry list (count @+0xa0); fields @+0xb4..+0xc8 OR-reduce <= 0x3ff.
+- Parser class set: Render/Compute/FastRender/SegmentResourceList/
+  SegmentResourceDescGroup/SharedEvent/MLEncoder/ResponsibleTaskIDs/
+  DropMDSID/VRRPatchComposite HardwareKernelCommand::parseAndValidate
+  (all virtual - no direct bl call sites).
+- Processing chain: processKernelCommand -> processRender /
+  processCompute / processFastRender -> processRenderSetup (AGX-
+  TACommandDescriptor + AGX3DCommandDescriptor) -> AGX3DWorkQueue::
+  submitCommand -> firmware. write3DRCEBufferSPMPhase = RCE encoder.
+- AGXCommandQueue OVERRIDES processSegmentKernelCommand (the
+  IOGPUFamily stub is virtual-shadowed) - segments ARE live on AGX.
+- Command-content VAs are NEVER captured: tri trap-aux +0x20 =
+  0x10535e4b0, compute (m6_add) trap-aux +0x20 = 0x1013050e0 - both
+  outside every dumped region (Metal-internal allocations). The
+  kernel-command wire format cannot be recovered from captures alone;
+  it needs runtime capture of command buffers or kext-side tracing.
+
+### Where the wall stands (sharper than ever)
+
+The stream is a FRAMING + a3 program-declaration skeleton; the live
+draw semantics ride in setup-built state + resources. Authoring a draw
+from scratch therefore needs: (1) the a3/c3 binding semantics (what
+resource the a3 block declares, how c3 entries map to NEW_RESOURCE
+objects), (2) the unit state-write semantics (which handles carry
+viewport/RT/geometry for a dynamic draw), (3) multi-draw/tail
+encoding. Next offline step: disassemble the kext stream parser (find
+the a3-magic/u32 validator and the c3-table consumer in AGXG18G) to
+pin (1)-(2) statically.

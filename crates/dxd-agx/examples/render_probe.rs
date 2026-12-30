@@ -18,13 +18,35 @@ const LIBRARY_VA: u64 = 0x104d0c000;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut patches: Vec<(usize, Vec<u8>)> = Vec::new();
+    // Patches against ANY memory region: --pmem ADDR=OFF=HEXBYTES[,OFF=HEX...]
+    // (ADDR selects the region; the library region defaults for --patch).
+    let mut pmem: Vec<(u64, Vec<(usize, Vec<u8>)>)> = Vec::new();
     for w in args.windows(2) {
-        if w[0] == "--patch" {
+        if w[0] == "--patch" || w[0] == "--pmem" {
+            let to_pmem = w[0] == "--pmem";
             for spec in w[1].split(',') {
-                let (off, bytes) = spec.split_once('=').unwrap_or_else(|| {
-                    panic!("bad --patch spec {spec}, want OFF=HEXBYTES")
-                });
-                let off = usize::from_str_radix(off.trim_start_matches("0x"), 16)
+                // --pmem spec: ADDR=OFF=HEXBYTES ; --patch spec: OFF=HEXBYTES
+                let (region, off_s, bytes) = if to_pmem {
+                    let mut it = spec.splitn(3, '=');
+                    let a = it.next().unwrap_or("");
+                    let o = it.next().unwrap_or("");
+                    let b = it.next().unwrap_or("");
+                    (
+                        u64::from_str_radix(a.trim_start_matches("0x"), 16)
+                            .expect("bad region address"),
+                        o,
+                        b,
+                    )
+                } else {
+                    let (o, b) = spec.split_once('=').unwrap_or_else(|| {
+                        panic!("bad --patch spec {spec}, want OFF=HEXBYTES")
+                    });
+                    (LIBRARY_VA, o, b)
+                };
+                if bytes.is_empty() {
+                    panic!("bad patch spec {spec}, want [ADDR=]OFF=HEXBYTES");
+                }
+                let off = usize::from_str_radix(off_s.trim_start_matches("0x"), 16)
                     .expect("bad offset");
                 let mut data = Vec::new();
                 let h = bytes.as_bytes();
@@ -37,7 +59,14 @@ fn main() {
                     .expect("bad hex"));
                     i += 2;
                 }
-                patches.push((off, data));
+                if to_pmem {
+                    match pmem.iter_mut().find(|(a, _)| *a == region) {
+                        Some((_, p)) => p.push((off, data)),
+                        None => pmem.push((region, vec![(off, data)])),
+                    }
+                } else {
+                    patches.push((off, data));
+                }
             }
         }
     }
@@ -62,9 +91,21 @@ fn main() {
                     applied += 1;
                 }
             }
+            for (region, rp) in &pmem {
+                if mem.address == *region {
+                    for (off, data) in rp {
+                        assert!(
+                            off + data.len() <= mem.data.len(),
+                            "pmem patch out of range in region {region:#x}"
+                        );
+                        mem.data[*off..*off + data.len()].copy_from_slice(data);
+                        applied += 1;
+                    }
+                }
+            }
         }
     }
-    eprintln!("applied {applied} patch(es) to the library region");
+    eprintln!("applied {applied} patch(es)");
 
     let events: Vec<CapEvent> = events
         .into_iter()
