@@ -6411,3 +6411,51 @@ Next: flip the backend + launch MC 26.3 against VK_ICD_FILENAMES=<ICD>
 and harvest the exact failure points as the build queue (swapchain/
 surface/features), then the synthesized-setup frontier for dynamic
 draws.
+
+## Minecraft 26.3 launch attempt: the LWJGL/MoltenVK bypass and the loader-injection plan (2026-12-30)
+
+The PrismLauncher instance "26.3" launches (MC 26.3 + Fabric 0.20.1 +
+Java 25 + LWJGL 3.4.3-snapshot). Backend selection is real:
+`preferredGraphicsBackend` in options.txt is a `PreferredGraphicsApi`
+enum (default/opengl/**vulkan**) consumed by RenderPearl's
+`VulkanBackend` (com.mojang.renderpearl.backend.vulkan, getName()
+"Vulkan"). The puremetal mod was disabled for the test (renamed
+.dxd-disabled, restored after); options.txt backed up to
+/tmp/options.txt.bak-dxd.
+
+**The integration-critical discovery**: LWJGL's macOS Vulkan natives
+ship **libMoltenVK.dylib itself** (lwjgl-vulkan-natives-macos-arm64
+jar), and RenderPearl calls `SDL_Vulkan_LoadLibrary(SharedLibrary
+.getPath())` on it — **MoltenVK is loaded as the driver directly; no
+Vulkan loader runs, no ICD enumeration happens, VK_ICD_FILENAMES is
+invisible to this path**. (Proof: the game reported
+"using drivers: 1.2.350 MoltenVK 1.4.2" with VK_ICD_FILENAMES set to
+the dxdirect manifest, while vulkaninfo with the same env saw ONLY
+"dxdirect G18G" — the brew loader honors the variable; LWJGL simply
+never uses a loader.)
+
+Consequence for dxdirect×Minecraft: the ICD must be reached through a
+real loader. Two injection points, in order of preference:
+1. **Swap the natives-jar payload**: replace the jar's
+   libMoltenVK.dylib with the brew Khronos loader bytes
+   (libvulkan.1.4.370.dylib) and sync the embedded .sha1 — then
+   SDL_Vulkan_LoadLibrary loads the loader, which honors
+   VK_ICD_FILENAMES -> dxdirect. LWJGL extracts natives to a
+   PERSISTENT cache (~/…/T/lwjgl_<user>/<version>/arm64/) that must be
+   cleared for re-extraction. First attempt: jar swapped (verified
+   sha1 c70b6008... = loader) + cache cleared, but the game STILL
+   extracted the ORIGINAL 3798016B MoltenVK — the source of the
+   re-extraction is under investigation (suspect: a second jar copy /
+   Prism library cache; find sweep running).
+2. **Fallback if 1 stalls**: a dxdirect-owned "libMoltenVK.dylib"
+   shim exporting the loader API surface (vkGetInstanceProcAddr etc.)
+   dispatching to our ICD — i.e. dxdirect impersonates the driver
+   LWJGL expects. Heavier, but fully under our control.
+
+Once a loader path works, the expected failure cascade (our ICD is
+deliberately minimal) becomes the build queue: device creation with
+the game's enabled feature bits, RenderPearl's FeatureSet requirements
+(Vulkan Portability Subset required; Wireframe/Calibrated Timestamps
+optional), VK_EXT_metal_surface for the SDL/cocoa window, swapchain,
+dynamic rendering (VK_KHR_dynamic_rendering in the game's extension
+list), push descriptors — each a concrete ICD work item.
