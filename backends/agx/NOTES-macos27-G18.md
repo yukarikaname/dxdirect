@@ -6146,3 +6146,68 @@ objects, heap views, stream refs) + resource contents. Proven live so
 far: shader code slots (FS green / VS half-triangle), vertex payload
 (centroid presets). Next: view/RT objects (size/format authoring ->
 render targets bigger than 8x8), then program-object fields.
+
+## RENDER-TARGET DIMENSIONS ARE AUTHORED: first resource-management capability GPU-proven (2026-12-30)
+
+### The discovery chain (all offline except the final probes)
+
+1. **Source found**: applegpu/experimental/metal_tri.m — the capture's
+   generating app: W=8, H=8 BGRA8Unorm shared texture (row_bytes=32,
+   buffer-backed), clear (0,0,0,1), red fragment, verts
+   {(-1,-1),(3,-1),(-1,3)} float2. Every captured constant now has a
+   source-level identity.
+2. **Variant capture**: built metal_tri_sz (TRI_W/TRI_H env), captured
+   16x9 -> tri16x9.cap. SAME total size (3304200B), SAME 29 regions,
+   SAME size histogram. Setup-call diff: only view coff offsets shift
+   (RT allocation layout: 8x8 RT=256B@+0x200 vs 16x9 RT=576B@+0x200)
+   and the queue-create path strings. **The dimensions are NOT in the
+   setup calls.**
+3. **Region content diff** (index-matched): res.16 (the 1MB region,
+   0x10f90c000 / 0x10fbbc000) header = **{u32 W, u32 H, u32 0, f32 1.0}**
+   (08/08 vs 10/09; the rest of 1MB zero). res.7 (shmem#2) carries two
+   more W/H pairs. shmem#1 magics are per-run (hash-ish: 2f4dbe6c vs
+   622a3053, record groups increment by 1). aux/snap/VA fields differ
+   per-run as expected. res.1 diff = the rendered pixels themselves.
+4. **shmem#2 record at 0x604** (the live one, mapped):
+   `[u32 0x0030c001][u32 0][u32 W][u32 H][u32 0x100000 (=1MB, the
+   res.16 allocation size)][u32 0][80 23 00][u16 0x0100]` — a surface
+   directory record describing res.16 with the RT dimensions.
+
+### GPU probes (one-shot, watchdog, fcoord gradient FS for visibility)
+
+The triangle is uniformly red, so dimension changes are invisible with
+the captured FS; the probes inject the authored fcoord FS (gradient
+vec4(x,y,x,y), 0-based integer coords — semantics re-confirmed at 4x4)
+so the rendered extent is unmistakable:
+
+| patch | result |
+|---|---|
+| res.16 W/H -> 4x4 only | FULL 8x8 gradient — res.16 header is NOT the live source |
+| shmem#2 0x60c/0x610 W/H -> 4x4 only | **4x4 gradient top-left + full-tile clear elsewhere — LIVE SOURCE** |
+| shmem#2 0x9b4/0x9b8 W/H -> 4x4 only | full 8x8 gradient — mirror/inert copy |
+| both shmem#2 pairs -> 4x4 | 4x4 gradient (same) |
+
+4x4 gradient decode: (0,0)=00000000, (x>=1,0)=ff00ff00 (B=R=x=255,
+G=A=y=0), (0,y>=1)=00ff00ff, (x>=1,y>=1)=ffffffff — exact fcoord
+semantics at the authored extent.
+
+**Clear behavior**: the kext clears the FULL tile at replay start
+(all 64 view pixels -> 000000ff) regardless of the authored WxH, then
+renders WxH on top. Authored dimensions therefore control the RENDER
+extent; the clear covers the tile.
+
+### What this unlocks (resource-management layer, first capability)
+
+dxdirect can now author the render-target dimensions of a replayed
+pass: patch shmem#2+0x60c/+0x610 (and optionally res.16's header +
+the view coff chain for larger extents). This is the ROADMAP's "M2
+next layer" first proof: an authored resource parameter, GPU-verified.
+
+Next candidates in the same record family: surface format (the
+0x0030c001 tag likely encodes type/format), clear color (not yet
+located — res.16's f32 1.0 at +0x0c may be the clear alpha), viewport
+separate from dimensions, and the 0x9b4 mirror's role.
+
+Tooling: cap_dump --calls (decoded NEW_RESOURCE requests, queue-create
+structs, TRAP0 snaps); metal_tri_sz variant builder pattern (env-sized
+RT -> differential capture).
