@@ -456,6 +456,34 @@ dx_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
     * Silicon MTLTexture max anisotropy is 16 (honest). */
    pProperties->limits.maxSamplerAnisotropy = 16;
    pProperties->limits.maxSamplerLodBias = 16;
+
+   /* Dimension/IO limits: the game's RenderTarget.createBuffers
+    * validates the window against maxImageDimension2D — zeros throw
+    * "size out of bounds (max. size: 0)" (crash report 21:52:17).
+    * Values: MoltenVK's Apple-Silicon reporting (maxTextureDimension
+    * 16384, maxTextureLayers 2048, Apple2-family fragment/tess caps). */
+   pProperties->limits.maxImageDimension1D = 16384;
+   pProperties->limits.maxImageDimension2D = 16384;
+   pProperties->limits.maxImageDimension3D = 2048;
+   pProperties->limits.maxImageDimensionCube = 16384;
+   pProperties->limits.maxTexelBufferElements = 16384 * 4096;
+   pProperties->limits.maxTessellationGenerationLevel = 64;
+   pProperties->limits.maxSampleMaskWords = 1;
+   pProperties->limits.maxVertexInputAttributes = 31;
+   pProperties->limits.maxVertexInputBindings = 31;
+   pProperties->limits.maxVertexInputBindingStride = 65536;
+   pProperties->limits.maxVertexInputAttributeOffset = 65535;
+   pProperties->limits.maxVertexOutputComponents = 64;
+   pProperties->limits.maxFragmentOutputAttachments = 8;
+   pProperties->limits.maxFragmentInputComponents = 124;
+   pProperties->limits.pointSizeRange[0] = 1.0f;
+   pProperties->limits.pointSizeRange[1] = 511.0f;
+   pProperties->limits.lineWidthRange[0] = 1.0f;
+   pProperties->limits.lineWidthRange[1] = 8.0f;
+   pProperties->limits.subPixelPrecisionBits = 4;
+   pProperties->limits.subTexelPrecisionBits = 4;
+   pProperties->limits.mipmapPrecisionBits = 4;
+   pProperties->limits.maxStorageBufferRange = 256u * 1024u * 1024u;
    pProperties->limits.maxViewports = 16;
    pProperties->limits.maxCombinedClipAndCullDistances = 8;
 }
