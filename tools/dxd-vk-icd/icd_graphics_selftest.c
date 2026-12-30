@@ -11,10 +11,13 @@
  *      vertex plain, fragment with --fs-epilog --no-promote)
  *   -> graphics pipeline (triangle list)
  *   -> command buffer: begin render pass, bind pipeline, bind vertex
- *      buffer, draw(3,1,0,0), end
- *   -> negative check: vkQueueSubmit with a recorded draw fails closed
- *      (VK_ERROR_INITIALIZATION_FAILED) until the template-engine replay
- *      wiring lands
+ *      buffer (fullscreen-triangle vertices written into its mapped
+ *      memory), draw(3,1,0,0), end
+ *   -> vkQueueSubmit through the template engine (RenderTemplate replay:
+ *      authored clear/format/extent/shaders/geometry -> GPU render ->
+ *      resolved view copied into the image's bound memory)
+ *   -> pixel verification: the authored green fragment shader must paint
+ *      all 64 BGRA8 pixels 00 ff 00 ff
  *   -> destroy everything
  *
  * Usage: VK_ICD_FILENAMES=$PWD/build/dxdirect.json \
@@ -278,6 +281,15 @@ int main(int argc, char **argv)
          },
          NULL, &vmem));
    CHECK(vkBindBufferMemory(dev, vbuf, vmem, 0));
+   /* Write the fullscreen-triangle vertices (the ICD reads them from the
+    * buffer's host backing at submit). */
+   {
+      float *vptr = NULL;
+      CHECK(vkMapMemory(dev, vmem, 0, 256, 0, (void **)&vptr));
+      const float tri[6] = {-1.f, -1.f, 3.f, -1.f, -1.f, 3.f};
+      memcpy(vptr, tri, sizeof(tri));
+      vkUnmapMemory(dev, vmem);
+   }
 
    /* Command buffer recording. */
    VkCommandPool pool = VK_NULL_HANDLE;
@@ -318,28 +330,47 @@ int main(int argc, char **argv)
    CHECK(vkEndCommandBuffer(cmd));
    printf("command buffer recorded (render pass + triangle draw)\n");
 
-   /* Negative check: submit with a recorded draw must fail closed until
-    * the replay engine lands. */
+   /* Submit through the template engine: the recorded triangle (authored
+    * green fragment shader + authored fullscreen vertices) must render and
+    * the resolved view must land in the image's bound memory. */
    VkFence fence = VK_NULL_HANDLE;
    CHECK(vkCreateFence(dev, &(VkFenceCreateInfo){
              .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
          },
          NULL, &fence));
-   VkResult sub_rc = vkQueueSubmit(queue, 1,
+   CHECK(vkQueueSubmit(queue, 1,
          &(VkSubmitInfo){
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .commandBufferCount = 1,
             .pCommandBuffers = &cmd,
          },
-         fence);
-   if (sub_rc != VK_ERROR_INITIALIZATION_FAILED) {
-      fprintf(stderr,
-              "FAIL: graphics submit should fail closed, got %d\n", (int)sub_rc);
-      failures++;
-   } else {
-      printf("graphics submit fails closed as expected (engine pending)\n");
+         fence));
+   printf("graphics submit OK (template engine rendered)\n");
+   CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 10000000));
+
+   /* Pixel verification: const_frag is vec4(0,1,0,1) (green) and the
+    * vertex shader covers the full viewport, so every one of the 64 BGRA8
+    * pixels must be 00 ff 00 ff. */
+   {
+      void *iptr = NULL;
+      CHECK(vkMapMemory(dev, mem, 0, reqs.size, 0, &iptr));
+      const uint8_t *px = (const uint8_t *)iptr;
+      int green = 0;
+      for (uint32_t i = 0; i + 3 < 8 * 8 * 4; i += 4)
+         if (px[i] == 0x00 && px[i + 1] == 0xff && px[i + 2] == 0x00 &&
+             px[i + 3] == 0xff)
+            green++;
+      printf("image pixels: %d/64 green (00 ff 00 ff BGRA8)\n", green);
+      if (green != 64) {
+         fprintf(stderr, "FAIL: expected 64/64 green, got %d\n", green);
+         fprintf(stderr, "first 16 pixels:");
+         for (uint32_t i = 0; i < 64; i += 4)
+            fprintf(stderr, " %02x%02x%02x%02x", px[i], px[i+1], px[i+2], px[i+3]);
+         fprintf(stderr, "\n");
+         failures++;
+      }
+      vkUnmapMemory(dev, mem);
    }
-   vkWaitForFences(dev, 1, &fence, VK_TRUE, 1000000);
 
    vkDestroyFence(dev, fence, NULL);
    vkFreeCommandBuffers(dev, pool, 1, &cmd);

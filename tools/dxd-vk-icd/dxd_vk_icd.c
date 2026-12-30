@@ -366,6 +366,69 @@ typedef struct dx_vk_compute {
 
 static dx_vk_compute g_compute = {0};
 
+/* ------------------------------------------------------------------ */
+/* libdxd template-engine ABI (the replay graphics path): the         */
+/* RenderTemplate carrier map behind dxd_template_* (dxd-ffi).        */
+/* DXD_TRI_CAP overrides the baked-in capture path.                   */
+/* ------------------------------------------------------------------ */
+
+/* Defined in the compute-ABI section below. */
+static void dx_resolve_path(char *out, size_t out_sz, const char *env,
+                            const char *rel);
+
+#ifndef DXD_TRI_CAP_DEFAULT
+#define DXD_TRI_CAP_DEFAULT "../../backends/agx/refs/tri_m6.cap"
+#endif
+
+typedef struct dx_vk_template {
+   int (*open)(const char *, void **);
+   int (*author)(void *, uint32_t, uint32_t, const float *, int32_t,
+                 const uint8_t *, size_t, const uint8_t *, size_t,
+                 const float *);
+   int (*render_view)(void *, uint8_t *, size_t);
+   void (*close)(void *);
+   int loaded;
+} dx_vk_template;
+
+static dx_vk_template g_template = {0};
+
+/* Process-wide template session. NOTE: the Khronos loader hands
+ * vkGetDeviceQueue a WRAPPED VkDevice (dispatch magic at [handle]), so
+ * the device struct cannot host per-device engine state; this ICD
+ * enumerates exactly one physical device, so one session is correct. */
+static void *g_template_session = NULL;
+
+static void
+dx_template_load(void)
+{
+   if (g_template.loaded)
+      return;
+   g_template.loaded = 1;
+   char libpath[1024];
+   dx_resolve_path(libpath, sizeof(libpath), "DXD_LIB",
+                   "../../target/debug/libdxd.dylib");
+   void *h = dlopen(libpath, RTLD_NOW);
+   if (!h) {
+      fprintf(stderr,
+              "dxd-vk: dlopen libdxd for template ABI (%s): %s - graphics "
+              "submit will fail closed\n",
+              libpath, dlerror());
+      return;
+   }
+   g_template.open = (int (*)(const char *, void **))dlsym(h, "dxd_template_open");
+   g_template.author = (int (*)(void *, uint32_t, uint32_t, const float *,
+                                int32_t, const uint8_t *, size_t,
+                                const uint8_t *, size_t, const float *))
+      dlsym(h, "dxd_template_author");
+   g_template.render_view =
+      (int (*)(void *, uint8_t *, size_t))dlsym(h, "dxd_template_render_view");
+   g_template.close = (void (*)(void *))dlsym(h, "dxd_template_close");
+   if (!g_template.open || !g_template.author || !g_template.render_view ||
+       !g_template.close) {
+      fprintf(stderr, "dxd-vk: template ABI incomplete in libdxd\n");
+   }
+}
+
 /* Directory containing this ICD dylib (cwd-independent runtime default
  * resolution; DXD_LIB / DXD_AGX3C env vars override). */
 static const char *
@@ -393,6 +456,10 @@ dx_resolve_path(char *out, size_t out_sz, const char *env,
    const char *e = getenv(env);
    if (e && e[0]) {
       snprintf(out, out_sz, "%s", e);
+      return;
+   }
+   if (rel[0] == '/') {
+      snprintf(out, out_sz, "%s", rel);
       return;
    }
    const char *dir = dx_self_dir();
@@ -600,6 +667,34 @@ dx_GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice,
 
 typedef struct dx_vk_device dx_vk_device; /* defined in the device section */
 
+/* Memory/buffer objects (defined early: the graphics submit path in
+ * QueueSubmit reads buffer backings). Apple silicon unified memory: the
+ * backing is host mmap; GPU visibility through the AGX kext lands with
+ * the real allocator. All signatures device-first per 1.4.370. */
+#define DX_MEM_ALIGN 256u
+
+typedef struct dx_vk_device_memory {
+   uint8_t *base;    /* mmap'd host backing */
+   size_t size;
+   int mapped;
+   void *map_ptr;
+   uint32_t memory_type;
+} dx_vk_device_memory;
+
+typedef struct dx_vk_buffer {
+   uint64_t size;
+   VkBufferUsageFlags usage;
+   dx_vk_device_memory *memory;
+   uint64_t mem_offset;
+   int bound;
+} dx_vk_buffer;
+
+static uint64_t
+dx_round_up(uint64_t v, uint64_t a)
+{
+   return (v + a - 1) & ~((uint64_t)a - 1);
+}
+
 typedef struct dx_vk_command_pool {
    dx_vk_device *device;
 } dx_vk_command_pool;
@@ -627,6 +722,7 @@ typedef struct dx_vk_command_buffer {
    VkRect2D scissor;
    float clear_color[4];
    int has_clear;
+   int pass_active; /* between Begin/EndRenderPass (draws require it) */
    uint64_t vertex_buffer; /* VkBuffer handle at slot 0 */
    uint64_t vertex_offset;
    uint32_t vertex_count;
@@ -815,8 +911,12 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint bindPoint,
                    VkPipeline pipeline)
 {
-   (void)commandBuffer; (void)bindPoint; (void)pipeline;
-   /* The built-in workload mapping needs no bind. */
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   if (!cb || !cb->begun || cb->ended)
+      return;
+   if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      cb->pipeline = (dx_vk_graphics_pipeline *)pipeline;
+   /* COMPUTE bind: the built-in workload mapping needs no record. */
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -826,21 +926,125 @@ dx_QueueSubmit(VkQueue queue, uint32_t submitCount,
    (void)queue;
    dx_vk_fence *f = (dx_vk_fence *)fence;
 
-   /* Graphics draws are recorded but the replay engine is not wired into
-    * submit yet (next increment): fail closed rather than fake success. */
+   /* Graphics path: replay the authored pass through the template engine
+    * (v0: exactly one recorded 3-vertex triangle draw). The engine is the
+    * GPU-proven replay path (NOTES 2026-12-30 carrier map): author the
+    * capture template with the recorded clear/format/extent/shaders/
+    * geometry, render once, copy the resolved view into the framebuffer
+    * image's bound host memory. */
    {
-      int drawn = 0;
-      for (uint32_t i = 0; i < submitCount && !drawn; i++) {
-         for (uint32_t j = 0; j < pSubmits[i].commandBufferCount && !drawn; j++) {
+      dx_vk_command_buffer *dcb = NULL;
+      for (uint32_t i = 0; i < submitCount && !dcb; i++) {
+         for (uint32_t j = 0; j < pSubmits[i].commandBufferCount && !dcb; j++) {
             dx_vk_command_buffer *cb =
                (dx_vk_command_buffer *)pSubmits[i].pCommandBuffers[j];
             if (cb && (cb->drawn || cb->draw_invalid))
-               drawn = 1;
+               dcb = cb;
          }
       }
-      if (drawn) {
-         fprintf(stderr, "dxd-vk: graphics submit not wired yet (template engine lands next)\n");
-         return VK_ERROR_INITIALIZATION_FAILED;
+      if (dcb) {
+         int dbg = getenv("DXD_VK_DEBUG") != NULL;
+         if (dcb->draw_invalid || !dcb->framebuffer ||
+             !dcb->pipeline || !dcb->pass) {
+            fprintf(stderr, "dxd-vk: graphics submit: incomplete recording\n");
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         dx_vk_framebuffer *fb = dcb->framebuffer;
+         dx_vk_image_view *view = fb->views[0];
+         dx_vk_image *img = view ? view->image : NULL;
+         if (dbg) fprintf(stderr,
+                          "dxd-vk: submit[trace] fb=%p img=%p pipeline=%p\n",
+                          (void *)fb, (void *)img, (void *)dcb->pipeline);
+         if (!img || !img->bound || !img->memory || !img->memory->base) {
+            fprintf(stderr, "dxd-vk: graphics submit: image not bound\n");
+            return VK_ERROR_MEMORY_MAP_FAILED;
+         }
+         size_t bytes = (size_t)fb->width * (size_t)fb->height * 4u;
+         if (bytes == 0 || bytes > 65536) {
+            fprintf(stderr, "dxd-vk: graphics submit: extent %ux%u unsupported\n",
+                    fb->width, fb->height);
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         /* Vertex data: 24 bytes from the bound vertex buffer's host
+          * backing (mapped or raw base — same memory). */
+         float verts[6] = {-1.f, -1.f, 3.f, -1.f, -1.f, 3.f};
+         dx_vk_buffer *vb =
+            (dx_vk_buffer *)(uintptr_t)dcb->vertex_buffer;
+         if (vb && vb->bound && vb->memory && vb->memory->base) {
+            uint8_t *src = vb->memory->base + vb->mem_offset +
+                           dcb->vertex_offset;
+            if (dcb->vertex_offset + 24 <= vb->size)
+               memcpy(verts, src, sizeof(verts));
+            else {
+               fprintf(stderr, "dxd-vk: graphics submit: vertex buffer too small\n");
+               return VK_ERROR_INITIALIZATION_FAILED;
+            }
+         } else {
+            fprintf(stderr, "dxd-vk: graphics submit: no vertex buffer bound\n");
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         dx_template_load();
+         if (dbg) fprintf(stderr, "dxd-vk: submit[trace] template loaded "
+                          "open=%p author=%p render=%p\n",
+                          (void *)g_template.open, (void *)g_template.author,
+                          (void *)g_template.render_view);
+         if (!g_template.open || !g_template.author ||
+             !g_template.render_view) {
+            fprintf(stderr, "dxd-vk: template ABI unavailable; submit fails\n");
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         if (!g_template_session) {
+            char cap[1024];
+            dx_resolve_path(cap, sizeof(cap), "DXD_TRI_CAP",
+                            DXD_TRI_CAP_DEFAULT);
+            void *ts = NULL;
+            int orc = g_template.open(cap, &ts);
+            if (orc != 0 || !ts) {
+               fprintf(stderr, "dxd-vk: dxd_template_open(%s) rc=%d\n", cap, orc);
+               return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            g_template_session = ts;
+            if (dbg) fprintf(stderr, "dxd-vk: submit[trace] template opened %p\n", ts);
+         }
+         float clear[4] = {dcb->clear_color[0], dcb->clear_color[1],
+                           dcb->clear_color[2], dcb->clear_color[3]};
+         dx_vk_graphics_pipeline *gp = dcb->pipeline;
+         int arc = g_template.author(g_template_session, fb->width,
+                                     fb->height, clear,
+                                     (int32_t)dcb->pass->attachments[0].format,
+                                     gp->vs_agx3d, gp->vs_size,
+                                     gp->fs_agx3d, gp->fs_size, verts);
+         if (dbg) fprintf(stderr, "dxd-vk: submit[trace] author done rc=%d\n", arc);
+         if (arc != 0) {
+            fprintf(stderr, "dxd-vk: template author failed rc=%d\n", arc);
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         uint8_t *viewbuf = calloc(1, bytes);
+         if (!viewbuf)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         int rrc = g_template.render_view(g_template_session, viewbuf,
+                                          bytes);
+         if (dbg) fprintf(stderr, "dxd-vk: submit[trace] render_view rc=%d\n", rrc);
+         if (rrc != 0) {
+            fprintf(stderr, "dxd-vk: template render failed rc=%d\n", rrc);
+            free(viewbuf);
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
+         if (img->mem_offset + bytes > img->memory->size) {
+            fprintf(stderr, "dxd-vk: image memory too small for %zu bytes\n", bytes);
+            free(viewbuf);
+            return VK_ERROR_MEMORY_MAP_FAILED;
+         }
+         if (dbg) fprintf(stderr, "dxd-vk: submit[trace] copying %zu bytes to image\n", bytes);
+         memcpy(img->memory->base + img->mem_offset, viewbuf, bytes);
+         free(viewbuf);
+         if (dbg) fprintf(stderr, "dxd-vk: submit[trace] done\n");
+         if (getenv("DXD_VK_DEBUG"))
+            fprintf(stderr, "dxd-vk: graphics submit rendered %ux%u into the image\n",
+                    fb->width, fb->height);
+         if (f)
+            f->signaled = 1;
+         return VK_SUCCESS;
       }
    }
 
@@ -1212,29 +1416,6 @@ dx_DestroyPipeline(VkDevice device, VkPipeline pipeline,
 /* All signatures are device-first per the installed 1.4.370 header.  */
 /* ------------------------------------------------------------------ */
 
-#define DX_MEM_ALIGN 256u
-
-typedef struct dx_vk_device_memory {
-   uint8_t *base;    /* mmap'd host backing */
-   size_t size;
-   int mapped;
-   void *map_ptr;
-   uint32_t memory_type;
-} dx_vk_device_memory;
-
-typedef struct dx_vk_buffer {
-   uint64_t size;
-   VkBufferUsageFlags usage;
-   dx_vk_device_memory *memory;
-   uint64_t mem_offset;
-   int bound;
-} dx_vk_buffer;
-
-static uint64_t
-dx_round_up(uint64_t v, uint64_t a)
-{
-   return (v + a - 1) & ~((uint64_t)a - 1);
-}
 
 static VKAPI_ATTR VkResult VKAPI_CALL
 dx_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
@@ -1645,6 +1826,7 @@ dx_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
       return;
    cb->pass = rp;
    cb->framebuffer = fb;
+   cb->pass_active = 1;
    cb->has_clear = 0;
    if (pBeginInfo->clearValueCount > 0 && pBeginInfo->pClearValues) {
       const float *c = pBeginInfo->pClearValues[0].color.float32;
@@ -1670,9 +1852,10 @@ dx_CmdEndRenderPass(VkCommandBuffer commandBuffer)
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended || !cb->pass)
       return;
-   /* End of the RENDER PASS, not of the command buffer: drop the pass
-    * (later draws fail closed) but leave cb->ended for EndCommandBuffer. */
-   cb->pass = NULL;
+   /* End of the RENDER PASS, not of the command buffer: deactivate the
+    * pass (later draws fail closed) but keep the pass/framebuffer
+    * records — submit reads the attachment format and extent from them. */
+   cb->pass_active = 0;
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -1699,7 +1882,7 @@ dx_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended)
       return;
-   if (!cb->pipeline || !cb->pass || !cb->framebuffer) {
+   if (!cb->pipeline || !cb->pass || !cb->framebuffer || !cb->pass_active) {
       cb->draw_invalid = 1;
       return;
    }

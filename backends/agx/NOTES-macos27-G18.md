@@ -6348,3 +6348,66 @@ pipeline bytes, render, copy the view into every bound image memory.
 The 8x8 view is the capture's fixed resolve window; RT sizes beyond it
 need the view-coff chain authoring (setup-call coff shifts, seen in
 the 16x9 differential) — step 3.
+
+## ICD graphics submit ENGINE WIRED: full Vulkan chain renders authored green 64/64 (2026-12-30)
+
+The template engine now sits behind vkQueueSubmit. The complete chain
+runs on the M6:
+
+  Vulkan app (icd_graphics_selftest) -> Khronos loader -> ICD
+  -> agx3c compiles VS (1228B SPIR-V -> 168B AGX3d) + FS (352B ->
+  78B epilog-linked, --fs-epilog --no-promote) in-process
+  -> command recording (render pass, pipeline bind, vertex buffer,
+  draw(3,1,0,0))
+  -> vkQueueSubmit -> dxd_template_open/author/render_view (dxd-ffi
+  template ABI over libdxd.dylib)
+  -> RenderTemplate carrier patches (RT size/clear/format in shmem#2 +
+  res.13; VS@library+0x780, FS@library+0x6c0; vertices@heap+0x800)
+  -> RenderSession replay -> GPU render -> view readback -> copy into
+  the VkImage's bound memory
+  -> **image pixels: 64/64 green (00 ff 00 ff BGRA8)** — the authored
+  fragment shader's exact colour, through the full Vulkan path.
+
+Both selftests PASS (graphics + compute); workspace green; vulkaninfo
+enumerates. dxd.h carries the template ABI declarations.
+
+### Bugs found on the way (all fixed; each would bite real apps)
+
+1. **The loader hands vkGetDeviceQueue a WRAPPED VkDevice** (dispatch
+   magic 0x10aded040410aded at [handle]) — device-hosted engine state
+   was garbage (segfault in set_rt_size reading a fake shmem_vas). The
+   compute path never noticed because it ignores the queue. Fix: the
+   template session is process-wide (single-device ICD; documented).
+2. **CmdEndRenderPass must not set cb->ended** (that is
+   EndCommandBuffer's flag); pass_active flag added, pass/framebuffer
+   records persist for submit.
+3. **CmdBindPipeline was a stub** — graphics binds now record.
+4. **library_region size-matching picked the WRONG region**: the capture
+   holds TWO type-0x430 program regions — the 0x6c000 float-data region
+   (0x10f8a0000) and the 0x10000 shader library (0x104d0c000). The
+   library is now content-pinned: VS container magic `a3 00 01 00` at
+   region+0x740.
+5. dx_resolve_path: absolute baked-in rel paths pass through unchanged
+   (previously dir-prefixed into garbage); DXD_TRI_CAP default baked
+   relative.
+
+### Minecraft target confirmed on this machine (acquisition unblocked)
+
+PrismLauncher (homebrew + ~/Library/Application Support/PrismLauncher)
+holds instance **"26.3"** — the exact version with the Vulkan graphic
+API — with Microsoft account credentials in Prism's store (never read
+into the repo/logs) and the game already launched once (Dec 29 log):
+MC 26.3 + Fabric 0.20.1 + Java 25 (Microsoft, Prism-managed) + LWJGL
+3.4.3-snapshot **including lwjgl-vulkan/vma/shaderc natives**. The
+Dec 29 run used the **puremetal 1.1.1 mod** (Metal backend); the log
+shows MC probing "FeatureSet [Vulkan Portability Subset]" — the Vulkan
+path exists in this build. options.txt carries
+`preferredGraphicsBackend:"default"` — the backend selector to flip for
+dxdirect runs (with puremetal disabled). Full launch command recovered
+from Prism's log (NewLaunch.jar EntryPoint + full classpath +
+-XstartOnFirstThread + instance natives).
+
+Next: flip the backend + launch MC 26.3 against VK_ICD_FILENAMES=<ICD>
+and harvest the exact failure points as the build queue (swapchain/
+surface/features), then the synthesized-setup frontier for dynamic
+draws.

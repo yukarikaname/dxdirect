@@ -404,3 +404,40 @@ size_t dxd_compute_output_len(const DxdComputeSession *session);
 
 /* Close the session. */
 void dxd_compute_close(DxdComputeSession *session);
+
+/* ------------------------------------------------------------------ */
+/* Template-engine graphics ABI (macOS/AGX): the replay render path   */
+/* behind the Vulkan ICD's graphics submit (NOTES 2026-12-30 carrier  */
+/* map). Author one render pass (RT size, clear color, pixel format,  */
+/* agx3c-compiled VS/FS machine code, clip-space triangle) into the   */
+/* capture template, render it once on the GPU, and read back the     */
+/* resolved output view. Opaque handle; not thread-safe.              */
+/* ------------------------------------------------------------------ */
+
+typedef struct DxdTemplateSession DxdTemplateSession;
+
+/* Open a template session from a raw capture file (tri_m6.cap shape).
+ * No GPU work. Returns 0 on success. */
+int dxd_template_open(const char *cap_path, DxdTemplateSession **session);
+
+/* Author one replayed render pass. `format` is VK_FORMAT_B8G8R8A8_UNORM
+ * (44) or VK_FORMAT_R8G8B8A8_UNORM (37); `vs`/`vs_len` the agx3c-compiled
+ * vertex code (<= 192 bytes); `fs`/`fs_len` the epilog-linked fragment
+ * code (<= 128 bytes, NULL keeps the captured FS); `clear`/`verts` are
+ * float arrays (4 and 6). Returns 0 on success. */
+int dxd_template_author(DxdTemplateSession *session, uint32_t width,
+                        uint32_t height, const float *clear, int32_t format,
+                        const uint8_t *vs, size_t vs_len, const uint8_t *fs,
+                        size_t fs_len, const float *verts);
+
+/* Render the authored pass once (synchronous: execute, fixed 100 ms
+ * window, read back) and copy the resolved output view (output heap
+ * +0x200) into `buf` (`len` bytes, <= 64 KiB). Returns 0 on success. */
+int dxd_template_render_view(DxdTemplateSession *session, uint8_t *buf,
+                             size_t len);
+
+/* 1 when `format` maps to a known surface format. */
+int dxd_template_format_known(int32_t format);
+
+/* Close the session. */
+void dxd_template_close(DxdTemplateSession *session);

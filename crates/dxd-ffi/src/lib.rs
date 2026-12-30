@@ -1924,3 +1924,295 @@ mod compute_ffi {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Template-engine template FFI (macOS AGX graphics, v0).
+//
+// Bridges the render_template carrier map (NOTES 2026-12-30) to C callers
+// (the dxdirect Vulkan ICD): open a capture template, author the render
+// pass parameters + shader code + geometry, render once on the GPU, and
+// read back the resolved 8x8 output view.
+//
+// Lifecycle: dxd_template_open -> dxd_template_author (repeatable) ->
+// dxd_template_render_view (repeatable) -> dxd_template_close. A single
+// handle is not thread-safe.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod template_ffi {
+    use super::{
+        guard, set_last_error, DXD_ERR_BACKEND, DXD_ERR_INVALID_ARGUMENT,
+    };
+    use dxd_agx::render_template::RenderTemplate;
+    use std::ffi::c_int;
+
+    /// FS code slot inside the shader-library region.
+    const LIB_FS_OFFSET: usize = 0x6c0;
+    /// Live VS unit inside the library region.
+    const LIB_VS_OFFSET: usize = 0x780;
+    /// VS code region capacity (up to the next container at +0x840).
+    const LIB_VS_CAPACITY: usize = 0xc0;
+    /// FS slot capacity (up to the VS container at +0x740).
+    const LIB_FS_CAPACITY: usize = 0x80;
+    /// The resolved 8x8 BGRA8 view lives at output-heap +0x200 (view #05).
+    const VIEW_OFFSET: usize = 0x200;
+
+    /// Opaque template-engine handle (owned by the library).
+    pub struct DxdTemplateSession {
+        pub template: RenderTemplate,
+    }
+
+    /// SAFETY: the handle is exclusively owned by the caller per the
+    /// documented lifecycle, so a mutable reference aliasing it is sound.
+    unsafe fn session_ref<'a>(
+        p: *mut DxdTemplateSession,
+    ) -> Result<&'a mut DxdTemplateSession, c_int> {
+        if p.is_null() {
+            set_last_error("null template session handle");
+            return Err(DXD_ERR_INVALID_ARGUMENT);
+        }
+        Ok(unsafe { &mut *p })
+    }
+
+    /// Locate the captured shader-library region. Content-pinned: the
+    /// library carries the VS container magic (`a3 00 01 00`) at +0x740
+    /// and the FS code slot at +0x6c0. (Size/type alone is NOT unique —
+    /// the capture also holds a 0x6c000 float-data region of the same
+    /// program type; NOTES 2026-12-30 "shader-library region structure".)
+    fn library_region(t: &RenderTemplate) -> Result<u64, c_int> {
+        for res in &t.resources {
+            if res.request.type_code != dxd_agx::render_template::TYPE_PROGRAM
+                || res.reply.gpu_va == 0
+            {
+                continue;
+            }
+            if let Some(region) =
+                t.regions.iter().find(|r| r.address == res.reply.gpu_va)
+            {
+                if region.data.len() > LIB_VS_OFFSET + 4
+                    && region.data[0x740..0x744] == [0xa3, 0x00, 0x01, 0x00]
+                {
+                    return Ok(res.reply.gpu_va);
+                }
+            }
+        }
+        set_last_error("dxd_template: no shader-library region in capture");
+        Err(DXD_ERR_BACKEND)
+    }
+
+    /// Open a template session from a raw capture file (tri_m6.cap shape:
+    /// 44 setup calls, 26 regions, one TRAP0). No GPU work happens here.
+    ///
+    /// # Safety
+    /// `cap_path` is a NUL-terminated path; `session` must be null or an
+    /// uninitialized pointer slot.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_template_open(
+        cap_path: *const std::ffi::c_char,
+        session: *mut *mut DxdTemplateSession,
+    ) -> c_int {
+        guard(|| {
+            if cap_path.is_null() || session.is_null() {
+                set_last_error("dxd_template_open: null argument");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            let path = unsafe { std::ffi::CStr::from_ptr(cap_path) }
+                .to_str()
+                .map_err(|_| {
+                    set_last_error("dxd_template_open: non-UTF8 path");
+                    DXD_ERR_INVALID_ARGUMENT
+                })?;
+            let raw = std::fs::read(path).map_err(|e| {
+                set_last_error(&format!("dxd_template_open: read {path}: {e}"));
+                DXD_ERR_BACKEND
+            })?;
+            let template = RenderTemplate::from_capture(&raw).map_err(|e| {
+                set_last_error(&format!("dxd_template_open: {e}"));
+                DXD_ERR_BACKEND
+            })?;
+            let boxed = Box::into_raw(Box::new(DxdTemplateSession { template }));
+            unsafe { *session = boxed };
+            Ok(())
+        })
+    }
+
+    /// Author one replayed render pass (all parameters from the carrier
+    /// map, NOTES 2026-12-30):
+    ///
+    /// - `width`/`height`: RT dimensions (shmem#2 surface record; 1..4096)
+    /// - `clear`: RGBA float4 clear color (PipelineState live copy)
+    /// - `format`: VK_FORMAT_B8G8R8A8_UNORM (44) or VK_FORMAT_R8G8B8A8_UNORM
+    ///   (37) — the surface-descriptor format byte
+    /// - `vs`/`vs_len`: agx3c-compiled vertex machine code (≤ 192 bytes,
+    ///   patched at library+0x780); required
+    /// - `fs`/`fs_len`: agx3c-compiled fragment machine code (epilog
+    ///   linked, ≤ 128 bytes, patched at library+0x6c0); NULL keeps the
+    ///   captured FS
+    /// - `verts`: six f32 (three float2 clip-space positions) rewritten
+    ///   into the output-heap vertex slot
+    ///
+    /// # Safety
+    /// `session` live; `vs`/`fs` (when non-null) readable for their lengths;
+    /// `clear`/`verts` readable arrays.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_template_author(
+        session: *mut DxdTemplateSession,
+        width: u32,
+        height: u32,
+        clear: *const f32,
+        format: i32,
+        vs: *const u8,
+        vs_len: usize,
+        fs: *const u8,
+        fs_len: usize,
+        verts: *const f32,
+    ) -> c_int {
+        guard(|| {
+            let s = unsafe { session_ref(session)? };
+            if width == 0 || height == 0 || width > 4096 || height > 4096 {
+                set_last_error("dxd_template_author: extent out of range");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            if clear.is_null() || verts.is_null() || vs.is_null() {
+                set_last_error("dxd_template_author: null clear/verts/vs");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            if vs_len == 0 || vs_len > LIB_VS_CAPACITY {
+                set_last_error("dxd_template_author: vs length out of range");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            if !fs.is_null() && (fs_len == 0 || fs_len > LIB_FS_CAPACITY) {
+                set_last_error("dxd_template_author: fs length out of range");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            let t = &mut s.template;
+
+            t.set_rt_size(width, height)
+                .map_err(|e| {
+                    set_last_error(&format!("dxd_template_author: {e}"));
+                    DXD_ERR_BACKEND
+                })?;
+
+            let clr = unsafe { std::slice::from_raw_parts(clear, 4) };
+            t.set_clear_color(clr[0], clr[1], clr[2], clr[3])
+                .map_err(|e| {
+                    set_last_error(&format!("dxd_template_author: {e}"));
+                    DXD_ERR_BACKEND
+                })?;
+
+            let fmt = match format {
+                44 => dxd_agx::render_template::PixelFormat::Bgra8Unorm,
+                37 => dxd_agx::render_template::PixelFormat::Rgba8Unorm,
+                _ => {
+                    set_last_error("dxd_template_author: unsupported format");
+                    return Err(DXD_ERR_INVALID_ARGUMENT);
+                }
+            };
+            t.set_pixel_format(fmt)
+                .map_err(|e| {
+                    set_last_error(&format!("dxd_template_author: {e}"));
+                    DXD_ERR_BACKEND
+                })?;
+
+            let lib_va = library_region(t)?;
+            let vs_bytes = unsafe { std::slice::from_raw_parts(vs, vs_len) };
+            t.patch_bytes(lib_va, LIB_VS_OFFSET, vs_bytes)
+                .map_err(|e| {
+                    set_last_error(&format!("dxd_template_author: vs patch: {e}"));
+                    DXD_ERR_BACKEND
+                })?;
+            if !fs.is_null() {
+                let fs_bytes = unsafe { std::slice::from_raw_parts(fs, fs_len) };
+                t.patch_bytes(lib_va, LIB_FS_OFFSET, fs_bytes)
+                    .map_err(|e| {
+                        set_last_error(&format!("dxd_template_author: fs patch: {e}"));
+                        DXD_ERR_BACKEND
+                    })?;
+            }
+
+            let mut tri = [[0f32; 2]; 3];
+            let flat = unsafe { std::slice::from_raw_parts(verts, 6) };
+            for i in 0..3 {
+                tri[i] = [flat[2 * i], flat[2 * i + 1]];
+            }
+            t.set_heap_vertices(tri)
+                .map_err(|e| {
+                    set_last_error(&format!("dxd_template_author: verts: {e}"));
+                    DXD_ERR_BACKEND
+                })?;
+            Ok(())
+        })
+    }
+
+    /// Render the authored pass once on the GPU and copy the resolved
+    /// output view (output heap +0x200) into `buf` (`len` bytes, ≤ 64 KiB; the
+    /// view window is the captured 8x8 resolve target — larger authored
+    /// extents read past it until the view-coff chain authoring lands).
+    /// Synchronous: the AGX session executes, waits a fixed 100 ms window
+    /// (the captured triangle renders in ~2 ms), and reads back before
+    /// returning.
+    ///
+    /// # Safety
+    /// `session` live; `buf` writable for `len` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_template_render_view(
+        session: *mut DxdTemplateSession,
+        buf: *mut u8,
+        len: usize,
+    ) -> c_int {
+        guard(|| {
+            let s = unsafe { session_ref(session)? };
+            if buf.is_null() || len == 0 || len > 65536 {
+                set_last_error("dxd_template_render_view: bad buf/len");
+                return Err(DXD_ERR_INVALID_ARGUMENT);
+            }
+            let events = s.template.events_without_expected();
+            let mut rs = dxd_agx::render_session::RenderSession::open()
+                .map_err(|e| {
+                    set_last_error(&format!("dxd_template_render_view: open: {e}"));
+                    DXD_ERR_BACKEND
+                })?;
+            rs.execute_events(&events).map_err(|e| {
+                set_last_error(&format!("dxd_template_render_view: execute: {e}"));
+                DXD_ERR_BACKEND
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let heap_va = s
+                .template
+                .region(dxd_agx::render_template::RegionRole::OutputHeap)
+                .map(|r| r.address)
+                .ok_or_else(|| {
+                    set_last_error("dxd_template_render_view: no OutputHeap");
+                    DXD_ERR_BACKEND
+                })?;
+            let got = rs.read_region(heap_va, VIEW_OFFSET, len).map_err(|e| {
+                set_last_error(&format!("dxd_template_render_view: read: {e}"));
+                DXD_ERR_BACKEND
+            })?;
+            unsafe { std::ptr::copy_nonoverlapping(got.as_ptr(), buf, len) };
+            Ok(())
+        })
+    }
+
+    /// Close the handle (releases the template).
+    ///
+    /// # Safety
+    /// `session` must be a live handle from dxd_template_open, or null.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn dxd_template_close(session: *mut DxdTemplateSession) {
+        if !session.is_null() {
+            drop(unsafe { Box::from_raw(session) });
+        }
+    }
+
+    /// Unused-carrier constants re-exported for C callers that want the
+    /// raw bytes (format carriers): returns 1 when `fmt` maps to a known
+    /// surface format.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn dxd_template_format_known(format: i32) -> c_int {
+        match format {
+            44 | 37 => 1,
+            _ => 0,
+        }
+    }
+}
