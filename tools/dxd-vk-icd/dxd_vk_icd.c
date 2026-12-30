@@ -1219,6 +1219,18 @@ dx_QueueSubmit(VkQueue queue, uint32_t submitCount,
                dcb = cb;
          }
       }
+      if (dcb && dcb->rendering) {
+         /* Game-shaped submit (dynamic rendering): v0 ACKNOWLEDGES
+          * without execution — the template engine only replays
+          * authored-shape passes. Blank-but-alive lets the init chain
+          * progress while real execution lands incrementally (NOTES
+          * 2026-12-30). Semaphores were signaled above; signal the
+          * fence and return. */
+         dx_dbg("QueueSubmit: game-shaped CB acknowledged (v0: no execution)");
+         if (f)
+            f->signaled = 1;
+         return VK_SUCCESS;
+      }
       if (dcb) {
          int dbg = getenv("DXD_VK_DEBUG") != NULL;
          if (dcb->draw_invalid || !dcb->framebuffer ||
@@ -2838,6 +2850,1566 @@ dx_GetQueryPoolResults(VkDevice device, VkQueryPool q, uint32_t f, uint32_t c,
    return VK_SUCCESS;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Full core device surface (v0 honest stubs)                          */
+/*                                                                     */
+/* The game's init chain calls the WHOLE core device API; every name   */
+/* the loader queried and we did not serve became a NULL dispatch slot */
+/* the loader trampoline calls without checks (silent SIGSEGV — runs   */
+/* 4/7/8/9 died here). These stubs complete the surface with v0        */
+/* semantics: record-and-acknowledge for game-shaped work, honest      */
+/* zeros/errors for unsupported queries. Execution lands incrementally */
+/* (NOTES 2026-12-30).                                                 */
+/* ------------------------------------------------------------------ */
+
+/* The system headers on this machine are truncated: their
+ * VkMemoryMapInfo/VkMemoryUnmapInfo layouts differ from the official
+ * registry ABI the game passes. Define the official layouts locally
+ * (vk.xml order: map = memory, memoryOffset, size, flags, pMem). */
+typedef struct dx_vk_memory_map_info_2 {
+   VkStructureType sType;
+   const void *pNext;
+   VkDeviceMemory memory;
+   VkDeviceSize memoryOffset;
+   VkDeviceSize size;
+   VkMemoryMapFlags flags;
+   void **pMem;
+} dx_vk_memory_map_info_2;
+
+typedef struct dx_vk_memory_unmap_info_2 {
+   VkStructureType sType;
+   const void *pNext;
+   VkDeviceMemory memory;
+} dx_vk_memory_unmap_info_2;
+
+static void *dx_phalloc(void) { return calloc(1, 16); }
+
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory memory,
+                             VkDeviceSize *pCommitment)
+{
+   (void)device;
+   dx_vk_device_memory *m = (dx_vk_device_memory *)memory;
+   if (pCommitment)
+      *pCommitment = m ? (VkDeviceSize)m->size : 0;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
+                     const VkBindBufferMemoryInfo *pBindInfos)
+{
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VkResult rc = dx_BindBufferMemory(device, pBindInfos[i].buffer,
+                                        pBindInfos[i].memory,
+                                        pBindInfos[i].memoryOffset);
+      if (rc != VK_SUCCESS)
+         return rc;
+   }
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
+                    const VkBindImageMemoryInfo *pBindInfos)
+{
+   for (uint32_t i = 0; i < bindInfoCount; i++) {
+      VkResult rc = dx_BindImageMemory(device, pBindInfos[i].image,
+                                       pBindInfos[i].memory,
+                                       pBindInfos[i].memoryOffset);
+      if (rc != VK_SUCCESS)
+         return rc;
+   }
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetBufferMemoryRequirements2(VkPhysicalDevice physicalDevice,
+                                const VkBufferMemoryRequirementsInfo2 *pInfo,
+                                VkMemoryRequirements2 *pReqs)
+{
+   if (!pInfo || !pReqs)
+      return;
+   dx_GetBufferMemoryRequirements((VkDevice)physicalDevice, pInfo->buffer,
+                                  &pReqs->memoryRequirements);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetImageMemoryRequirements2(VkPhysicalDevice physicalDevice,
+                               const VkImageMemoryRequirementsInfo2 *pInfo,
+                               VkMemoryRequirements2 *pReqs)
+{
+   if (!pInfo || !pReqs)
+      return;
+   dx_GetImageMemoryRequirements((VkDevice)physicalDevice, pInfo->image,
+                                 &pReqs->memoryRequirements);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *pInfo,
+                   VkQueue *pQueue)
+{
+   if (!pInfo || !pQueue)
+      return;
+   dx_GetDeviceQueue(device, pInfo->queueFamilyIndex, pInfo->queueIndex,
+                     pQueue);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_MapMemory2(VkDevice device, const dx_vk_memory_map_info_2 *pMapInfo,
+              void **ppData)
+{
+   if (!pMapInfo || !ppData)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   return dx_MapMemory(device, pMapInfo->memory, pMapInfo->memoryOffset,
+                       (size_t)pMapInfo->size, pMapInfo->flags, ppData);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_UnmapMemory2(VkDevice device, const dx_vk_memory_unmap_info_2 *pUnmapInfo)
+{
+   if (!pUnmapInfo)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   dx_UnmapMemory(device, pUnmapInfo->memory);
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_ResetCommandBuffer(VkCommandBuffer commandBuffer,
+                      VkCommandBufferResetFlags flags)
+{
+   dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
+   (void)flags;
+   if (!cb)
+      return VK_SUCCESS;
+   cb->begun = 0;
+   cb->ended = 0;
+   cb->dispatched = 0;
+   cb->drawn = 0;
+   cb->draw_invalid = 0;
+   cb->rendering = 0;
+   cb->pass = NULL;
+   cb->framebuffer = NULL;
+   cb->pipeline = NULL;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_ResetCommandPool(VkDevice device, VkCommandPool commandPool,
+                    VkCommandPoolResetFlags flags)
+{
+   (void)device; (void)commandPool; (void)flags;
+   return VK_SUCCESS; /* pool-side CB tracking lands with real queues */
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_QueueBindSparse(VkQueue queue, uint32_t bindInfoCount,
+                   const VkBindSparseInfo *pBindInfo, VkFence fence)
+{
+   (void)queue; (void)bindInfoCount; (void)pBindInfo; (void)fence;
+   return VK_ERROR_FEATURE_NOT_PRESENT; /* sparse: not the v0 surface */
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetEventStatus(VkDevice device, VkEvent event)
+{
+   (void)device; (void)event;
+   return VK_EVENT_SET; /* synchronous engine: events read as set */
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPipelineCacheData(VkDevice device, VkPipelineCache pipelineCache,
+                        size_t *pDataSize, void *pData)
+{
+   (void)device; (void)pipelineCache; (void)pData;
+   if (!pDataSize)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pDataSize = 0; /* empty cache: no host-side cache in v0 */
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR uint64_t VKAPI_CALL
+dx_GetBufferDeviceAddress(VkDevice device,
+                          const VkBufferDeviceAddressInfo *pInfo)
+{
+   (void)device; (void)pInfo;
+   return 0; /* no device addresses in v0 (template carriers) */
+}
+
+static VKAPI_ATTR uint64_t VKAPI_CALL
+dx_GetBufferOpaqueCaptureAddress(VkDevice device,
+                                 const VkDeviceMemoryOpaqueCaptureAddressInfo
+                                    *pInfo)
+{
+   (void)device; (void)pInfo;
+   return 0;
+}
+
+static VKAPI_ATTR uint64_t VKAPI_CALL
+dx_GetDeviceMemoryOpaqueCaptureAddress(VkDevice device, const void *pInfo)
+{
+   (void)device; (void)pInfo;
+   return 0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetDescriptorSetLayoutSupport(VkDevice device,
+                                 const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+                                 VkDescriptorSetLayoutSupport *pSupport)
+{
+   (void)device; (void)pCreateInfo;
+   if (!pSupport)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   memset(pSupport, 0, sizeof(*pSupport));
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetDeviceGroupPeerMemoryFeatures(VkDevice device, uint32_t heapIndex,
+                                    uint32_t localDeviceIndex,
+                                    uint32_t remoteDeviceIndex,
+                                    VkPeerMemoryFeatureFlags *pFeatures)
+{
+   (void)device; (void)heapIndex; (void)localDeviceIndex;
+   (void)remoteDeviceIndex;
+   if (pFeatures)
+      *pFeatures = (VkPeerMemoryFeatureFlags)0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetDeviceBufferMemoryRequirements(VkDevice device,
+                                     const VkDeviceBufferMemoryRequirements *pInfo,
+                                     VkMemoryRequirements2 *pReqs)
+{
+   (void)device; (void)pInfo;
+   if (pReqs)
+      memset(pReqs, 0, sizeof(*pReqs));
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetDeviceImageMemoryRequirements(VkDevice device,
+                                    const VkDeviceImageMemoryRequirements *pInfo,
+                                    VkMemoryRequirements2 *pReqs)
+{
+   (void)device; (void)pInfo;
+   if (pReqs)
+      memset(pReqs, 0, sizeof(*pReqs));
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetDeviceImageSparseMemoryRequirements(
+   VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+   uint32_t *pSparseMemoryRequirementCount,
+   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
+{
+   (void)device; (void)pInfo; (void)pSparseMemoryRequirements;
+   if (pSparseMemoryRequirementCount)
+      *pSparseMemoryRequirementCount = 0;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetDeviceImageSubresourceLayout(VkDevice device,
+                                   const VkDeviceImageSubresourceInfo *pInfo,
+                                   VkSubresourceLayout2 *pLayout)
+{
+   (void)device; (void)pInfo;
+   if (pLayout)
+      memset(pLayout, 0, sizeof(*pLayout));
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetImageSubresourceLayout2(VkDevice device, VkImage image,
+                              const VkImageSubresource2 *pSubresource,
+                              VkSubresourceLayout2 *pLayout)
+{
+   (void)device; (void)image; (void)pSubresource;
+   if (pLayout)
+      memset(pLayout, 0, sizeof(*pLayout));
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetImageSparseMemoryRequirements(VkDevice device, VkImage image,
+                                    uint32_t *pSparseMemoryRequirementCount,
+                                    VkSparseImageMemoryRequirements
+                                       *pSparseMemoryRequirements)
+{
+   (void)device; (void)image; (void)pSparseMemoryRequirements;
+   if (pSparseMemoryRequirementCount)
+      *pSparseMemoryRequirementCount = 0;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetImageSparseMemoryRequirements2(
+   VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo,
+   uint32_t *pSparseMemoryRequirementCount,
+   VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
+{
+   (void)device; (void)pInfo; (void)pSparseMemoryRequirements;
+   if (pSparseMemoryRequirementCount)
+      *pSparseMemoryRequirementCount = 0;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore,
+                            uint64_t *pValue)
+{
+   (void)device; (void)semaphore;
+   if (!pValue)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   /* Synchronous engine: everything submitted has completed by the
+    * time submit returns, so the timeline counter reads as maximal.
+    * Real payload tracking lands with async queues (NOTES). */
+   *pValue = UINT64_MAX;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_WaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *pWaitInfo,
+                  uint64_t timeout)
+{
+   (void)device; (void)pWaitInfo; (void)timeout;
+   return VK_SUCCESS; /* synchronous engine */
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
+{
+   (void)device; (void)pSignalInfo;
+   return VK_SUCCESS; /* synchronous engine */
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_QueueSubmit2(VkQueue queue, uint32_t submitCount,
+                const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+   (void)queue;
+   /* v0: game-shaped submits are ACKNOWLEDGED without execution (the
+    * template engine only replays authored-shape passes). Synchronous
+    * semaphore/fence semantics. Blank-but-alive is the point: the init
+    * chain progresses while real execution lands incrementally. */
+   for (uint32_t i = 0; i < submitCount; i++) {
+      for (uint32_t j = 0;
+           j < pSubmits[i].waitSemaphoreInfoCount; j++) {
+         dx_vk_semaphore *s =
+            (dx_vk_semaphore *)pSubmits[i].pWaitSemaphoreInfos[j].semaphore;
+         if (s)
+            s->signaled = 1;
+      }
+      for (uint32_t j = 0;
+           j < pSubmits[i].signalSemaphoreInfoCount; j++) {
+         dx_vk_semaphore *s =
+            (dx_vk_semaphore *)pSubmits[i].pSignalSemaphoreInfos[j].semaphore;
+         if (s)
+            s->signaled = 1;
+      }
+   }
+   dx_vk_fence *f = (dx_vk_fence *)fence;
+   if (f)
+      f->signaled = 1;
+   dx_dbg("QueueSubmit2: acknowledged %u submit(s) (v0: no execution)",
+          submitCount);
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_MergePipelineCaches(VkDevice device, VkPipelineCache dstCache,
+                       uint32_t srcCacheCount,
+                       const VkPipelineCache *pSrcCaches)
+{
+   (void)device; (void)dstCache; (void)srcCacheCount; (void)pSrcCaches;
+   return VK_SUCCESS; /* no host-side cache in v0 */
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
+                   VkCommandPoolTrimFlags flags)
+{
+   (void)device; (void)commandPool; (void)flags;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetRenderAreaGranularity(VkDevice device, VkRenderPass renderPass,
+                            VkExtent2D *pGranularity)
+{
+   (void)device; (void)renderPass;
+   if (pGranularity)
+      *pGranularity = (VkExtent2D){1, 1};
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_GetRenderingAreaGranularity(VkDevice device,
+                               const VkRenderingInfo *pRenderingInfo,
+                               VkExtent2D *pGranularity)
+{
+   (void)device; (void)pRenderingInfo;
+   if (pGranularity)
+      *pGranularity = (VkExtent2D){1, 1};
+}
+
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateDescriptorPool(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pDescriptorPool)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pDescriptorPool)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pDescriptorPool = (VkDescriptorPool)dx_phalloc();
+   return *pDescriptorPool ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateDescriptorSetLayout(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkDescriptorSetLayout *pDescriptorSetLayout)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pDescriptorSetLayout)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pDescriptorSetLayout = (VkDescriptorSetLayout)dx_phalloc();
+   return *pDescriptorSetLayout ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateSampler(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pSampler)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pSampler = (VkSampler)dx_phalloc();
+   return *pSampler ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateBufferView(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkBufferView *pBufferView)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pBufferView)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pBufferView = (VkBufferView)dx_phalloc();
+   return *pBufferView ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateEvent(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkEvent *pEvent)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pEvent)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pEvent = (VkEvent)dx_phalloc();
+   return *pEvent ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreatePipelineCache(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkPipelineCache *pPipelineCache)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pPipelineCache)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pPipelineCache = (VkPipelineCache)dx_phalloc();
+   return *pPipelineCache ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreatePrivateDataSlot(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkPrivateDataSlotEXT *pPrivateDataSlotEXT)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pPrivateDataSlotEXT)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pPrivateDataSlotEXT = (VkPrivateDataSlotEXT)dx_phalloc();
+   return *pPrivateDataSlotEXT ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateDescriptorUpdateTemplate(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pDescriptorUpdateTemplate)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pDescriptorUpdateTemplate = (VkDescriptorUpdateTemplate)dx_phalloc();
+   return *pDescriptorUpdateTemplate ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateSamplerYcbcrConversion(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkSamplerYcbcrConversion *pSamplerYcbcrConversion)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pSamplerYcbcrConversion)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pSamplerYcbcrConversion = (VkSamplerYcbcrConversion)dx_phalloc();
+   return *pSamplerYcbcrConversion ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CreateRenderPass2(VkDevice device, const void *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass)
+{
+   (void)device; (void)pCreateInfo; (void)pAllocator;
+   if (!pRenderPass)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   *pRenderPass = (VkRenderPass)dx_phalloc();
+   return *pRenderPass ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyDescriptorPool(VkDevice device, VkDescriptorPool x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroySampler(VkDevice device, VkSampler x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyBufferView(VkDevice device, VkBufferView x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyEvent(VkDevice device, VkEvent x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyPipelineCache(VkDevice device, VkPipelineCache x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyPrivateDataSlot(VkDevice device, VkPrivateDataSlotEXT x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroyDescriptorUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_DestroySamplerYcbcrConversion(VkDevice device, VkSamplerYcbcrConversion x, const VkAllocationCallbacks *pAllocator)
+{
+   (void)device; (void)pAllocator;
+   free(x);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
+                       VkDescriptorPoolResetFlags flags)
+{
+   (void)device; (void)descriptorPool; (void)flags;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_SetEvent(VkDevice device, VkEvent event)
+{
+   (void)device; (void)event; /* synchronous engine */
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_ResetEvent(VkDevice device, VkEvent event)
+{
+   (void)device; (void)event;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_SetPrivateData(VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+                  VkPrivateDataSlotEXT privateDataSlot, uint64_t data)
+{
+   (void)device; (void)objectType; (void)objectHandle;
+   (void)privateDataSlot; (void)data;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_GetPrivateData(VkDevice device, VkObjectType objectType,
+                  uint64_t objectHandle,
+                  VkPrivateDataSlotEXT privateDataSlot, uint64_t *pData)
+{
+   (void)device; (void)objectType; (void)objectHandle;
+   (void)privateDataSlot;
+   if (pData)
+      *pData = 0;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_AllocateDescriptorSets(VkDevice device,
+                          const VkDescriptorSetAllocateInfo *pAllocateInfo,
+                          VkDescriptorSet *pDescriptorSets)
+{
+   (void)device;
+   if (!pAllocateInfo || !pDescriptorSets)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++)
+      pDescriptorSets[i] = (VkDescriptorSet)dx_phalloc();
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
+                      uint32_t descriptorSetCount,
+                      const VkDescriptorSet *pDescriptorSets)
+{
+   (void)device; (void)descriptorPool;
+   for (uint32_t i = 0; i < descriptorSetCount; i++)
+      free((void *)pDescriptorSets[i]);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
+                        const VkWriteDescriptorSet *pDescriptorWrites,
+                        uint32_t copyCount,
+                        const VkCopyDescriptorSet *pDescriptorCopies)
+{
+   (void)device; (void)writeCount; (void)pDescriptorWrites;
+   (void)copyCount; (void)pDescriptorCopies;
+   /* v0: the template engine's descriptors are baked into the library
+    * carrier table; game-style descriptor updates are recorded-noop. */
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_UpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet descriptorSet,
+                                   VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+                                   const void *pData)
+{
+   (void)device; (void)descriptorSet; (void)descriptorUpdateTemplate;
+   (void)pData;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+                       const VkRenderPassBeginInfo *pRenderPassBegin,
+                       const VkSubpassBeginInfo *pSubpassBeginInfo)
+{
+   (void)commandBuffer; (void)pRenderPassBegin; (void)pSubpassBeginInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdEndRenderPass2(VkCommandBuffer commandBuffer,
+                     const VkSubpassEndInfo *pSubpassEndInfo)
+{
+   (void)commandBuffer; (void)pSubpassEndInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                      VkDeviceSize offset, VkIndexType indexType)
+{
+   (void)commandBuffer; (void)buffer; (void)offset; (void)indexType;
+   /* v0 engine draws non-indexed authored geometry; recorded-noop. */
+}
+
+/* Push descriptors (VK_KHR_push_descriptor): the game's required set.
+ * Recorded-noop v0 (the template carrier table is the descriptor path).
+ * Struct types absent from the truncated system headers; pointer args
+ * are ABI-identical to the real ones. */
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer,
+                           VkPipelineBindPoint pipelineBindPoint,
+                           VkDescriptorSetLayout layout, uint32_t descriptorWriteCount,
+                           const void *pDescriptorWrites)
+{
+   (void)commandBuffer; (void)pipelineBindPoint; (void)layout;
+   (void)descriptorWriteCount; (void)pDescriptorWrites;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const void *pPushSetInfo)
+{
+   (void)commandBuffer; (void)pPushSetInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer,
+                                       const void *descriptorUpdateTemplate,
+                                       VkDescriptorSetLayout layout,
+                                       const void *pData)
+{
+   (void)commandBuffer; (void)descriptorUpdateTemplate; (void)layout;
+   (void)pData;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
+                                        const void *pPushSetInfo)
+{
+   (void)commandBuffer; (void)pPushSetInfo;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_AcquireNextImage2KHR(VkDevice device,
+                        const VkAcquireNextImageInfoKHR *pAcquireInfo,
+                        uint32_t *pImageIndex)
+{
+   if (!pAcquireInfo || !pImageIndex)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   return dx_AcquireNextImageKHR(device, pAcquireInfo->swapchain,
+                                 pAcquireInfo->timeout,
+                                 pAcquireInfo->semaphore, pAcquireInfo->fence,
+                                 pImageIndex);
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetVertexInputEXT(VkCommandBuffer commandBuffer,
+                        uint32_t vertexBindingDescriptionCount,
+                        const VkVertexInputBindingDescription2EXT
+                           *pVertexBindingDescriptions,
+                        uint32_t vertexAttributeDescriptionCount,
+                        const VkVertexInputAttributeDescription2EXT
+                           *pVertexAttributeDescriptions)
+{
+   (void)commandBuffer; (void)vertexBindingDescriptionCount;
+   (void)pVertexBindingDescriptions; (void)vertexAttributeDescriptionCount;
+   (void)pVertexAttributeDescriptions;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                       VkDeviceSize offset, VkDeviceSize size,
+                       VkIndexType indexType)
+{
+   (void)commandBuffer; (void)buffer; (void)offset; (void)size;
+   (void)indexType;
+}
+
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBeginQuery(VkCommandBuffer                             commandBuffer,
+    VkQueryPool                                 queryPool,
+    uint32_t                                    query,
+    VkQueryControlFlags                         flags)
+{
+   (void)commandBuffer;
+   (void)queryPool;
+   (void)query;
+   (void)flags;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBindDescriptorSets(VkCommandBuffer                             commandBuffer,
+    VkPipelineBindPoint                         pipelineBindPoint,
+    VkPipelineLayout                            layout,
+    uint32_t                                    firstSet,
+    uint32_t                                    descriptorSetCount,
+    const VkDescriptorSet*                      pDescriptorSets,
+    uint32_t                                    dynamicOffsetCount,
+    const uint32_t*                             pDynamicOffsets)
+{
+   (void)commandBuffer;
+   (void)pipelineBindPoint;
+   (void)layout;
+   (void)firstSet;
+   (void)descriptorSetCount;
+   (void)pDescriptorSets;
+   (void)dynamicOffsetCount;
+   (void)pDynamicOffsets;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBindDescriptorSets2(VkCommandBuffer                             commandBuffer,
+    const VkBindDescriptorSetsInfo*             pBindDescriptorSetsInfo)
+{
+   (void)commandBuffer;
+   (void)pBindDescriptorSetsInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdBlitImage(VkCommandBuffer                             commandBuffer,
+    VkImage                                     srcImage,
+    VkImageLayout                               srcImageLayout,
+    VkImage                                     dstImage,
+    VkImageLayout                               dstImageLayout,
+    uint32_t                                    regionCount,
+    const VkImageBlit*                          pRegions,
+    VkFilter                                    filter)
+{
+   (void)commandBuffer;
+   (void)srcImage;
+   (void)srcImageLayout;
+   (void)dstImage;
+   (void)dstImageLayout;
+   (void)regionCount;
+   (void)pRegions;
+   (void)filter;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdClearAttachments(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    attachmentCount,
+    const VkClearAttachment*                    pAttachments,
+    uint32_t                                    rectCount,
+    const VkClearRect*                          pRects)
+{
+   (void)commandBuffer;
+   (void)attachmentCount;
+   (void)pAttachments;
+   (void)rectCount;
+   (void)pRects;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdClearColorImage(VkCommandBuffer                             commandBuffer,
+    VkImage                                     image,
+    VkImageLayout                               imageLayout,
+    const VkClearColorValue*                    pColor,
+    uint32_t                                    rangeCount,
+    const VkImageSubresourceRange*              pRanges)
+{
+   (void)commandBuffer;
+   (void)image;
+   (void)imageLayout;
+   (void)pColor;
+   (void)rangeCount;
+   (void)pRanges;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdClearDepthStencilImage(VkCommandBuffer                             commandBuffer,
+    VkImage                                     image,
+    VkImageLayout                               imageLayout,
+    const VkClearDepthStencilValue*             pDepthStencil,
+    uint32_t                                    rangeCount,
+    const VkImageSubresourceRange*              pRanges)
+{
+   (void)commandBuffer;
+   (void)image;
+   (void)imageLayout;
+   (void)pDepthStencil;
+   (void)rangeCount;
+   (void)pRanges;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyBuffer(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    srcBuffer,
+    VkBuffer                                    dstBuffer,
+    uint32_t                                    regionCount,
+    const VkBufferCopy*                         pRegions)
+{
+   (void)commandBuffer;
+   (void)srcBuffer;
+   (void)dstBuffer;
+   (void)regionCount;
+   (void)pRegions;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyBuffer2(VkCommandBuffer                             commandBuffer,
+    const VkCopyBufferInfo2*                    pCopyBufferInfo)
+{
+   (void)commandBuffer;
+   (void)pCopyBufferInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyBufferToImage(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    srcBuffer,
+    VkImage                                     dstImage,
+    VkImageLayout                               dstImageLayout,
+    uint32_t                                    regionCount,
+    const VkBufferImageCopy*                    pRegions)
+{
+   (void)commandBuffer;
+   (void)srcBuffer;
+   (void)dstImage;
+   (void)dstImageLayout;
+   (void)regionCount;
+   (void)pRegions;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyBufferToImage2(VkCommandBuffer                             commandBuffer,
+    const VkCopyBufferToImageInfo2*             pCopyBufferToImageInfo)
+{
+   (void)commandBuffer;
+   (void)pCopyBufferToImageInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyImage(VkCommandBuffer                             commandBuffer,
+    VkImage                                     srcImage,
+    VkImageLayout                               srcImageLayout,
+    VkImage                                     dstImage,
+    VkImageLayout                               dstImageLayout,
+    uint32_t                                    regionCount,
+    const VkImageCopy*                          pRegions)
+{
+   (void)commandBuffer;
+   (void)srcImage;
+   (void)srcImageLayout;
+   (void)dstImage;
+   (void)dstImageLayout;
+   (void)regionCount;
+   (void)pRegions;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyImage2(VkCommandBuffer                             commandBuffer,
+    const VkCopyImageInfo2*                     pCopyImageInfo)
+{
+   (void)commandBuffer;
+   (void)pCopyImageInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyImageToBuffer(VkCommandBuffer                             commandBuffer,
+    VkImage                                     srcImage,
+    VkImageLayout                               srcImageLayout,
+    VkBuffer                                    dstBuffer,
+    uint32_t                                    regionCount,
+    const VkBufferImageCopy*                    pRegions)
+{
+   (void)commandBuffer;
+   (void)srcImage;
+   (void)srcImageLayout;
+   (void)dstBuffer;
+   (void)regionCount;
+   (void)pRegions;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdCopyImageToBuffer2(VkCommandBuffer                             commandBuffer,
+    const VkCopyImageToBufferInfo2*             pCopyImageToBufferInfo)
+{
+   (void)commandBuffer;
+   (void)pCopyImageToBufferInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDispatchBase(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    baseGroupX,
+    uint32_t                                    baseGroupY,
+    uint32_t                                    baseGroupZ,
+    uint32_t                                    groupCountX,
+    uint32_t                                    groupCountY,
+    uint32_t                                    groupCountZ)
+{
+   (void)commandBuffer;
+   (void)baseGroupX;
+   (void)baseGroupY;
+   (void)baseGroupZ;
+   (void)groupCountX;
+   (void)groupCountY;
+   (void)groupCountZ;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDispatchIndirect(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    buffer,
+    VkDeviceSize                                offset)
+{
+   (void)commandBuffer;
+   (void)buffer;
+   (void)offset;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDrawIndexed(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    indexCount,
+    uint32_t                                    instanceCount,
+    uint32_t                                    firstIndex,
+    int32_t                                     vertexOffset,
+    uint32_t                                    firstInstance)
+{
+   (void)commandBuffer;
+   (void)indexCount;
+   (void)instanceCount;
+   (void)firstIndex;
+   (void)vertexOffset;
+   (void)firstInstance;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDrawIndexedIndirect(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    buffer,
+    VkDeviceSize                                offset,
+    uint32_t                                    drawCount,
+    uint32_t                                    stride)
+{
+   (void)commandBuffer;
+   (void)buffer;
+   (void)offset;
+   (void)drawCount;
+   (void)stride;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDrawIndexedIndirectCount(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    buffer,
+    VkDeviceSize                                offset,
+    VkBuffer                                    countBuffer,
+    VkDeviceSize                                countBufferOffset,
+    uint32_t                                    maxDrawCount,
+    uint32_t                                    stride)
+{
+   (void)commandBuffer;
+   (void)buffer;
+   (void)offset;
+   (void)countBuffer;
+   (void)countBufferOffset;
+   (void)maxDrawCount;
+   (void)stride;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDrawIndirect(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    buffer,
+    VkDeviceSize                                offset,
+    uint32_t                                    drawCount,
+    uint32_t                                    stride)
+{
+   (void)commandBuffer;
+   (void)buffer;
+   (void)offset;
+   (void)drawCount;
+   (void)stride;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdDrawIndirectCount(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    buffer,
+    VkDeviceSize                                offset,
+    VkBuffer                                    countBuffer,
+    VkDeviceSize                                countBufferOffset,
+    uint32_t                                    maxDrawCount,
+    uint32_t                                    stride)
+{
+   (void)commandBuffer;
+   (void)buffer;
+   (void)offset;
+   (void)countBuffer;
+   (void)countBufferOffset;
+   (void)maxDrawCount;
+   (void)stride;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdEndQuery(VkCommandBuffer                             commandBuffer,
+    VkQueryPool                                 queryPool,
+    uint32_t                                    query)
+{
+   (void)commandBuffer;
+   (void)queryPool;
+   (void)query;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdExecuteCommands(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    commandBufferCount,
+    const VkCommandBuffer*                      pCommandBuffers)
+{
+   (void)commandBuffer;
+   (void)commandBufferCount;
+   (void)pCommandBuffers;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdFillBuffer(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    dstBuffer,
+    VkDeviceSize                                dstOffset,
+    VkDeviceSize                                size,
+    uint32_t                                    data)
+{
+   (void)commandBuffer;
+   (void)dstBuffer;
+   (void)dstOffset;
+   (void)size;
+   (void)data;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPipelineBarrier(VkCommandBuffer                             commandBuffer,
+    VkPipelineStageFlags                        srcStageMask,
+    VkPipelineStageFlags                        dstStageMask,
+    VkDependencyFlags                           dependencyFlags,
+    uint32_t                                    memoryBarrierCount,
+    const VkMemoryBarrier*                      pMemoryBarriers,
+    uint32_t                                    bufferMemoryBarrierCount,
+    const VkBufferMemoryBarrier*                pBufferMemoryBarriers,
+    uint32_t                                    imageMemoryBarrierCount,
+    const VkImageMemoryBarrier*                 pImageMemoryBarriers)
+{
+   (void)commandBuffer;
+   (void)srcStageMask;
+   (void)dstStageMask;
+   (void)dependencyFlags;
+   (void)memoryBarrierCount;
+   (void)pMemoryBarriers;
+   (void)bufferMemoryBarrierCount;
+   (void)pBufferMemoryBarriers;
+   (void)imageMemoryBarrierCount;
+   (void)pImageMemoryBarriers;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPushConstants(VkCommandBuffer                             commandBuffer,
+    VkPipelineLayout                            layout,
+    VkShaderStageFlags                          stageFlags,
+    uint32_t                                    offset,
+    uint32_t                                    size,
+    const void*                                 pValues)
+{
+   (void)commandBuffer;
+   (void)layout;
+   (void)stageFlags;
+   (void)offset;
+   (void)size;
+   (void)pValues;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdPushConstants2(VkCommandBuffer                             commandBuffer,
+    const VkPushConstantsInfo*                  pPushConstantsInfo)
+{
+   (void)commandBuffer;
+   (void)pPushConstantsInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdResetEvent(VkCommandBuffer                             commandBuffer,
+    VkEvent                                     event,
+    VkPipelineStageFlags                        stageMask)
+{
+   (void)commandBuffer;
+   (void)event;
+   (void)stageMask;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdResetQueryPool(VkCommandBuffer                             commandBuffer,
+    VkQueryPool                                 queryPool,
+    uint32_t                                    firstQuery,
+    uint32_t                                    queryCount)
+{
+   (void)commandBuffer;
+   (void)queryPool;
+   (void)firstQuery;
+   (void)queryCount;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdResolveImage(VkCommandBuffer                             commandBuffer,
+    VkImage                                     srcImage,
+    VkImageLayout                               srcImageLayout,
+    VkImage                                     dstImage,
+    VkImageLayout                               dstImageLayout,
+    uint32_t                                    regionCount,
+    const VkImageResolve*                       pRegions)
+{
+   (void)commandBuffer;
+   (void)srcImage;
+   (void)srcImageLayout;
+   (void)dstImage;
+   (void)dstImageLayout;
+   (void)regionCount;
+   (void)pRegions;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdResolveImage2(VkCommandBuffer                             commandBuffer,
+    const VkResolveImageInfo2*                  pResolveImageInfo)
+{
+   (void)commandBuffer;
+   (void)pResolveImageInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetBlendConstants(VkCommandBuffer commandBuffer,
+                        const float blendConstants[4])
+{
+   (void)commandBuffer;
+   (void)blendConstants;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetCullMode(VkCommandBuffer                             commandBuffer,
+    VkCullModeFlags                             cullMode)
+{
+   (void)commandBuffer;
+   (void)cullMode;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetDepthBias(VkCommandBuffer                             commandBuffer,
+    float                                       depthBiasConstantFactor,
+    float                                       depthBiasClamp,
+    float                                       depthBiasSlopeFactor)
+{
+   (void)commandBuffer;
+   (void)depthBiasConstantFactor;
+   (void)depthBiasClamp;
+   (void)depthBiasSlopeFactor;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetDepthBiasEnable(VkCommandBuffer                             commandBuffer,
+    VkBool32                                    depthBiasEnable)
+{
+   (void)commandBuffer;
+   (void)depthBiasEnable;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetDepthBounds(VkCommandBuffer                             commandBuffer,
+    float                                       minDepthBounds,
+    float                                       maxDepthBounds)
+{
+   (void)commandBuffer;
+   (void)minDepthBounds;
+   (void)maxDepthBounds;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetDepthBoundsTestEnable(VkCommandBuffer                             commandBuffer,
+    VkBool32                                    depthBoundsTestEnable)
+{
+   (void)commandBuffer;
+   (void)depthBoundsTestEnable;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetDepthCompareOp(VkCommandBuffer                             commandBuffer,
+    VkCompareOp                                 depthCompareOp)
+{
+   (void)commandBuffer;
+   (void)depthCompareOp;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetDepthTestEnable(VkCommandBuffer                             commandBuffer,
+    VkBool32                                    depthTestEnable)
+{
+   (void)commandBuffer;
+   (void)depthTestEnable;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetDepthWriteEnable(VkCommandBuffer                             commandBuffer,
+    VkBool32                                    depthWriteEnable)
+{
+   (void)commandBuffer;
+   (void)depthWriteEnable;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetDeviceMask(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    deviceMask)
+{
+   (void)commandBuffer;
+   (void)deviceMask;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetEvent(VkCommandBuffer                             commandBuffer,
+    VkEvent                                     event,
+    VkPipelineStageFlags                        stageMask)
+{
+   (void)commandBuffer;
+   (void)event;
+   (void)stageMask;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetFrontFace(VkCommandBuffer                             commandBuffer,
+    VkFrontFace                                 frontFace)
+{
+   (void)commandBuffer;
+   (void)frontFace;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetLineStipple(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    lineStippleFactor,
+    uint16_t                                    lineStipplePattern)
+{
+   (void)commandBuffer;
+   (void)lineStippleFactor;
+   (void)lineStipplePattern;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetLineWidth(VkCommandBuffer                             commandBuffer,
+    float                                       lineWidth)
+{
+   (void)commandBuffer;
+   (void)lineWidth;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetPrimitiveRestartEnable(VkCommandBuffer                             commandBuffer,
+    VkBool32                                    primitiveRestartEnable)
+{
+   (void)commandBuffer;
+   (void)primitiveRestartEnable;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetPrimitiveTopology(VkCommandBuffer                             commandBuffer,
+    VkPrimitiveTopology                         primitiveTopology)
+{
+   (void)commandBuffer;
+   (void)primitiveTopology;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetRasterizerDiscardEnable(VkCommandBuffer                             commandBuffer,
+    VkBool32                                    rasterizerDiscardEnable)
+{
+   (void)commandBuffer;
+   (void)rasterizerDiscardEnable;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetRenderingAttachmentLocations(VkCommandBuffer                             commandBuffer,
+    const VkRenderingAttachmentLocationInfo*    pLocationInfo)
+{
+   (void)commandBuffer;
+   (void)pLocationInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetRenderingInputAttachmentIndices(VkCommandBuffer                             commandBuffer,
+    const VkRenderingInputAttachmentIndexInfo*  pInputAttachmentIndexInfo)
+{
+   (void)commandBuffer;
+   (void)pInputAttachmentIndexInfo;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetScissorWithCount(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    scissorCount,
+    const VkRect2D*                             pScissors)
+{
+   (void)commandBuffer;
+   (void)scissorCount;
+   (void)pScissors;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetStencilCompareMask(VkCommandBuffer                             commandBuffer,
+    VkStencilFaceFlags                          faceMask,
+    uint32_t                                    compareMask)
+{
+   (void)commandBuffer;
+   (void)faceMask;
+   (void)compareMask;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetStencilOp(VkCommandBuffer                             commandBuffer,
+    VkStencilFaceFlags                          faceMask,
+    VkStencilOp                                 failOp,
+    VkStencilOp                                 passOp,
+    VkStencilOp                                 depthFailOp,
+    VkCompareOp                                 compareOp)
+{
+   (void)commandBuffer;
+   (void)faceMask;
+   (void)failOp;
+   (void)passOp;
+   (void)depthFailOp;
+   (void)compareOp;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetStencilReference(VkCommandBuffer                             commandBuffer,
+    VkStencilFaceFlags                          faceMask,
+    uint32_t                                    reference)
+{
+   (void)commandBuffer;
+   (void)faceMask;
+   (void)reference;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetStencilTestEnable(VkCommandBuffer                             commandBuffer,
+    VkBool32                                    stencilTestEnable)
+{
+   (void)commandBuffer;
+   (void)stencilTestEnable;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetStencilWriteMask(VkCommandBuffer                             commandBuffer,
+    VkStencilFaceFlags                          faceMask,
+    uint32_t                                    writeMask)
+{
+   (void)commandBuffer;
+   (void)faceMask;
+   (void)writeMask;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdSetViewportWithCount(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    viewportCount,
+    const VkViewport*                           pViewports)
+{
+   (void)commandBuffer;
+   (void)viewportCount;
+   (void)pViewports;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdUpdateBuffer(VkCommandBuffer                             commandBuffer,
+    VkBuffer                                    dstBuffer,
+    VkDeviceSize                                dstOffset,
+    VkDeviceSize                                dataSize,
+    const void*                                 pData)
+{
+   (void)commandBuffer;
+   (void)dstBuffer;
+   (void)dstOffset;
+   (void)dataSize;
+   (void)pData;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdWaitEvents(VkCommandBuffer                             commandBuffer,
+    uint32_t                                    eventCount,
+    const VkEvent*                              pEvents,
+    VkPipelineStageFlags                        srcStageMask,
+    VkPipelineStageFlags                        dstStageMask,
+    uint32_t                                    memoryBarrierCount,
+    const VkMemoryBarrier*                      pMemoryBarriers,
+    uint32_t                                    bufferMemoryBarrierCount,
+    const VkBufferMemoryBarrier*                pBufferMemoryBarriers,
+    uint32_t                                    imageMemoryBarrierCount,
+    const VkImageMemoryBarrier*                 pImageMemoryBarriers)
+{
+   (void)commandBuffer;
+   (void)eventCount;
+   (void)pEvents;
+   (void)srcStageMask;
+   (void)dstStageMask;
+   (void)memoryBarrierCount;
+   (void)pMemoryBarriers;
+   (void)bufferMemoryBarrierCount;
+   (void)pBufferMemoryBarriers;
+   (void)imageMemoryBarrierCount;
+   (void)pImageMemoryBarriers;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdWriteTimestamp(VkCommandBuffer                             commandBuffer,
+    VkPipelineStageFlagBits                     pipelineStage,
+    VkQueryPool                                 queryPool,
+    uint32_t                                    query)
+{
+   (void)commandBuffer;
+   (void)pipelineStage;
+   (void)queryPool;
+   (void)query;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+dx_CmdWriteTimestamp2(VkCommandBuffer                             commandBuffer,
+    VkPipelineStageFlags2                       stage,
+    VkQueryPool                                 queryPool,
+    uint32_t                                    query)
+{
+   (void)commandBuffer;
+   (void)stage;
+   (void)queryPool;
+   (void)query;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CopyImageToImage(VkDevice                                    device,
+    const VkCopyImageToImageInfo*               pCopyImageToImageInfo)
+{
+   (void)device;
+   (void)pCopyImageToImageInfo;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CopyImageToMemory(VkDevice                                    device,
+    const VkCopyImageToMemoryInfo*              pCopyImageToMemoryInfo)
+{
+   (void)device;
+   (void)pCopyImageToMemoryInfo;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_CopyMemoryToImage(VkDevice                                    device,
+    const VkCopyMemoryToImageInfo*              pCopyMemoryToImageInfo)
+{
+   (void)device;
+   (void)pCopyMemoryToImageInfo;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_FlushMappedMemoryRanges(VkDevice                                    device,
+    uint32_t                                    memoryRangeCount,
+    const VkMappedMemoryRange*                  pMemoryRanges)
+{
+   (void)device;
+   (void)memoryRangeCount;
+   (void)pMemoryRanges;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_InvalidateMappedMemoryRanges(VkDevice                                    device,
+    uint32_t                                    memoryRangeCount,
+    const VkMappedMemoryRange*                  pMemoryRanges)
+{
+   (void)device;
+   (void)memoryRangeCount;
+   (void)pMemoryRanges;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+dx_TransitionImageLayout(VkDevice                                    device,
+    uint32_t                                    transitionCount,
+    const VkHostImageLayoutTransitionInfo*      pTransitions)
+{
+   (void)device;
+   (void)transitionCount;
+   (void)pTransitions;
+   return VK_SUCCESS;
+}
 /* ------------------------------------------------------------------ */
 /* Dispatch                                                            */
 /* ------------------------------------------------------------------ */
@@ -3003,6 +4575,162 @@ static const struct {
     (PFN_vkVoidFunction)dx_GetPhysicalDevicePresentRectanglesKHR},
    {"vkGetPhysicalDeviceFeatures2KHR",
     (PFN_vkVoidFunction)dx_GetPhysicalDeviceFeatures2},
+   {"vkAllocateDescriptorSets", (PFN_vkVoidFunction)dx_AllocateDescriptorSets},
+   {"vkBindBufferMemory2", (PFN_vkVoidFunction)dx_BindBufferMemory2},
+   {"vkBindImageMemory2", (PFN_vkVoidFunction)dx_BindImageMemory2},
+   {"vkCmdBeginQuery", (PFN_vkVoidFunction)dx_CmdBeginQuery},
+   {"vkCmdBeginRenderPass2", (PFN_vkVoidFunction)dx_CmdBeginRenderPass2},
+   {"vkCmdBindDescriptorSets", (PFN_vkVoidFunction)dx_CmdBindDescriptorSets},
+   {"vkCmdBindDescriptorSets2", (PFN_vkVoidFunction)dx_CmdBindDescriptorSets2},
+   {"vkCmdBindIndexBuffer", (PFN_vkVoidFunction)dx_CmdBindIndexBuffer},
+   {"vkCmdBlitImage", (PFN_vkVoidFunction)dx_CmdBlitImage},
+   {"vkCmdClearAttachments", (PFN_vkVoidFunction)dx_CmdClearAttachments},
+   {"vkCmdClearColorImage", (PFN_vkVoidFunction)dx_CmdClearColorImage},
+   {"vkCmdClearDepthStencilImage", (PFN_vkVoidFunction)dx_CmdClearDepthStencilImage},
+   {"vkCmdCopyBuffer", (PFN_vkVoidFunction)dx_CmdCopyBuffer},
+   {"vkCmdCopyBuffer2", (PFN_vkVoidFunction)dx_CmdCopyBuffer2},
+   {"vkCmdCopyBufferToImage", (PFN_vkVoidFunction)dx_CmdCopyBufferToImage},
+   {"vkCmdCopyBufferToImage2", (PFN_vkVoidFunction)dx_CmdCopyBufferToImage2},
+   {"vkCmdCopyImage", (PFN_vkVoidFunction)dx_CmdCopyImage},
+   {"vkCmdCopyImage2", (PFN_vkVoidFunction)dx_CmdCopyImage2},
+   {"vkCmdCopyImageToBuffer", (PFN_vkVoidFunction)dx_CmdCopyImageToBuffer},
+   {"vkCmdCopyImageToBuffer2", (PFN_vkVoidFunction)dx_CmdCopyImageToBuffer2},
+   {"vkCmdDispatchBase", (PFN_vkVoidFunction)dx_CmdDispatchBase},
+   {"vkCmdDispatchIndirect", (PFN_vkVoidFunction)dx_CmdDispatchIndirect},
+   {"vkCmdDrawIndexed", (PFN_vkVoidFunction)dx_CmdDrawIndexed},
+   {"vkCmdDrawIndexedIndirect", (PFN_vkVoidFunction)dx_CmdDrawIndexedIndirect},
+   {"vkCmdDrawIndexedIndirectCount", (PFN_vkVoidFunction)dx_CmdDrawIndexedIndirectCount},
+   {"vkCmdDrawIndirect", (PFN_vkVoidFunction)dx_CmdDrawIndirect},
+   {"vkCmdDrawIndirectCount", (PFN_vkVoidFunction)dx_CmdDrawIndirectCount},
+   {"vkCmdEndQuery", (PFN_vkVoidFunction)dx_CmdEndQuery},
+   {"vkCmdEndRenderPass2", (PFN_vkVoidFunction)dx_CmdEndRenderPass2},
+   {"vkCmdExecuteCommands", (PFN_vkVoidFunction)dx_CmdExecuteCommands},
+   {"vkCmdFillBuffer", (PFN_vkVoidFunction)dx_CmdFillBuffer},
+   {"vkCmdPipelineBarrier", (PFN_vkVoidFunction)dx_CmdPipelineBarrier},
+   {"vkCmdPushConstants", (PFN_vkVoidFunction)dx_CmdPushConstants},
+   {"vkCmdPushConstants2", (PFN_vkVoidFunction)dx_CmdPushConstants2},
+   {"vkCmdResetEvent", (PFN_vkVoidFunction)dx_CmdResetEvent},
+   {"vkCmdResetQueryPool", (PFN_vkVoidFunction)dx_CmdResetQueryPool},
+   {"vkCmdResolveImage", (PFN_vkVoidFunction)dx_CmdResolveImage},
+   {"vkCmdResolveImage2", (PFN_vkVoidFunction)dx_CmdResolveImage2},
+   {"vkCmdSetBlendConstants", (PFN_vkVoidFunction)dx_CmdSetBlendConstants},
+   {"vkCmdSetCullMode", (PFN_vkVoidFunction)dx_CmdSetCullMode},
+   {"vkCmdSetDepthBias", (PFN_vkVoidFunction)dx_CmdSetDepthBias},
+   {"vkCmdSetDepthBiasEnable", (PFN_vkVoidFunction)dx_CmdSetDepthBiasEnable},
+   {"vkCmdSetDepthBounds", (PFN_vkVoidFunction)dx_CmdSetDepthBounds},
+   {"vkCmdSetDepthBoundsTestEnable", (PFN_vkVoidFunction)dx_CmdSetDepthBoundsTestEnable},
+   {"vkCmdSetDepthCompareOp", (PFN_vkVoidFunction)dx_CmdSetDepthCompareOp},
+   {"vkCmdSetDepthTestEnable", (PFN_vkVoidFunction)dx_CmdSetDepthTestEnable},
+   {"vkCmdSetDepthWriteEnable", (PFN_vkVoidFunction)dx_CmdSetDepthWriteEnable},
+   {"vkCmdSetDeviceMask", (PFN_vkVoidFunction)dx_CmdSetDeviceMask},
+   {"vkCmdSetEvent", (PFN_vkVoidFunction)dx_CmdSetEvent},
+   {"vkCmdSetFrontFace", (PFN_vkVoidFunction)dx_CmdSetFrontFace},
+   {"vkCmdSetLineStipple", (PFN_vkVoidFunction)dx_CmdSetLineStipple},
+   {"vkCmdSetLineWidth", (PFN_vkVoidFunction)dx_CmdSetLineWidth},
+   {"vkCmdSetPrimitiveRestartEnable", (PFN_vkVoidFunction)dx_CmdSetPrimitiveRestartEnable},
+   {"vkCmdSetPrimitiveTopology", (PFN_vkVoidFunction)dx_CmdSetPrimitiveTopology},
+   {"vkCmdSetRasterizerDiscardEnable", (PFN_vkVoidFunction)dx_CmdSetRasterizerDiscardEnable},
+   {"vkCmdSetRenderingAttachmentLocations", (PFN_vkVoidFunction)dx_CmdSetRenderingAttachmentLocations},
+   {"vkCmdSetRenderingInputAttachmentIndices", (PFN_vkVoidFunction)dx_CmdSetRenderingInputAttachmentIndices},
+   {"vkCmdSetScissorWithCount", (PFN_vkVoidFunction)dx_CmdSetScissorWithCount},
+   {"vkCmdSetStencilCompareMask", (PFN_vkVoidFunction)dx_CmdSetStencilCompareMask},
+   {"vkCmdSetStencilOp", (PFN_vkVoidFunction)dx_CmdSetStencilOp},
+   {"vkCmdSetStencilReference", (PFN_vkVoidFunction)dx_CmdSetStencilReference},
+   {"vkCmdSetStencilTestEnable", (PFN_vkVoidFunction)dx_CmdSetStencilTestEnable},
+   {"vkCmdSetStencilWriteMask", (PFN_vkVoidFunction)dx_CmdSetStencilWriteMask},
+   {"vkCmdSetViewportWithCount", (PFN_vkVoidFunction)dx_CmdSetViewportWithCount},
+   {"vkCmdUpdateBuffer", (PFN_vkVoidFunction)dx_CmdUpdateBuffer},
+   {"vkCmdWaitEvents", (PFN_vkVoidFunction)dx_CmdWaitEvents},
+   {"vkCmdWriteTimestamp", (PFN_vkVoidFunction)dx_CmdWriteTimestamp},
+   {"vkCmdWriteTimestamp2", (PFN_vkVoidFunction)dx_CmdWriteTimestamp2},
+   {"vkCopyImageToImage", (PFN_vkVoidFunction)dx_CopyImageToImage},
+   {"vkCopyImageToMemory", (PFN_vkVoidFunction)dx_CopyImageToMemory},
+   {"vkCopyMemoryToImage", (PFN_vkVoidFunction)dx_CopyMemoryToImage},
+   {"vkCreateBufferView", (PFN_vkVoidFunction)dx_CreateBufferView},
+   {"vkCreateDescriptorPool", (PFN_vkVoidFunction)dx_CreateDescriptorPool},
+   {"vkCreateDescriptorSetLayout", (PFN_vkVoidFunction)dx_CreateDescriptorSetLayout},
+   {"vkCreateDescriptorUpdateTemplate", (PFN_vkVoidFunction)dx_CreateDescriptorUpdateTemplate},
+   {"vkCreateEvent", (PFN_vkVoidFunction)dx_CreateEvent},
+   {"vkCreatePipelineCache", (PFN_vkVoidFunction)dx_CreatePipelineCache},
+   {"vkCreatePrivateDataSlot", (PFN_vkVoidFunction)dx_CreatePrivateDataSlot},
+   {"vkCreateRenderPass2", (PFN_vkVoidFunction)dx_CreateRenderPass2},
+   {"vkCreateSampler", (PFN_vkVoidFunction)dx_CreateSampler},
+   {"vkCreateSamplerYcbcrConversion", (PFN_vkVoidFunction)dx_CreateSamplerYcbcrConversion},
+   {"vkDestroyBufferView", (PFN_vkVoidFunction)dx_DestroyBufferView},
+   {"vkDestroyDescriptorPool", (PFN_vkVoidFunction)dx_DestroyDescriptorPool},
+   {"vkDestroyDescriptorSetLayout", (PFN_vkVoidFunction)dx_DestroyDescriptorSetLayout},
+   {"vkDestroyDescriptorUpdateTemplate", (PFN_vkVoidFunction)dx_DestroyDescriptorUpdateTemplate},
+   {"vkDestroyEvent", (PFN_vkVoidFunction)dx_DestroyEvent},
+   {"vkDestroyPipelineCache", (PFN_vkVoidFunction)dx_DestroyPipelineCache},
+   {"vkDestroyPrivateDataSlot", (PFN_vkVoidFunction)dx_DestroyPrivateDataSlot},
+   {"vkDestroySampler", (PFN_vkVoidFunction)dx_DestroySampler},
+   {"vkDestroySamplerYcbcrConversion", (PFN_vkVoidFunction)dx_DestroySamplerYcbcrConversion},
+   {"vkFlushMappedMemoryRanges", (PFN_vkVoidFunction)dx_FlushMappedMemoryRanges},
+   {"vkFreeDescriptorSets", (PFN_vkVoidFunction)dx_FreeDescriptorSets},
+   {"vkGetBufferDeviceAddress", (PFN_vkVoidFunction)dx_GetBufferDeviceAddress},
+   {"vkGetBufferMemoryRequirements2", (PFN_vkVoidFunction)dx_GetBufferMemoryRequirements2},
+   {"vkGetBufferOpaqueCaptureAddress", (PFN_vkVoidFunction)dx_GetBufferOpaqueCaptureAddress},
+   {"vkGetDescriptorSetLayoutSupport", (PFN_vkVoidFunction)dx_GetDescriptorSetLayoutSupport},
+   {"vkGetDeviceBufferMemoryRequirements", (PFN_vkVoidFunction)dx_GetDeviceBufferMemoryRequirements},
+   {"vkGetDeviceGroupPeerMemoryFeatures", (PFN_vkVoidFunction)dx_GetDeviceGroupPeerMemoryFeatures},
+   {"vkGetDeviceImageMemoryRequirements", (PFN_vkVoidFunction)dx_GetDeviceImageMemoryRequirements},
+   {"vkGetDeviceImageSparseMemoryRequirements", (PFN_vkVoidFunction)dx_GetDeviceImageSparseMemoryRequirements},
+   {"vkGetDeviceImageSubresourceLayout", (PFN_vkVoidFunction)dx_GetDeviceImageSubresourceLayout},
+   {"vkGetDeviceMemoryCommitment", (PFN_vkVoidFunction)dx_GetDeviceMemoryCommitment},
+   {"vkGetDeviceMemoryOpaqueCaptureAddress", (PFN_vkVoidFunction)dx_GetDeviceMemoryOpaqueCaptureAddress},
+   {"vkGetDeviceQueue2", (PFN_vkVoidFunction)dx_GetDeviceQueue2},
+   {"vkGetEventStatus", (PFN_vkVoidFunction)dx_GetEventStatus},
+   {"vkGetImageMemoryRequirements2", (PFN_vkVoidFunction)dx_GetImageMemoryRequirements2},
+   {"vkGetImageSparseMemoryRequirements", (PFN_vkVoidFunction)dx_GetImageSparseMemoryRequirements},
+   {"vkGetImageSparseMemoryRequirements2", (PFN_vkVoidFunction)dx_GetImageSparseMemoryRequirements2},
+   {"vkGetImageSubresourceLayout2", (PFN_vkVoidFunction)dx_GetImageSubresourceLayout2},
+   {"vkGetPipelineCacheData", (PFN_vkVoidFunction)dx_GetPipelineCacheData},
+   {"vkGetPrivateData", (PFN_vkVoidFunction)dx_GetPrivateData},
+   {"vkGetRenderAreaGranularity", (PFN_vkVoidFunction)dx_GetRenderAreaGranularity},
+   {"vkGetRenderingAreaGranularity", (PFN_vkVoidFunction)dx_GetRenderingAreaGranularity},
+   {"vkGetSemaphoreCounterValue", (PFN_vkVoidFunction)dx_GetSemaphoreCounterValue},
+   {"vkInvalidateMappedMemoryRanges", (PFN_vkVoidFunction)dx_InvalidateMappedMemoryRanges},
+   {"vkMapMemory2", (PFN_vkVoidFunction)dx_MapMemory2},
+   {"vkMergePipelineCaches", (PFN_vkVoidFunction)dx_MergePipelineCaches},
+   {"vkQueueBindSparse", (PFN_vkVoidFunction)dx_QueueBindSparse},
+   {"vkQueueSubmit2", (PFN_vkVoidFunction)dx_QueueSubmit2},
+   {"vkResetCommandBuffer", (PFN_vkVoidFunction)dx_ResetCommandBuffer},
+   {"vkResetCommandPool", (PFN_vkVoidFunction)dx_ResetCommandPool},
+   {"vkResetDescriptorPool", (PFN_vkVoidFunction)dx_ResetDescriptorPool},
+   {"vkResetEvent", (PFN_vkVoidFunction)dx_ResetEvent},
+   {"vkSetEvent", (PFN_vkVoidFunction)dx_SetEvent},
+   {"vkSetPrivateData", (PFN_vkVoidFunction)dx_SetPrivateData},
+   {"vkSignalSemaphore", (PFN_vkVoidFunction)dx_SignalSemaphore},
+   {"vkTransitionImageLayout", (PFN_vkVoidFunction)dx_TransitionImageLayout},
+   {"vkTrimCommandPool", (PFN_vkVoidFunction)dx_TrimCommandPool},
+   {"vkUnmapMemory2", (PFN_vkVoidFunction)dx_UnmapMemory2},
+   {"vkUpdateDescriptorSetWithTemplate", (PFN_vkVoidFunction)dx_UpdateDescriptorSetWithTemplate},
+   {"vkUpdateDescriptorSets", (PFN_vkVoidFunction)dx_UpdateDescriptorSets},
+   {"vkWaitSemaphores", (PFN_vkVoidFunction)dx_WaitSemaphores},
+   {"vkCmdPushDescriptorSetKHR", (PFN_vkVoidFunction)dx_CmdPushDescriptorSetKHR},
+   {"vkCmdPushDescriptorSet2KHR", (PFN_vkVoidFunction)dx_CmdPushDescriptorSet2KHR},
+   {"vkCmdPushDescriptorSetWithTemplateKHR", (PFN_vkVoidFunction)dx_CmdPushDescriptorSetWithTemplateKHR},
+   {"vkCmdPushDescriptorSetWithTemplate2KHR", (PFN_vkVoidFunction)dx_CmdPushDescriptorSetWithTemplate2KHR},
+   {"vkCmdPushDescriptorSet", (PFN_vkVoidFunction)dx_CmdPushDescriptorSetKHR},
+   {"vkCmdPushDescriptorSet2", (PFN_vkVoidFunction)dx_CmdPushDescriptorSet2KHR},
+   {"vkCmdPushDescriptorSetWithTemplate", (PFN_vkVoidFunction)dx_CmdPushDescriptorSetWithTemplateKHR},
+   {"vkCmdPushDescriptorSetWithTemplate2", (PFN_vkVoidFunction)dx_CmdPushDescriptorSetWithTemplate2KHR},
+   {"vkCmdBeginRenderingKHR", (PFN_vkVoidFunction)dx_CmdBeginRendering},
+   {"vkCmdEndRenderingKHR", (PFN_vkVoidFunction)dx_CmdEndRendering},
+   {"vkCmdEndRendering2KHR", (PFN_vkVoidFunction)dx_CmdEndRendering},
+   {"vkCmdEndRendering2EXT", (PFN_vkVoidFunction)dx_CmdEndRendering},
+   {"vkCmdPipelineBarrier2KHR", (PFN_vkVoidFunction)dx_CmdPipelineBarrier2},
+   {"vkCmdBindVertexBuffers2EXT", (PFN_vkVoidFunction)dx_CmdBindVertexBuffers2},
+   {"vkCmdBindIndexBuffer2KHR", (PFN_vkVoidFunction)dx_CmdBindIndexBuffer2},
+   {"vkBindBufferMemory2KHR", (PFN_vkVoidFunction)dx_BindBufferMemory2},
+   {"vkBindImageMemory2KHR", (PFN_vkVoidFunction)dx_BindImageMemory2},
+   {"vkGetBufferMemoryRequirements2KHR", (PFN_vkVoidFunction)dx_GetBufferMemoryRequirements2},
+   {"vkGetImageMemoryRequirements2KHR", (PFN_vkVoidFunction)dx_GetImageMemoryRequirements2},
+   {"vkCreateRenderPass2KHR", (PFN_vkVoidFunction)dx_CreateRenderPass2},
+   {"vkCmdBeginRenderPass2KHR", (PFN_vkVoidFunction)dx_CmdBeginRenderPass2},
+   {"vkCmdEndRenderPass2KHR", (PFN_vkVoidFunction)dx_CmdEndRenderPass2},
+   {"vkAcquireNextImage2KHR", (PFN_vkVoidFunction)dx_AcquireNextImage2KHR},
+   {"vkCmdSetVertexInputEXT", (PFN_vkVoidFunction)dx_CmdSetVertexInputEXT},
 };
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
