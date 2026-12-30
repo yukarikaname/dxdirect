@@ -107,6 +107,17 @@ fn main() {
     }
     eprintln!("applied {applied} patch(es)");
 
+    // Snapshot the captured region contents for the post-render diff.
+    let snap: Vec<(u64, Vec<u8>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            CapEvent::Memory(m) if m.kind == CAP_MEMORY_RESOURCE => {
+                Some((m.address, m.data.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
     let events: Vec<CapEvent> = events
         .into_iter()
         .filter(|e| !matches!(e, CapEvent::Memory(m) if m.kind == CAP_MEMORY_EXPECTED))
@@ -117,6 +128,42 @@ fn main() {
         .execute_events(&events)
         .expect("execute patched capture");
     std::thread::sleep(Duration::from_millis(100));
+
+    // --dump-diff: read every captured region back from the LIVE session
+    // and report what the kext wrote into user-visible memory during
+    // replay (rebuilt execution records would show up here).
+    if args.iter().any(|a| a == "--dump-diff") {
+        let mut total = 0;
+        for (va, data) in &snap {
+            let live = match session.read_region(*va, 0, data.len()) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("{va:#x}: read failed: {e}");
+                    continue;
+                }
+            };
+            let mut diffs = Vec::new();
+            for (i, (a, b)) in live.iter().zip(data.iter()).enumerate() {
+                if a != b {
+                    diffs.push((i, *b, *a));
+                }
+            }
+            if !diffs.is_empty() {
+                total += diffs.len();
+                println!(
+                    "{va:#x}: {} differing byte(s), first 16:",
+                    diffs.len()
+                );
+                for (i, before, after) in diffs.iter().take(16) {
+                    println!(
+                        "  +{i:#06x}: {:02x} -> {:02x}",
+                        before, after
+                    );
+                }
+            }
+        }
+        println!("dump-diff: {total} differing byte(s) across {} region(s)", snap.len());
+    }
 
     // Output view: 8x8 BGRA8 at OutputHeap 0x104d30000 + 0x200 (view #05).
     let bytes = session

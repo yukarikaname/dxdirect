@@ -6085,3 +6085,64 @@ viewport/RT/geometry for a dynamic draw), (3) multi-draw/tail
 encoding. Next offline step: disassemble the kext stream parser (find
 the a3-magic/u32 validator and the c3-table consumer in AGXG18G) to
 pin (1)-(2) statically.
+
+## The authoring surface is CONFIRMED: setup + resources (dump-diff closes the kernel-command thread) (2026-12-30)
+
+### Post-replay memory diff (--dump-diff in render_probe)
+
+render_probe now reads EVERY captured region back from the live session
+after execute_events and diffs against the captured bytes. Baseline
+replay result:
+
+| region | diff | identity |
+|---|---|---|
+| 0x104d30000 (OutputHeap) | 128 bytes, all 00->ff at +0x202/+0x203/... | the rendered red 8x8 view (expected) |
+| 0x104d70000 | 35 bytes, random-looking | NOTIF QUEUE: kext notification records (timestamps) |
+| 0x104d94000 / 0x104d98000 (shmems) | READ FAILED (unmapped) | shmems use a different mapping path in replay |
+| all other 22 regions | ZERO diffs | untouched |
+
+**No rebuilt execution record ever lands in user-visible memory.** The
+kext's reconstructed kernel commands/records stay kernel-side; the
+2512B render record (below) is not recoverable by post-replay reads.
+
+### The render kernel-command record (kext-internal grammar, from disassembly)
+
+AGXRenderHardwareKernelCommand::parseAndValidate (0x8cb085c): consumes
+a **0x9d0 (2512B) fixed record** from its parser and copies named
+fields into a 0x2b0 (688B) struct. Record field offsets (raw stream):
++0xc8..0x128 (64B state block), +0x138 (u64), +0x188..0x1c8, +0x234
+(u32), +0x240 (byte), +0x247 (byte), +0x24c (u64), +0x254 (u32),
++0x4d8..0x510, +0x548 (u64), +0x598..0x5d8, +0x658 (u64), +0x660
+(u32), +0x8b0 (byte). Dispatch: processSegmentKernelCommand (the AGX
+override - it DOES call the parser suite directly) switches base u64
+type 0x10000 -> HWKC (192B) -> subtype at HWKC+0xb0 {0-2, 3, 6, 7} ->
+render/fast-render/compute/VRR paths; types 3/4/0xb/0xe -> event and
+other classes. This record lives in the command buffer (Metal-internal
+VA, never captured, never rebuilt user-side).
+
+### Stream roles, finally coherent
+
+- SHORT stream (138B) = program-declaration buffer: header (11 05 P1 /
+  11 07 / 11 19 S), 0x41 wall, two 09 state writes, d4/d1/d0 markers,
+  tail cluster, `e3 00 14 10`, c3 x3, **a3 block** (u32=0x10 STRICT -
+  0x00/0x20 poison; u16=0x30 free; the same 10 bytes as the library
+  VS-container headers = 256B container size declaration), end.
+- LONG stream (1998B) = render-command buffer: 3 units (wall +
+  preambles + core chains), c3 x32, tail cluster (d6/d1/d0 markers,
+  inert bind word), end. NO a3 block.
+- The dump-diff + probe matrix together prove: stream VALUE fields
+  (a3-u16, c3-XX, core sub/trail/XX, 11-01 operand, 11-03 sub) are all
+  inert for this draw; only framing/opcodes/a3-u32 are strict. The
+  LIVE draw semantics ride in the setup sequence + resource contents.
+
+### Strategic conclusion (the wall, re-shaped)
+
+The kext synthesizes the 2512B render record and all execution state
+from the 44-call setup sequence; dxdirect does NOT need to author
+kernel commands or crack the 11/09 value grammar for the triangle
+class. The authoring surface is exactly the ROADMAP's "render-RESOURCE
+management" layer: parameterize the NEW_RESOURCE requests (program
+objects, heap views, stream refs) + resource contents. Proven live so
+far: shader code slots (FS green / VS half-triangle), vertex payload
+(centroid presets). Next: view/RT objects (size/format authoring ->
+render targets bigger than 8x8), then program-object fields.
