@@ -1245,6 +1245,38 @@ main(int argc, char **argv)
           * lowering (store_output has no AGX emitter case; the epilog part
           * writes the tilebuffer colour registers). v1: no ZS/sample-mask
           * epilog. */
+         /* Arrayed FS outputs (RenderPearl's coeff feedback shape:
+          * nir_lower_io encodes the output-slot index in
+          * store_output.src[1] / load_output.src[0], SSA when the index
+          * is dynamic) trip the epilog lowering's nir_src_as_uint
+          * asserts (nir_src_is_const, agx_nir_prolog_epilog.c). Fail
+          * closed with a clean refusal so the ICD's stub-pipeline
+          * fallback engages instead of aborting the compiler. */
+         bool dyn_output_slot = false;
+         nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+                  if (ii->intrinsic == nir_intrinsic_store_output &&
+                      ii->num_components >= 2 &&
+                      !nir_src_is_const(ii->src[1]))
+                     dyn_output_slot = true;
+                  if (ii->intrinsic == nir_intrinsic_load_output &&
+                      ii->num_components >= 1 &&
+                      !nir_src_is_const(ii->src[0]))
+                     dyn_output_slot = true;
+               }
+            }
+         }
+         if (dyn_output_slot) {
+            fprintf(stderr,
+                    "agx3c: dynamic FS output-slot indexing is not "
+                    "supported (fail closed)\n");
+            return 1;
+         }
+
          AGX3C_CKPT("ckpt pre-epilog\n\n");
          bool epi = agx_nir_lower_fs_output_to_epilog_for_device(
             nir, target_chip(target), &fs_epilog_link);
