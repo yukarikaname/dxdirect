@@ -1836,6 +1836,33 @@ dx_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
       p->vs_module = vs;
       p->fs_module = fs;
 
+      /* Vertex-input profile (engine-side spec for the VBO path): the
+       * attribute layout the pipeline was created with -- bindings
+       * (binding/stride/rate) and attributes (location/binding/offset/
+       * format) -- feeds the agx3c synthesized-layout contract (one
+       * R32G32B32A32_FLOAT slot per read location) and the ICD's future
+       * per-draw VBO publication. */
+      if (ci->pVertexInputState) {
+         const VkPipelineVertexInputStateCreateInfo *vi =
+            ci->pVertexInputState;
+         dx_dbg("PipeVtx[%u]: bindings=%u attrs=%u", i,
+                vi->vertexBindingDescriptionCount,
+                vi->vertexAttributeDescriptionCount);
+         for (uint32_t b = 0;
+              b < vi->vertexBindingDescriptionCount && b < 8; b++)
+            dx_dbg("  PipeVtx bind[%u]: loc=%u stride=%u rate=%u", b,
+                   vi->pVertexBindingDescriptions[b].binding,
+                   vi->pVertexBindingDescriptions[b].stride,
+                   (int)vi->pVertexBindingDescriptions[b].inputRate);
+         for (uint32_t a = 0;
+              a < vi->vertexAttributeDescriptionCount && a < 16; a++)
+            dx_dbg("  PipeVtx attr[%u]: loc=%u bind=%u off=%u fmt=%d", a,
+                   vi->pVertexAttributeDescriptions[a].location,
+                   vi->pVertexAttributeDescriptions[a].binding,
+                   vi->pVertexAttributeDescriptions[a].offset,
+                   (int)vi->pVertexAttributeDescriptions[a].format);
+      }
+
       dx_dbg("CreateGraphicsPipelines[%u]: VS %u B, FS %s", i,
              vs ? vs->spirv_size : 0, fs ? "present" : "none");
       /* Compile vertex stage (plain). On failure: v0 acknowledges the
@@ -2400,6 +2427,12 @@ dx_CmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                         const VkDeviceSize *pOffsets)
 {
    dx_dbg("CmdBindVertexBuffers: first=%u count=%u", firstBinding, bindingCount);
+   /* VBO profile (engine-side spec): buffer identities + offsets the
+    * draws will fetch through. */
+   for (uint32_t b = 0; pBuffers && b < bindingCount && b < 8; b++)
+      dx_dbg("  vtxbuf[%u]: buf=%llx off=%llu", firstBinding + b,
+             (unsigned long long)(uintptr_t)pBuffers[b],
+             (unsigned long long)(pOffsets ? pOffsets[b] : 0));
    dx_vk_command_buffer *cb = (dx_vk_command_buffer *)commandBuffer;
    if (!cb || !cb->begun || cb->ended || !pBuffers)
       return;
@@ -3319,8 +3352,26 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_CmdPushDescriptors(VkCommandBuffer commandBuffer, void *layout,
                       uint32_t descriptorWriteCount, void *pDescriptorWrites)
 {
-   (void)commandBuffer; (void)layout; (void)descriptorWriteCount;
-   (void)pDescriptorWrites; /* push descriptors: recorded-noop v0 */
+   (void)commandBuffer;
+   /* Push-descriptor profile (the game's required set): writes carry
+    * buffer/image identities inline; execution stays a no-op. */
+   dx_dbg("CmdPushDescriptors: layout=%p writes=%u", layout,
+          descriptorWriteCount);
+   const VkWriteDescriptorSet *ws = (const VkWriteDescriptorSet *)pDescriptorWrites;
+   for (uint32_t i = 0; ws && i < descriptorWriteCount && i < 8; i++)
+      dx_dbg("  push[%u] b=%u+%u type=%d cnt=%u buf=%llx+0x%llx img=%llx",
+             i, ws[i].dstBinding, ws[i].dstArrayElement,
+             (int)ws[i].descriptorType, ws[i].descriptorCount,
+             (unsigned long long)(ws[i].pBufferInfo
+                                     ? (uintptr_t)ws[i].pBufferInfo->buffer
+                                     : 0),
+             (unsigned long long)(ws[i].pBufferInfo ? ws[i].pBufferInfo->offset
+                                                    : 0),
+             (unsigned long long)(ws[i].pImageInfo
+                                     ? (uintptr_t)ws[i].pImageInfo->imageView
+                                     : 0));
+   (void)descriptorWriteCount;
+   (void)pDescriptorWrites;
 }
 
 /* synchronization2 / query-pool entry points: no-op recorders so the
@@ -3801,15 +3852,158 @@ dx_CreateDescriptorPool(VkDevice device, const void *pCreateInfo,
    return *pDescriptorPool ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
+/* --- Descriptor set tracking (engine-side prerequisite).
+ *
+ * v0 baked descriptors into the template engine's library carrier table,
+ * so game descriptor updates were recorded-noops. The engine side needs
+ * the real picture: which sets/bindings the game writes, with what
+ * types, counts, and buffer/image identities, plus dynamic offsets --
+ * the heap publication contract (backends/agx/NOTES: descriptor GPU VAs
+ * at preamble halfword slot*4, per-set heap bases at slots 60..63)
+ * consumes exactly this. v1 records state and profiles it through
+ * dx_dbg; execution still fails closed. Handles are real structs now
+ * (magic-guarded), not opaque phalloc blobs. */
+#define DX_DESC_MAX_BINDINGS 64
+#define DX_DESC_LAYOUT_MAGIC 0x44584C41u /* DXDL-A */
+#define DX_DESC_SET_MAGIC    0x44585345u /* DXDS-E */
+
+typedef struct dx_vk_desc_binding {
+   uint32_t binding;
+   VkDescriptorType type;
+   uint32_t stage_flags;
+} dx_vk_desc_binding;
+
+typedef struct dx_vk_desc_layout {
+   uint32_t magic;
+   uint32_t binding_count;
+   uint32_t overflow; /* bindings beyond the DX_DESC_MAX_BINDINGS cap */
+   dx_vk_desc_binding bindings[DX_DESC_MAX_BINDINGS];
+} dx_vk_desc_layout;
+
+typedef struct dx_vk_desc_write_rec {
+   int valid;
+   int logged;   /* profile-dedup watermark */
+   int is_push;
+   VkDescriptorType type;
+   uint32_t dst_array;
+   uint32_t count;
+   uint64_t buffer;
+   uint64_t offset;
+   uint64_t range;
+   uint64_t image_view;
+   uint64_t texel_view;
+   uint64_t sampler; /* from pImageInfo (VkDescriptorImageInfo.sampler) */
+} dx_vk_desc_write_rec;
+
+typedef struct dx_vk_desc_set {
+   uint32_t magic;
+   dx_vk_desc_layout *layout;
+   uint64_t writes; /* total recorded writes */
+   dx_vk_desc_write_rec bindings[DX_DESC_MAX_BINDINGS];
+} dx_vk_desc_set;
+
+static dx_vk_desc_set *
+dx_desc_set_of(VkDescriptorSet s)
+{
+   dx_vk_desc_set *set = (dx_vk_desc_set *)s;
+   return (set && set->magic == DX_DESC_SET_MAGIC) ? set : NULL;
+}
+
+static dx_vk_desc_layout *
+dx_desc_layout_of(VkDescriptorSetLayout l)
+{
+   dx_vk_desc_layout *lay = (dx_vk_desc_layout *)l;
+   return (lay && lay->magic == DX_DESC_LAYOUT_MAGIC) ? lay : NULL;
+}
+
+/* Record one write into the set's binding slot and profile it (change-
+ * detected: identical rewrites do not re-log). dstBinding beyond the cap
+ * is dropped -- tracking fails closed there, the log says so. */
+static void
+dx_desc_record_write(dx_vk_desc_set *set, const VkWriteDescriptorSet *w,
+                     int is_push)
+{
+   if (!set || !w)
+      return;
+   if (w->dstBinding >= DX_DESC_MAX_BINDINGS) {
+      dx_dbg("DescWrite: binding=%u beyond cap %d (untracked)",
+             w->dstBinding, DX_DESC_MAX_BINDINGS);
+      return;
+   }
+   dx_vk_desc_write_rec rec = {0};
+   rec.valid = 1;
+   rec.is_push = is_push;
+   rec.type = w->descriptorType;
+   rec.dst_array = w->dstArrayElement;
+   rec.count = w->descriptorCount;
+   if (w->pBufferInfo) {
+      rec.buffer = (uint64_t)(uintptr_t)w->pBufferInfo->buffer;
+      rec.offset = w->pBufferInfo->offset;
+      rec.range = w->pBufferInfo->range;
+   } else if (w->pImageInfo) {
+      rec.image_view = (uint64_t)(uintptr_t)w->pImageInfo->imageView;
+      rec.sampler = (uint64_t)(uintptr_t)w->pImageInfo->sampler;
+   } else if (w->pTexelBufferView) {
+      rec.texel_view = (uint64_t)(uintptr_t)w->pTexelBufferView[0];
+   }
+   dx_vk_desc_write_rec *cur = &set->bindings[w->dstBinding];
+   const int changed =
+      !cur->valid || cur->is_push != rec.is_push ||
+      cur->type != rec.type || cur->dst_array != rec.dst_array ||
+      cur->count != rec.count || cur->buffer != rec.buffer ||
+      cur->offset != rec.offset || cur->range != rec.range ||
+      cur->image_view != rec.image_view || cur->texel_view != rec.texel_view ||
+      cur->sampler != rec.sampler;
+   const int logged = cur->logged;
+   set->bindings[w->dstBinding] = rec;
+   set->bindings[w->dstBinding].logged = logged;
+   set->writes++;
+   if (changed) {
+      set->bindings[w->dstBinding].logged = 1;
+      dx_dbg("DescWrite%s: set=%p b=%u+%u type=%d cnt=%u buf=%llx+0x%llx/0x%llx"
+             " img=%llx tv=%llx smp=%llx",
+             is_push ? "(push)" : "", (void *)set, w->dstBinding,
+             w->dstArrayElement, (int)w->descriptorType, w->descriptorCount,
+             (unsigned long long)rec.buffer,
+             (unsigned long long)rec.offset,
+             (unsigned long long)rec.range,
+             (unsigned long long)rec.image_view,
+             (unsigned long long)rec.texel_view,
+             (unsigned long long)rec.sampler);
+   }
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 dx_CreateDescriptorSetLayout(VkDevice device, const void *pCreateInfo,
     const VkAllocationCallbacks *pAllocator, VkDescriptorSetLayout *pDescriptorSetLayout)
 {
-   (void)device; (void)pCreateInfo; (void)pAllocator;
-   if (!pDescriptorSetLayout)
+   (void)device; (void)pAllocator;
+   if (!pDescriptorSetLayout || !pCreateInfo)
       return VK_ERROR_INITIALIZATION_FAILED;
-   *pDescriptorSetLayout = (VkDescriptorSetLayout)dx_phalloc();
-   return *pDescriptorSetLayout ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+   const VkDescriptorSetLayoutCreateInfo *ci = pCreateInfo;
+   dx_vk_desc_layout *lay = calloc(1, sizeof(*lay));
+   if (!lay)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   lay->magic = DX_DESC_LAYOUT_MAGIC;
+   lay->binding_count = ci->bindingCount;
+   for (uint32_t i = 0; i < ci->bindingCount; i++) {
+      if (i < DX_DESC_MAX_BINDINGS) {
+         lay->bindings[i].binding = ci->pBindings[i].binding;
+         lay->bindings[i].type = ci->pBindings[i].descriptorType;
+         lay->bindings[i].stage_flags = ci->pBindings[i].stageFlags;
+      } else {
+         lay->overflow++;
+      }
+   }
+   *pDescriptorSetLayout = (VkDescriptorSetLayout)lay;
+   dx_dbg("DescSetLayout: bindings=%u overflow=%u", ci->bindingCount,
+          lay->overflow);
+   for (uint32_t i = 0; i < ci->bindingCount && i < 16; i++)
+      if (i < DX_DESC_MAX_BINDINGS)
+         dx_dbg("  layout b%u: type=%d stage=0x%x",
+                lay->bindings[i].binding, (int)lay->bindings[i].type,
+                lay->bindings[i].stage_flags);
+   return VK_SUCCESS;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -3911,7 +4105,9 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_DestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout x, const VkAllocationCallbacks *pAllocator)
 {
    (void)device; (void)pAllocator;
-   free(x);
+   dx_vk_desc_layout *lay = dx_desc_layout_of(x);
+   if (lay)
+      free(lay);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4010,10 +4206,21 @@ dx_AllocateDescriptorSets(VkDevice device,
                           VkDescriptorSet *pDescriptorSets)
 {
    (void)device;
-   if (!pAllocateInfo || !pDescriptorSets)
+   if (!pAllocateInfo || !pDescriptorSets ||
+       !pAllocateInfo->pSetLayouts)
       return VK_ERROR_INITIALIZATION_FAILED;
-   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++)
-      pDescriptorSets[i] = (VkDescriptorSet)dx_phalloc();
+   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
+      dx_vk_desc_set *set = calloc(1, sizeof(*set));
+      if (!set) {
+         while (i-- > 0)
+            free((void *)pDescriptorSets[i]);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      set->magic = DX_DESC_SET_MAGIC;
+      set->layout = dx_desc_layout_of(pAllocateInfo->pSetLayouts[i]);
+      pDescriptorSets[i] = (VkDescriptorSet)set;
+   }
+   dx_dbg("DescAlloc: count=%u", pAllocateInfo->descriptorSetCount);
    return VK_SUCCESS;
 }
 
@@ -4023,8 +4230,11 @@ dx_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
                       const VkDescriptorSet *pDescriptorSets)
 {
    (void)device; (void)descriptorPool;
-   for (uint32_t i = 0; i < descriptorSetCount; i++)
-      free((void *)pDescriptorSets[i]);
+   for (uint32_t i = 0; i < descriptorSetCount; i++) {
+      dx_vk_desc_set *set = dx_desc_set_of(pDescriptorSets[i]);
+      if (set)
+         free(set);
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4033,10 +4243,23 @@ dx_UpdateDescriptorSets(VkDevice device, uint32_t writeCount,
                         uint32_t copyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies)
 {
-   (void)device; (void)writeCount; (void)pDescriptorWrites;
-   (void)copyCount; (void)pDescriptorCopies;
-   /* v0: the template engine's descriptors are baked into the library
-    * carrier table; game-style descriptor updates are recorded-noop. */
+   (void)device;
+   /* Engine-side prerequisite: record every game write into its set's
+    * binding table (change-detected dx_dbg profile). Execution still
+    * fails closed -- the template carrier table remains the only path
+    * that paints. */
+   for (uint32_t i = 0; i < writeCount; i++) {
+      dx_vk_desc_set *set = dx_desc_set_of(pDescriptorWrites[i].dstSet);
+      if (!set) {
+         dx_dbg("DescUpdate: write[%u] dstSet=%p untracked", i,
+                (void *)pDescriptorWrites[i].dstSet);
+         continue;
+      }
+      dx_desc_record_write(set, &pDescriptorWrites[i], 0);
+   }
+   if (copyCount)
+      dx_dbg("DescUpdate: copies=%u (untracked v1)", copyCount);
+   (void)pDescriptorCopies;
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4044,8 +4267,11 @@ dx_UpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet descriptorSe
                                    VkDescriptorUpdateTemplate descriptorUpdateTemplate,
                                    const void *pData)
 {
-   (void)device; (void)descriptorSet; (void)descriptorUpdateTemplate;
-   (void)pData;
+   (void)device; (void)pData;
+   /* If the game ever takes the template-update path, the writes stay
+    * untracked -- say so loudly rather than silently. */
+   dx_dbg("DescUpdateTemplate: set=%p tmpl=%p (untracked v1)",
+          (void *)descriptorSet, (void *)descriptorUpdateTemplate);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4081,8 +4307,24 @@ dx_CmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer,
                            VkDescriptorSetLayout layout, uint32_t descriptorWriteCount,
                            const void *pDescriptorWrites)
 {
-   (void)commandBuffer; (void)pipelineBindPoint; (void)layout;
-   (void)descriptorWriteCount; (void)pDescriptorWrites;
+   (void)commandBuffer; (void)pipelineBindPoint;
+   dx_dbg("CmdPushDescriptorSetKHR: layout=%p writes=%u", (void *)layout,
+          descriptorWriteCount);
+   const VkWriteDescriptorSet *ws = (const VkWriteDescriptorSet *)pDescriptorWrites;
+   for (uint32_t i = 0; ws && i < descriptorWriteCount && i < 8; i++)
+      dx_dbg("  push[%u] b=%u+%u type=%d cnt=%u buf=%llx+0x%llx img=%llx",
+             i, ws[i].dstBinding, ws[i].dstArrayElement,
+             (int)ws[i].descriptorType, ws[i].descriptorCount,
+             (unsigned long long)(ws[i].pBufferInfo
+                                     ? (uintptr_t)ws[i].pBufferInfo->buffer
+                                     : 0),
+             (unsigned long long)(ws[i].pBufferInfo ? ws[i].pBufferInfo->offset
+                                                    : 0),
+             (unsigned long long)(ws[i].pImageInfo
+                                     ? (uintptr_t)ws[i].pImageInfo->imageView
+                                     : 0));
+   (void)descriptorWriteCount;
+   (void)pDescriptorWrites;
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4208,6 +4450,26 @@ dx_CmdBindDescriptorSets(VkCommandBuffer                             commandBuff
     const uint32_t*                             pDynamicOffsets)
 {
    dx_dbg("CmdBindDescriptorSets: sets=%u", descriptorSetCount);
+   /* Bind-time profile: which sets the draw will consume, plus dynamic
+    * offsets (UBO/VBO offsets the engine must fold into heap words). */
+   if (pDescriptorSets) {
+      for (uint32_t i = 0; i < descriptorSetCount && i < 8; i++) {
+         dx_vk_desc_set *set = dx_desc_set_of(pDescriptorSets[i]);
+         dx_dbg("  bind set[%u]=%p %s%s", i, (void *)pDescriptorSets[i],
+                set ? "tracked" : "UNTRACKED",
+                set ? "" : "");
+         if (set)
+            dx_dbg("  bind set[%u] writes=%llu", i,
+                   (unsigned long long)set->writes);
+      }
+   }
+   if (dynamicOffsetCount && pDynamicOffsets) {
+      dx_dbg("  dynOffsets=%u: %u,%u,%u,%u", dynamicOffsetCount,
+             pDynamicOffsets[0],
+             dynamicOffsetCount > 1 ? pDynamicOffsets[1] : 0,
+             dynamicOffsetCount > 2 ? pDynamicOffsets[2] : 0,
+             dynamicOffsetCount > 3 ? pDynamicOffsets[3] : 0);
+   }
    (void)commandBuffer;
    (void)pipelineBindPoint;
    (void)layout;
