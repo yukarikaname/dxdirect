@@ -38,6 +38,15 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_chip.h"
+
+/* Pipeline checkpoints for bisecting compiler walls; silent unless
+ * AGX3C_CKPT=1 (the ICD captures agx3c stderr, so keep normal runs
+ * quiet). */
+#define AGX3C_CKPT(...) \
+   do { \
+      if (getenv("AGX3C_CKPT")) \
+         fprintf(stderr, __VA_ARGS__); \
+   } while (0)
 #include "lib/agx_uvs.h"
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/nir_spirv.h"
@@ -577,14 +586,14 @@ agx3c_fold_tests_zs_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 /* ------------------------------------------------------------------ */
 #define DX_DESC_BINDING_STRIDE_B 64
 
-static nir_def *
-agx3c_texture_deref_to_handle(nir_builder *b, nir_deref_instr *d)
+/* Walk to the variable root through cast/struct derefs: vtn's raw
+ * shape is tex_src -> deref_cast -> ... -> var (the conv pass runs
+ * right after spirv_to_nir and sees the cast; later passes may
+ * collapse the chain). Descriptor arrays fail closed. */
+static const nir_variable *
+agx3c_tex_deref_var(nir_deref_instr *d)
 {
    bool dbg = getenv("AGX3C_DUMP_DEREF") != NULL;
-   /* Walk to the variable root through cast/struct derefs: vtn's raw
-    * shape is tex_src -> deref_cast -> ... -> var (the conv pass runs
-    * right after spirv_to_nir and sees the cast; later passes may
-    * collapse the chain). Descriptor arrays fail closed. */
    nir_deref_instr *root = d;
    for (;;) {
       if (root->deref_type == nir_deref_type_var)
@@ -620,12 +629,46 @@ agx3c_texture_deref_to_handle(nir_builder *b, nir_deref_instr *d)
                  (int)glsl_get_base_type(t));
       return NULL;
    }
-   if (dbg)
+   return v;
+}
+
+static nir_def *
+agx3c_texture_deref_to_handle(nir_builder *b, nir_deref_instr *d)
+{
+   const nir_variable *v = agx3c_tex_deref_var(d);
+   if (!v)
+      return NULL;
+   if (getenv("AGX3C_DUMP_DEREF"))
       fprintf(stderr, "agx3c: tex-conv CONVERT set=%u binding=%u\n",
               v->data.descriptor_set, v->data.binding);
    return nir_bindless_image_agx(
       b,
       nir_imm_int(b, (int)v->data.binding * DX_DESC_BINDING_STRIDE_B),
+      .desc_set = v->data.descriptor_set);
+}
+
+/* The g17p combined-sampler candidate wants the sampler handle as a
+ * bindless_sampler_agx whose byte offset sits 32 past the texture
+ * descriptor word (the Gen9 sampled-descriptor layout: 32B texture,
+ * sampler state at +32; agx_nir_lower_agx3b_combined_sampler.c
+ * g17p_combined_sampler_candidate) and whose second source is the 16-bit
+ * native sampler heap index. v0 pins the index to 0: the sampler table
+ * is rebased per draw (HAL200 bounded fragment ABI) and the ICD publishes
+ * sampler state with its descriptor heap (engine work, NOTES). */
+static nir_def *
+agx3c_sampler_deref_to_handle(nir_builder *b, nir_deref_instr *d)
+{
+   const nir_variable *v = agx3c_tex_deref_var(d);
+   if (!v)
+      return NULL;
+   if (getenv("AGX3C_DUMP_DEREF"))
+      fprintf(stderr, "agx3c: tex-conv SAMPLER set=%u binding=%u\n",
+              v->data.descriptor_set, v->data.binding);
+   return nir_bindless_sampler_agx(
+      b,
+      nir_imm_int(b,
+                  (int)v->data.binding * DX_DESC_BINDING_STRIDE_B + 32),
+      nir_imm_intN_t(b, 0, 16),
       .desc_set = v->data.descriptor_set);
 }
 
@@ -655,15 +698,10 @@ agx3c_convert_texture_derefs_cb(nir_builder *b, nir_instr *instr, void *data)
       if (sid >= 0) {
          nir_deref_instr *d = nir_src_as_deref(tex->src[sid].src);
          b->cursor = nir_before_instr(instr);
-         if (agx3c_texture_deref_to_handle(b, d)) {
+         nir_def *sh = agx3c_sampler_deref_to_handle(b, d);
+         if (sh) {
             nir_steal_tex_src(tex, nir_tex_src_sampler_deref);
-            /* v0: constant sampler index. The driver reads the real
-             * index from the descriptor's sw tail at runtime
-             * (hk_sampled_image_descriptor_sw.sampler_index); the ICD
-             * publishes sampler state with its descriptor heap (engine
-             * work, NOTES). */
-            nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle,
-                                  nir_imm_intN_t(b, 0, 16));
+            nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, sh);
             progress = true;
          }
       }
@@ -693,6 +731,32 @@ agx3c_convert_texture_derefs_cb(nir_builder *b, nir_instr *instr, void *data)
       }
    }
    return false;
+}
+
+/* load_descriptor_set_agx -> load_preamble mapping. The indexed-sampler
+ * crawls (agx_nir_lower_g17p_indexed_samplers) read their per-set heap
+ * base through load_descriptor_set_agx; the AGX emitter has no case for
+ * that intrinsic (the driver resolves it in hk lower_uniforms,
+ * hk_shader.c). dxdirect convention: descriptor GPU VAs occupy preamble
+ * halfwords slot*4 (reserved_preamble=256); slots 60..63 are reserved
+ * for per-set heap base pointers, so the crawls' set_base + offset
+ * addressing lands inside the ICD-published descriptor heap (engine
+ * work, NOTES). Sets beyond the reservation fail closed. */
+static bool
+agx3c_set_agx_to_preamble_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_descriptor_set_agx)
+      return false;
+   const unsigned set = nir_intrinsic_desc_set(intr);
+   if (set > 3)
+      return false;
+   b->cursor = nir_before_instr(instr);
+   nir_def_replace(&intr->def,
+                   nir_load_preamble(b, 1, 64, .base = (60 + set) * 4));
+   return true;
 }
 
 /* Dead var-derefs trip the emitter's "should've been lowered" assert:
@@ -862,12 +926,47 @@ main(int argc, char **argv)
       return 1;
    }
    nir_validate_shader(nir, "after spirv_to_nir");
+   /* asahi_clc.c order: lower function-temp initializers, returns, then
+    * inline everything into main and drop the callees. vtn emits a real
+    * nir_call_instr for every OpFunctionCall (vtn_cfg.c has no inliner);
+    * MC's shader-library functions (calculateFinalColor, linear_fog_value)
+    * arrive as calls plus param/return_tmp derefs, and the AGX emitter has
+    * no case for call instrs -- it dies on "should've been lowered"
+    * (agx_compile.c agx_emit_instr). Inlining also lets the texture
+    * conversion below see every tex instr in one body. */
+   {
+      /* bisect: AGX3C_INLINE_STEPS=1 var-inits, 2 +returns, 3 +inline,
+       * 4 (default) +remove_non_exported. */
+      int steps = 4;
+      const char *se = getenv("AGX3C_INLINE_STEPS");
+      if (se) steps = atoi(se);
+      if (steps >= 1)
+         NIR_PASS(_, nir, nir_lower_variable_initializers,
+                  nir_var_function_temp);
+      if (steps >= 2)
+         NIR_PASS(_, nir, nir_lower_returns);
+      if (steps >= 3)
+         NIR_PASS(_, nir, nir_inline_functions);
+      if (steps >= 4) {
+         /* vtn only marks is_exported from SpvLinkageTypeExport, which
+          * Vulkan SPIR-V never carries -- so main is unexported and
+          * nir_remove_non_exported would unlink the ENTRYPOINT itself
+          * (nir_shader_get_entrypoint -> NULL -> segfault downstream,
+          * bisected via AGX3C_INLINE_STEPS). The fixup exports every
+          * entrypoint first (nir_fixup_is_exported.c, written for the
+          * OpenCL wrapper case). */
+         nir_fixup_is_exported(nir);
+         nir_remove_non_exported(nir);
+      }
+   }
+   AGX3C_CKPT("ckpt inline-block done\n\n");
    /* Texture/sampler descriptor derefs -> bindless handles FIRST, so
     * every later lowering (texture, fold, DCE) sees the driver-shape
     * NIR the emitter expects. */
    NIR_PASS(_, nir, nir_shader_instructions_pass,
             agx3c_convert_texture_derefs_cb, nir_metadata_control_flow,
             NULL);
+   AGX3C_CKPT("ckpt tex-conv done\n\n");
 
    if (getenv("AGX3C_DUMP_INTRINSICS")) {
       nir_print_shader(nir, stderr);
@@ -925,8 +1024,15 @@ main(int argc, char **argv)
             glsl_get_cl_type_size_align);
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
             glsl_get_cl_type_size_align);
+   /* Match the vtn address formats set above: Vulkan derefs are created
+    * 32-bit (temp/shared/global = 32bit_offset), the OpenCL path 62-bit.
+    * A 62bit pass over 32-bit derefs trips
+    * assert(addr->bit_size == deref->def.bit_size) in
+    * lower_explicit_io_deref (nir_lower_explicit_io.c:1845) -- it killed
+    * every FS with a surviving temp/shared deref (e.g. spirv-011). */
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
-            nir_address_format_62bit_generic);
+            vulkan ? nir_address_format_32bit_offset
+                   : nir_address_format_62bit_generic);
 
    if (vulkan) {
       /* Fold the vtn SSBO deref shape into load_global/store_global with
@@ -939,7 +1045,9 @@ main(int argc, char **argv)
        * the nir_builder bit-size assert. After the swap the fold's
        * base is the 64-bit preamble load. */
       NIR_PASS(_, nir, lower_vulkan_descriptors_to_preamble);
+      AGX3C_CKPT("ckpt desc-preamble done\n\n");
       bool ok = lower_ssbo_derefs_dxdirect(nir);
+      AGX3C_CKPT("ckpt ssbo-fold done\n\n");
       if (!ok && g_ssbo_fold.unsupported)
          fprintf(stderr, "agx3c: ssbo fold unmodelled shape: %s\n",
                  g_ssbo_fold.reason ? g_ssbo_fold.reason : "?");
@@ -966,6 +1074,62 @@ main(int argc, char **argv)
                }
             }
          }
+      }
+
+      /* Driver descriptor legalization for the AGX3 indexed-sampler ABI
+       * (hk_shader.c dispatch): single-texture fragments take the
+       * combined-sampler lowering -- immediate descriptors over per-draw
+       * rebased tables (texture_index = sampler_index = 0, so the emitter
+       * forms the imm/imm descriptor pair the AGX3C packer whitelists) --
+       * and everything else falls back to the indexed-sampler heap-index
+       * crawls. Both passes ship in libasahi_compiler.a; only their NIR
+       * shapes matter at compile time (the runtime bookkeeping like
+       * agx3_combined_sampler_valid lives in the driver's shader struct
+       * and is ICD-side work). The original shader is malloc'd by
+       * spirv_to_nir(NULL ctx), so the clone swap leaks it -- harmless in
+       * a one-shot tool. */
+      if (!getenv("AGX3C_SKIP_G17P") &&
+          agx_chip_uses_indexed_sampler_path(target_chip(target))) {
+         const bool native_agx3 = agx_chip_native_agx3(target_chip(target));
+         AGX3C_CKPT("ckpt g17p enter\n\n");
+         if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+            nir_shader *candidate =
+               agx_nir_g17p_combined_sampler_candidate(nir, native_agx3)
+                  ? nir_shader_clone(NULL, nir)
+                  : NULL;
+            AGX3C_CKPT("ckpt g17p candidate done\n\n");
+            struct agx_g17p_combined_sampler_binding binding;
+            if (candidate &&
+                agx_nir_lower_g17p_combined_sampler(candidate, &binding,
+                                                    native_agx3)) {
+               if (getenv("AGX3C_DUMP_DEREF"))
+                  fprintf(stderr,
+                          "agx3c: g17p combined-sampler lowering applied "
+                          "(tex_offs_B=%u smp_idx_offs_B=%u)\n",
+                          binding.texture_offset_B,
+                          binding.sampler_index_offset_B);
+               AGX3C_CKPT("ckpt g17p combined-lowered\n\n");
+               nir = candidate;
+            } else {
+               AGX3C_CKPT("ckpt g17p combined-refused\n\n");
+               /* candidate (if any) is leaked on purpose: it was
+                * nir_shader_clone(NULL, ...) (malloc-backed), so
+                * ralloc_free on it is not safe, and this is a one-shot
+                * CLI process. */
+               AGX3C_CKPT("ckpt g17p indexed-fallback done\n\n");
+               agx_nir_lower_g17p_indexed_samplers(nir, native_agx3);
+            }
+         } else {
+            agx_nir_lower_g17p_indexed_samplers(nir, native_agx3);
+            AGX3C_CKPT("ckpt g17p indexed-nonfs done\n\n");
+         }
+
+         NIR_PASS(_, nir, nir_shader_instructions_pass,
+                  agx3c_set_agx_to_preamble_cb, nir_metadata_control_flow,
+                  NULL);
+         AGX3C_CKPT("ckpt g17p set-agx done\n\n");
+         if (getenv("AGX3C_DUMP_POST_G17P"))
+            nir_print_shader(nir, stderr);
       }
    }
 
@@ -996,6 +1160,7 @@ main(int argc, char **argv)
                   nir_lower_io_use_interpolated_input_intrinsics);
       NIR_PASS(_, nir, nir_lower_io_to_scalar,
                nir_var_shader_in | nir_var_shader_out, NULL, NULL);
+      AGX3C_CKPT("ckpt io-scalar done\n\n");
       if (stage == MESA_SHADER_VERTEX) {
          /* Vertex outputs -> UVS (user varying slots): the pass derives
           * the unlinked layout itself (gather_components); relocatable
@@ -1010,6 +1175,7 @@ main(int argc, char **argv)
       }
       if (stage == MESA_SHADER_FRAGMENT) {
          NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
+         AGX3C_CKPT("ckpt interpolation\n\n");
          /* This fork's vtn leaves fs.uses_discard unset even when the
           * shader demotes; the fork's discard/sample-mask passes gate
           * on it. Detect and set it so those passes run. */
@@ -1039,18 +1205,25 @@ main(int argc, char **argv)
           * corpus hit "Unhandled intrinsic demote"). */
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx3c_lower_demote_cb,
                   nir_metadata_control_flow, NULL);
+         AGX3C_CKPT("ckpt demote-lowered\n\n");
          NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
+         AGX3C_CKPT("ckpt discard-zs\n\n");
          /* demote_samples -> sample_mask updates (the emitter's supported
           * kill form; this fork's vtn leaves uses_discard unset so the
           * driver-order sample-mask pass would otherwise be skipped). */
+         if (getenv("AGX3C_DUMP_PRE_SM"))
+            nir_print_shader(nir, stderr);
          NIR_PASS(_, nir, agx_nir_lower_sample_mask);
+         AGX3C_CKPT("ckpt sample-mask\n\n");
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx3c_fold_tests_zs_cb,
                   nir_metadata_control_flow, NULL);
+         AGX3C_CKPT("ckpt fold-tests-zs\n\n");
          /* Texture sampling -> AGX tex fetch (the fork driver's
           * compiler-level pass; MC's FS shaders are mostly
           * texture(Sampler, coord) — without it the sampler var derefs
           * and texture intrinsics reach the emitter unlowered). */
          NIR_PASS(_, nir, agx_nir_lower_texture);
+         AGX3C_CKPT("ckpt lower-texture\n\n");
          if (getenv("AGX3C_DUMP_DEREF")) {
             int nd = 0;
             nir_foreach_function_impl(impl, nir) {
@@ -1072,8 +1245,10 @@ main(int argc, char **argv)
           * lowering (store_output has no AGX emitter case; the epilog part
           * writes the tilebuffer colour registers). v1: no ZS/sample-mask
           * epilog. */
+         AGX3C_CKPT("ckpt pre-epilog\n\n");
          bool epi = agx_nir_lower_fs_output_to_epilog_for_device(
             nir, target_chip(target), &fs_epilog_link);
+         AGX3C_CKPT("ckpt epilog-lowering\n\n");
          fs_epilog_ready = epi;
          if (getenv("AGX3C_DUMP_INTRINSICS"))
             fprintf(stderr,
@@ -1098,7 +1273,17 @@ main(int argc, char **argv)
       fprintf(stderr, "--- end pre-preprocess dump ---\n");
    }
 
+   /* Standalone-SPIR-V callers must lower return/goto control flow before
+    * the compiler's divergence analyses: nir_divergence_analysis() asserts
+    * on nir_jump_return, and the fork names this exact caller shape
+    * (agx_nir_lower_subgroups.c: "standalone SPIR-V callers running
+    * agx_preprocess_nir() before nir_lower_returns / nir_opt_dead_cf").
+    * MC shaders carry OpReturn early exits (vtn -> nir_jump_return). */
+   NIR_PASS(_, nir, nir_lower_returns);
+   NIR_PASS(_, nir, nir_opt_dead_cf);
+
    agx_preprocess_nir(nir);
+   AGX3C_CKPT("ckpt preprocess done\n\n");
 
    NIR_PASS(_, nir, nir_opt_deref);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
@@ -1108,7 +1293,8 @@ main(int argc, char **argv)
    NIR_PASS(_, nir, nir_lower_explicit_io,
             nir_var_shader_temp | nir_var_function_temp | nir_var_mem_shared |
                nir_var_mem_global,
-            nir_address_format_62bit_generic);
+            vulkan ? nir_address_format_32bit_offset
+                   : nir_address_format_62bit_generic);
    optimize(nir);
    agx3c_drop_dead_derefs(nir);
 
@@ -1249,7 +1435,9 @@ main(int argc, char **argv)
    struct agx_shader_part part;
    memset(&part, 0, sizeof(part));
    extern const char *agx_last_compile_refusal(void);
+   AGX3C_CKPT("ckpt pre-compile\n\n");
    bool compiled = agx_compile_shader_nir(nir, &key, &part);
+   AGX3C_CKPT("ckpt post-compile\n\n");
    if (!compiled)
       fprintf(stderr, "agx3c: compiler refusal: %s\n",
               agx_last_compile_refusal());
