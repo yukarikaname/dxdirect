@@ -6823,3 +6823,15 @@ AGX_MESA_DEBUG=refuse|shaders, AGX3C_DUMP_DEREF, agx3c crash handler.
 Also landed: agx3c SIGSEGV/SIGBUS backtrace handler (crash reports were
 throttled and lldb hung on the big static binary), compile ret/info dump,
 32-bit bindless offset (intrinsic convention).
+
+Addendum (texture port, packer side): the accepted AIR operand shapes are
+whitelisted — agx3_g18g_binding_sample (agx3_pack_binary.c:4273) covers
+"all nine immediate/register/uniform descriptor pairs" but only under
+AGX_ISA_ENCODING_AGX3C (g18g_binding). Our emitted shape (descriptor in
+src[2] as uni0, 32-bit reg4 in src[3], immediate sampler in src[4])
+matches no accepted pair; the driver's full descriptor staging chain
+produces the approved pair shapes. Next-session entry point: diff the AIR
+texture_sample operands between a driver-compiled bindless 2D sample and
+ours (AGX_MESA_DEBUG=shaders dumps both), then align the txf->sample
+source mapping (likely needs the descriptor as a 64-bit published uniform
+in the expected slot + sampler operand form per the pair whitelist).
