@@ -1076,61 +1076,9 @@ main(int argc, char **argv)
          }
       }
 
-      /* Driver descriptor legalization for the AGX3 indexed-sampler ABI
-       * (hk_shader.c dispatch): single-texture fragments take the
-       * combined-sampler lowering -- immediate descriptors over per-draw
-       * rebased tables (texture_index = sampler_index = 0, so the emitter
-       * forms the imm/imm descriptor pair the AGX3C packer whitelists) --
-       * and everything else falls back to the indexed-sampler heap-index
-       * crawls. Both passes ship in libasahi_compiler.a; only their NIR
-       * shapes matter at compile time (the runtime bookkeeping like
-       * agx3_combined_sampler_valid lives in the driver's shader struct
-       * and is ICD-side work). The original shader is malloc'd by
-       * spirv_to_nir(NULL ctx), so the clone swap leaks it -- harmless in
-       * a one-shot tool. */
-      if (!getenv("AGX3C_SKIP_G17P") &&
-          agx_chip_uses_indexed_sampler_path(target_chip(target))) {
-         const bool native_agx3 = agx_chip_native_agx3(target_chip(target));
-         AGX3C_CKPT("ckpt g17p enter\n\n");
-         if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-            nir_shader *candidate =
-               agx_nir_g17p_combined_sampler_candidate(nir, native_agx3)
-                  ? nir_shader_clone(NULL, nir)
-                  : NULL;
-            AGX3C_CKPT("ckpt g17p candidate done\n\n");
-            struct agx_g17p_combined_sampler_binding binding;
-            if (candidate &&
-                agx_nir_lower_g17p_combined_sampler(candidate, &binding,
-                                                    native_agx3)) {
-               if (getenv("AGX3C_DUMP_DEREF"))
-                  fprintf(stderr,
-                          "agx3c: g17p combined-sampler lowering applied "
-                          "(tex_offs_B=%u smp_idx_offs_B=%u)\n",
-                          binding.texture_offset_B,
-                          binding.sampler_index_offset_B);
-               AGX3C_CKPT("ckpt g17p combined-lowered\n\n");
-               nir = candidate;
-            } else {
-               AGX3C_CKPT("ckpt g17p combined-refused\n\n");
-               /* candidate (if any) is leaked on purpose: it was
-                * nir_shader_clone(NULL, ...) (malloc-backed), so
-                * ralloc_free on it is not safe, and this is a one-shot
-                * CLI process. */
-               AGX3C_CKPT("ckpt g17p indexed-fallback done\n\n");
-               agx_nir_lower_g17p_indexed_samplers(nir, native_agx3);
-            }
-         } else {
-            agx_nir_lower_g17p_indexed_samplers(nir, native_agx3);
-            AGX3C_CKPT("ckpt g17p indexed-nonfs done\n\n");
-         }
-
-         NIR_PASS(_, nir, nir_shader_instructions_pass,
-                  agx3c_set_agx_to_preamble_cb, nir_metadata_control_flow,
-                  NULL);
-         AGX3C_CKPT("ckpt g17p set-agx done\n\n");
-         if (getenv("AGX3C_DUMP_POST_G17P"))
-            nir_print_shader(nir, stderr);
-      }
+      /* AGX3 descriptor legalization moved below the I/O + texture
+       * lowering sections to match driver order (post_tex runs before
+       * the compile entry's g17p legalization). */
    }
 
    /* Graphics stages: the upstream asahi Vulkan driver's hk_lower_nir I/O
@@ -1218,12 +1166,8 @@ main(int argc, char **argv)
          NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx3c_fold_tests_zs_cb,
                   nir_metadata_control_flow, NULL);
          AGX3C_CKPT("ckpt fold-tests-zs\n\n");
-         /* Texture sampling -> AGX tex fetch (the fork driver's
-          * compiler-level pass; MC's FS shaders are mostly
-          * texture(Sampler, coord) — without it the sampler var derefs
-          * and texture intrinsics reach the emitter unlowered). */
-         NIR_PASS(_, nir, agx_nir_lower_texture);
-         AGX3C_CKPT("ckpt lower-texture\n\n");
+         /* agx_nir_lower_texture moved below the I/O section: it must
+          * run before descriptor legalization and on every stage. */
          if (getenv("AGX3C_DUMP_DEREF")) {
             int nd = 0;
             nir_foreach_function_impl(impl, nir) {
@@ -1303,6 +1247,75 @@ main(int argc, char **argv)
    if (getenv("AGX3C_DUMP_PREPROCESS")) {
       nir_print_shader(nir, stderr);
       fprintf(stderr, "--- end pre-preprocess dump ---\n");
+   }
+
+   /* Driver order: texture-op lowering runs BEFORE descriptor
+    * legalization (hk_lower_nir_post_tex -> hk_compile_nir_impl), on
+    * every stage. The plain pass must not see the indexed crawls'
+    * 64-bit texture_offset descriptors: it reads that src as a packed
+    * SMP offset and narrows it to 16 bits (spirv-009: u2u16 over the
+    * heap-index word -> the packer's "texture descriptor operand"
+    * gate refusal). agx3c previously ran this fragment-only and after
+    * legalization. */
+   NIR_PASS(_, nir, agx_nir_lower_texture);
+   if (getenv("AGX3C_DUMP_PRE_EPI"))
+      nir_print_shader(nir, stderr);
+   AGX3C_CKPT("ckpt lower-texture\n\n");
+
+   /* Driver descriptor legalization for the AGX3 indexed-sampler ABI
+    * (hk_shader.c dispatch): single-texture fragments take the
+    * combined-sampler lowering -- immediate descriptors over per-draw
+    * rebased tables (texture_index = sampler_index = 0, so the emitter
+    * forms the imm/imm descriptor pair the AGX3C packer whitelists) --
+    * and everything else falls back to the indexed-sampler heap-index
+    * crawls. Both passes ship in libasahi_compiler.a; only their NIR
+    * shapes matter at compile time (the runtime bookkeeping like
+    * agx3_combined_sampler_valid lives in the driver's shader struct
+    * and is ICD-side work). The original shader is malloc'd by
+    * spirv_to_nir(NULL ctx), so the clone swap leaks it -- harmless in
+    * a one-shot tool. */
+   if (vulkan && !getenv("AGX3C_SKIP_G17P") &&
+       agx_chip_uses_indexed_sampler_path(target_chip(target))) {
+      const bool native_agx3 = agx_chip_native_agx3(target_chip(target));
+      AGX3C_CKPT("ckpt g17p enter\n\n");
+      if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+         nir_shader *candidate =
+            agx_nir_g17p_combined_sampler_candidate(nir, native_agx3)
+               ? nir_shader_clone(NULL, nir)
+               : NULL;
+         AGX3C_CKPT("ckpt g17p candidate done\n\n");
+         struct agx_g17p_combined_sampler_binding binding;
+         if (candidate &&
+             agx_nir_lower_g17p_combined_sampler(candidate, &binding,
+                                                 native_agx3)) {
+            if (getenv("AGX3C_DUMP_DEREF"))
+               fprintf(stderr,
+                       "agx3c: g17p combined-sampler lowering applied "
+                       "(tex_offs_B=%u smp_idx_offs_B=%u)\n",
+                       binding.texture_offset_B,
+                       binding.sampler_index_offset_B);
+            AGX3C_CKPT("ckpt g17p combined-lowered\n\n");
+            nir = candidate;
+         } else {
+            AGX3C_CKPT("ckpt g17p combined-refused\n\n");
+            /* candidate (if any) is leaked on purpose: it was
+             * nir_shader_clone(NULL, ...) (malloc-backed), so
+             * ralloc_free on it is not safe, and this is a one-shot
+             * CLI process. */
+            AGX3C_CKPT("ckpt g17p indexed-fallback done\n\n");
+            agx_nir_lower_g17p_indexed_samplers(nir, native_agx3);
+         }
+      } else {
+         agx_nir_lower_g17p_indexed_samplers(nir, native_agx3);
+         AGX3C_CKPT("ckpt g17p indexed-nonfs done\n\n");
+      }
+
+      NIR_PASS(_, nir, nir_shader_instructions_pass,
+               agx3c_set_agx_to_preamble_cb, nir_metadata_control_flow,
+               NULL);
+      AGX3C_CKPT("ckpt g17p set-agx done\n\n");
+      if (getenv("AGX3C_DUMP_POST_G17P"))
+         nir_print_shader(nir, stderr);
    }
 
    /* Standalone-SPIR-V callers must lower return/goto control flow before
