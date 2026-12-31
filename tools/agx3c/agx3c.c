@@ -29,6 +29,8 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <execinfo.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -556,6 +558,143 @@ agx3c_fold_tests_zs_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* ------------------------------------------------------------------ */
+/* v0 texture descriptor conversion                                    */
+/*                                                                     */
+/* The fork's vtn emits GL-style uniform-variable derefs for           */
+/* descriptor-decorated samplers/images (e.g. Sampler0: nir_var_       */
+/* uniform|image with var->data.descriptor_set/binding filled; users   */
+/* are tex instrs / image intrinsics). The driver converts those via   */
+/* hk_nir_lower_descriptors into nir_bindless_image_agx(heap_offs_B,   */
+/* .desc_set) — and the emitter resolves the per-set heap base from    */
+/* the preamble (agx_compile.c: "nir_load_preamble(desc_set(handle))").*/
+/*                                                                     */
+/* agx3c v0 uses the dxdirect descriptor ABI convention: 64 bytes per  */
+/* binding, descriptor at +0, set base = preamble slot desc_set. The   */
+/* ICD builds matching descriptor heaps at submit time (engine work,   */
+/* NOTES). Compile-side success is the goal; descriptor arrays and     */
+/* anything richer fail closed (left unconverted -> compile fails).    */
+/* ------------------------------------------------------------------ */
+#define DX_DESC_BINDING_STRIDE_B 64
+
+static nir_def *
+agx3c_texture_deref_to_handle(nir_builder *b, nir_deref_instr *d)
+{
+   bool dbg = getenv("AGX3C_DUMP_DEREF") != NULL;
+   /* Walk to the variable root through cast/struct derefs: vtn's raw
+    * shape is tex_src -> deref_cast -> ... -> var (the conv pass runs
+    * right after spirv_to_nir and sees the cast; later passes may
+    * collapse the chain). Descriptor arrays fail closed. */
+   nir_deref_instr *root = d;
+   for (;;) {
+      if (root->deref_type == nir_deref_type_var)
+         break;
+      if (root->deref_type == nir_deref_type_array ||
+          root->deref_type == nir_deref_type_array_wildcard ||
+          root->deref_type == nir_deref_type_ptr_as_array) {
+         if (dbg) fprintf(stderr, "agx3c: tex-conv skip: array deref\n");
+         return NULL;
+      }
+      if (!nir_src_is_deref(root->parent)) {
+         if (dbg) fprintf(stderr, "agx3c: tex-conv skip: no var root\n");
+         return NULL;
+      }
+      root = nir_src_as_deref(root->parent);
+   }
+   const nir_variable *v = root->var;
+   if (!(v->data.mode & (nir_var_uniform | nir_var_image))) {
+      if (dbg) fprintf(stderr, "agx3c: tex-conv skip: mode=0x%x\n",
+                       (unsigned)v->data.mode);
+      return NULL;
+   }
+   const struct glsl_type *t = v->type;
+   if (glsl_without_array(t) != t) {
+      if (dbg) fprintf(stderr, "agx3c: tex-conv skip: arrayed\n");
+      return NULL; /* descriptor array: v0 fails closed */
+   }
+   if (!glsl_type_is_sampler(t) && !glsl_type_is_image(t) &&
+       !glsl_type_is_texture(t)) {
+      if (dbg)
+         fprintf(stderr, "agx3c: tex-conv skip: type not sampler/image/texture"
+                          " (base=%d)\n",
+                 (int)glsl_get_base_type(t));
+      return NULL;
+   }
+   if (dbg)
+      fprintf(stderr, "agx3c: tex-conv CONVERT set=%u binding=%u\n",
+              v->data.descriptor_set, v->data.binding);
+   return nir_bindless_image_agx(
+      b,
+      nir_imm_int(b, (int)v->data.binding * DX_DESC_BINDING_STRIDE_B),
+      .desc_set = v->data.descriptor_set);
+}
+
+static bool
+agx3c_convert_texture_derefs_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)data;
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      bool progress = false;
+      /* Driver shape (hk_nir_lower_descriptors.c): steal the typed deref
+       * srcs, add texture_handle + sampler_handle srcs. Raw src
+       * assignment corrupts the use lists / leaves stale src-type tags
+       * (nir_validate "error: deref" caught it). */
+      int tid = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      if (tid >= 0) {
+         nir_deref_instr *d = nir_src_as_deref(tex->src[tid].src);
+         b->cursor = nir_before_instr(instr);
+         nir_def *h = agx3c_texture_deref_to_handle(b, d);
+         if (h) {
+            nir_steal_tex_src(tex, nir_tex_src_texture_deref);
+            nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, h);
+            progress = true;
+         }
+      }
+      int sid = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+      if (sid >= 0) {
+         nir_deref_instr *d = nir_src_as_deref(tex->src[sid].src);
+         b->cursor = nir_before_instr(instr);
+         if (agx3c_texture_deref_to_handle(b, d)) {
+            nir_steal_tex_src(tex, nir_tex_src_sampler_deref);
+            /* v0: constant sampler index. The driver reads the real
+             * index from the descriptor's sw tail at runtime
+             * (hk_sampled_image_descriptor_sw.sampler_index); the ICD
+             * publishes sampler state with its descriptor heap (engine
+             * work, NOTES). */
+            nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle,
+                                  nir_imm_intN_t(b, 0, 16));
+            progress = true;
+         }
+      }
+      return progress;
+   }
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_image_load:
+      case nir_intrinsic_image_store:
+      case nir_intrinsic_image_atomic:
+      case nir_intrinsic_image_atomic_swap:
+      case nir_intrinsic_image_size:
+      case nir_intrinsic_image_samples:
+         if (nir_src_is_deref(intr->src[0])) {
+            b->cursor = nir_before_instr(instr);
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            nir_def *h = agx3c_texture_deref_to_handle(b, d);
+            if (h) {
+               nir_def_rewrite_uses(&d->def, h);
+               return true;
+            }
+         }
+         break;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
 /* Dead var-derefs trip the emitter's "should've been lowered" assert:
  * vtn leaves sampler/uniform placeholder derefs (root=Sampler0,
  * nir_var_uniform) whose users our descriptor/texture foldings remove,
@@ -607,9 +746,24 @@ optimize(nir_shader *nir)
    } while (progress);
 }
 
+/* Crash visibility: this tool segfaults silently in places (throttled
+ * crash reports make diagnosis painful); dump a backtrace on fatal
+ * signals. */
+static void
+agx3c_crash_handler(int sig)
+{
+   void *bt[48];
+   int n = backtrace(bt, 48);
+   fprintf(stderr, "agx3c: signal %d backtrace:\n", sig);
+   backtrace_symbols_fd(bt, n, 2);
+   _exit(128 + sig);
+}
+
 int
 main(int argc, char **argv)
 {
+   signal(SIGSEGV, agx3c_crash_handler);
+   signal(SIGBUS, agx3c_crash_handler);
    const char *target = "g18g";
    const char *stage_s = "compute";
    const char *env_s = "vulkan";
@@ -708,6 +862,12 @@ main(int argc, char **argv)
       return 1;
    }
    nir_validate_shader(nir, "after spirv_to_nir");
+   /* Texture/sampler descriptor derefs -> bindless handles FIRST, so
+    * every later lowering (texture, fold, DCE) sees the driver-shape
+    * NIR the emitter expects. */
+   NIR_PASS(_, nir, nir_shader_instructions_pass,
+            agx3c_convert_texture_derefs_cb, nir_metadata_control_flow,
+            NULL);
 
    if (getenv("AGX3C_DUMP_INTRINSICS")) {
       nir_print_shader(nir, stderr);
@@ -1088,7 +1248,18 @@ main(int argc, char **argv)
    }
    struct agx_shader_part part;
    memset(&part, 0, sizeof(part));
-   agx_compile_shader_nir(nir, &key, &part);
+   extern const char *agx_last_compile_refusal(void);
+   bool compiled = agx_compile_shader_nir(nir, &key, &part);
+   if (!compiled)
+      fprintf(stderr, "agx3c: compiler refusal: %s\n",
+              agx_last_compile_refusal());
+   if (getenv("AGX3C_DUMP_DEREF"))
+      fprintf(stderr,
+              "agx3c: compile ret=%d binary_size=%u push_count=%u "
+              "uses_txf=%d local_size=%u scratch=%u\n",
+              (int)compiled, part.info.binary_size, part.info.push_count,
+              (int)part.info.uses_txf, part.info.local_size,
+              part.info.scratch_size);
 
    if (!part.info.binary_size) {
       fprintf(stderr, "agx3c: compile produced no code\n");

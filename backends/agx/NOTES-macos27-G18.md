@@ -6786,3 +6786,40 @@ Sweep now: vertex 15/199, fragment 7/199. Remaining walls (mapped):
 
 Template path unaffected (color_vert 168B compiles; graphics selftest
 PASS).
+
+## Texture descriptor port: NIR level done, packer operand gate is the next wall (2026-12-31)
+
+agx3c now converts the fork vtn's GL-style sampler/image uniform derefs
+(Sampler0: nir_var_uniform|image, var->data.descriptor_set/binding) into
+driver-shape NIR right after spirv_to_nir:
+
+- tex instrs: steal nir_tex_src_texture_deref / sampler_deref (the driver's
+  nir_steal_tex_src shape — raw src assignment corrupts NIR use lists and
+  leaves stale src-type tags), add texture_handle =
+  nir_bindless_image_agx(binding*64, .desc_set) and sampler_handle = 16-bit
+  constant 0 (driver reads the real sampler index from the descriptor sw
+  tail at runtime; the ICD publishes sampler state with its heap).
+- image intrinsics (load/store/atomic/size/samples): src[0] deref ->
+  nir_def_rewrite_uses(bindless handle).
+- Descriptor arrays and non-var-rooted chains fail closed.
+- Builder cursor MUST be set (instructions_pass hands an unset cursor;
+  nir_instr_insert on garbage segfaulted — crash handler backtrace caught
+  it).
+
+Corpus: vertex 15->16/199, fragment 7/199 (texture shaders moved from the
+NIR "should've been lowered" assert to the AGX3 packer's texture operand
+gate).
+
+Packer gate (agx3_pack_binary.c agx3_emit_texture_sample_g17g, ~4737):
+src[2] must be immediate 0; src[3]/src[4] (texture/sampler descriptor)
+must be 64-bit REGISTER/UNIFORM (even value) or immediate <= 15. Our
+emitted shape: src[2]=uni0, src[3]=32:reg4 -> declined. The gap is the
+txf->texture_sample AIR source mapping for bindless descriptors: the
+driver's full chain (descriptor staging / agx3_cprog_input / preamble
+publication) produces the 64-bit descriptor operand in the right slot.
+Diagnostics available: agx_last_compile_refusal() (wired into agx3c),
+AGX_MESA_DEBUG=refuse|shaders, AGX3C_DUMP_DEREF, agx3c crash handler.
+
+Also landed: agx3c SIGSEGV/SIGBUS backtrace handler (crash reports were
+throttled and lldb hung on the big static binary), compile ret/info dump,
+32-bit bindless offset (intrinsic convention).
