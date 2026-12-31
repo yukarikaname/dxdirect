@@ -3902,6 +3902,38 @@ typedef struct dx_vk_desc_set {
    dx_vk_desc_write_rec bindings[DX_DESC_MAX_BINDINGS];
 } dx_vk_desc_set;
 
+/* Descriptor update template tracking. The first profile run showed the
+ * game's per-draw push-descriptor path goes through templates exclusively
+ * (vkCmdPushDescriptorSetKHR arrives with writes=0, 658k calls; the real
+ * per-draw content rides vkCmdPushDescriptorSetWithTemplateKHR). Entries
+ * mirror VkDescriptorUpdateTemplateEntry; pData values are profiled at
+ * the recorded byte offsets. */
+#define DX_DESC_TEMPLATE_MAGIC 0x4458544Bu /* DXDT-K */
+#define DX_DESC_MAX_TEMPLATE_ENTRIES 32
+
+typedef struct dx_vk_desc_template_entry {
+   uint32_t dst_binding;
+   uint32_t dst_array;
+   uint32_t count;
+   uint32_t offset;
+   uint32_t stride;
+   VkDescriptorType type;
+} dx_vk_desc_template_entry;
+
+typedef struct dx_vk_desc_template {
+   uint32_t magic;
+   uint32_t entry_count;
+   uint32_t overflow;
+   dx_vk_desc_template_entry entries[DX_DESC_MAX_TEMPLATE_ENTRIES];
+} dx_vk_desc_template;
+
+static dx_vk_desc_template *
+dx_desc_template_of(const void *t)
+{
+   dx_vk_desc_template *tmpl = (dx_vk_desc_template *)t;
+   return (tmpl && tmpl->magic == DX_DESC_TEMPLATE_MAGIC) ? tmpl : NULL;
+}
+
 static dx_vk_desc_set *
 dx_desc_set_of(VkDescriptorSet s)
 {
@@ -4065,11 +4097,40 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 dx_CreateDescriptorUpdateTemplate(VkDevice device, const void *pCreateInfo,
     const VkAllocationCallbacks *pAllocator, VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
 {
-   (void)device; (void)pCreateInfo; (void)pAllocator;
-   if (!pDescriptorUpdateTemplate)
+   (void)device; (void)pAllocator;
+   if (!pDescriptorUpdateTemplate || !pCreateInfo)
       return VK_ERROR_INITIALIZATION_FAILED;
-   *pDescriptorUpdateTemplate = (VkDescriptorUpdateTemplate)dx_phalloc();
-   return *pDescriptorUpdateTemplate ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+   const VkDescriptorUpdateTemplateCreateInfo *ci = pCreateInfo;
+   dx_vk_desc_template *tmpl = calloc(1, sizeof(*tmpl));
+   if (!tmpl)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   tmpl->magic = DX_DESC_TEMPLATE_MAGIC;
+   tmpl->entry_count = ci->descriptorUpdateEntryCount;
+   for (uint32_t i = 0; i < ci->descriptorUpdateEntryCount; i++) {
+      if (i < DX_DESC_MAX_TEMPLATE_ENTRIES) {
+         const VkDescriptorUpdateTemplateEntry *e =
+            &ci->pDescriptorUpdateEntries[i];
+         tmpl->entries[i].dst_binding = e->dstBinding;
+         tmpl->entries[i].dst_array = e->dstArrayElement;
+         tmpl->entries[i].count = e->descriptorCount;
+         tmpl->entries[i].offset = e->offset;
+         tmpl->entries[i].stride = e->stride;
+         tmpl->entries[i].type = e->descriptorType;
+      } else {
+         tmpl->overflow++;
+      }
+   }
+   *pDescriptorUpdateTemplate = (VkDescriptorUpdateTemplate)tmpl;
+   dx_dbg("DescTemplate: entries=%u overflow=%u templateType=%d setLayout=%p",
+          ci->descriptorUpdateEntryCount, tmpl->overflow, (int)ci->templateType,
+          (void *)ci->descriptorSetLayout);
+   for (uint32_t i = 0; i < ci->descriptorUpdateEntryCount && i < 8; i++)
+      if (i < DX_DESC_MAX_TEMPLATE_ENTRIES)
+         dx_dbg("  tmpl[%u] b=%u+%u type=%d cnt=%u off=%u stride=%u", i,
+                tmpl->entries[i].dst_binding, tmpl->entries[i].dst_array,
+                (int)tmpl->entries[i].type, tmpl->entries[i].count,
+                tmpl->entries[i].offset, tmpl->entries[i].stride);
+   return VK_SUCCESS;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -4149,7 +4210,8 @@ static VKAPI_ATTR void VKAPI_CALL
 dx_DestroyDescriptorUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate x, const VkAllocationCallbacks *pAllocator)
 {
    (void)device; (void)pAllocator;
-   free(x);
+   if (dx_desc_template_of(x))
+      free((void *)x);
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4330,7 +4392,25 @@ dx_CmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer,
 static VKAPI_ATTR void VKAPI_CALL
 dx_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer, const void *pPushSetInfo)
 {
-   (void)commandBuffer; (void)pPushSetInfo;
+   (void)commandBuffer;
+   const VkPushDescriptorSetInfo *info = pPushSetInfo;
+   if (!info)
+      return;
+   dx_dbg("CmdPushDescriptorSet2KHR: layout=%p set=%u writes=%u",
+          (void *)info->layout, info->set, info->descriptorWriteCount);
+   const VkWriteDescriptorSet *ws = info->pDescriptorWrites;
+   for (uint32_t i = 0; ws && i < info->descriptorWriteCount && i < 8; i++)
+      dx_dbg("  push2[%u] b=%u+%u type=%d cnt=%u buf=%llx+0x%llx img=%llx",
+             i, ws[i].dstBinding, ws[i].dstArrayElement,
+             (int)ws[i].descriptorType, ws[i].descriptorCount,
+             (unsigned long long)(ws[i].pBufferInfo
+                                     ? (uintptr_t)ws[i].pBufferInfo->buffer
+                                     : 0),
+             (unsigned long long)(ws[i].pBufferInfo ? ws[i].pBufferInfo->offset
+                                                    : 0),
+             (unsigned long long)(ws[i].pImageInfo
+                                     ? (uintptr_t)ws[i].pImageInfo->imageView
+                                     : 0));
 }
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -4339,15 +4419,51 @@ dx_CmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer,
                                        VkDescriptorSetLayout layout,
                                        const void *pData)
 {
-   (void)commandBuffer; (void)descriptorUpdateTemplate; (void)layout;
-   (void)pData;
+   (void)commandBuffer;
+   /* The game's real per-draw descriptor path (first profile run:
+    * 658k bare-KHR calls all with writes=0; template carries the
+    * content). Profile entries + the handles pData holds. */
+   dx_vk_desc_template *tmpl = dx_desc_template_of(descriptorUpdateTemplate);
+   dx_dbg("CmdPushDescWithTemplate: layout=%p tmpl=%p entries=%u%s data=%p",
+          (void *)layout, (void *)descriptorUpdateTemplate,
+          tmpl ? tmpl->entry_count : 0u, tmpl ? "" : " UNTRACKED", pData);
+   if (!tmpl || !pData)
+      return;
+   for (uint32_t i = 0; i < tmpl->entry_count && i < 8; i++) {
+      const dx_vk_desc_template_entry *e = &tmpl->entries[i];
+      const char *raw = (const char *)pData + e->offset;
+      uint64_t v0 = 0, v1 = 0;
+      switch (e->type) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+      case VK_DESCRIPTOR_TYPE_SAMPLER:
+         v0 = *(const uint64_t *)raw; /* buffer/sampler/inline handle */
+         break;
+      default:
+         /* image-backed: VkDescriptorImageInfo {sampler, imageView, layout} */
+         v0 = *(const uint64_t *)raw;
+         v1 = *(const uint64_t *)(raw + 8);
+         break;
+      }
+      dx_dbg("  tmplPush[%u] b=%u+%u type=%d cnt=%u off=%u: h=%llx img=%llx",
+             i, e->dst_binding, e->dst_array, (int)e->type, (int)e->count,
+             e->offset, (unsigned long long)v0, (unsigned long long)v1);
+   }
 }
 
 static VKAPI_ATTR void VKAPI_CALL
 dx_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
                                         const void *pPushSetInfo)
 {
-   (void)commandBuffer; (void)pPushSetInfo;
+   const VkPushDescriptorSetWithTemplateInfo *info = pPushSetInfo;
+   if (!info)
+      return;
+   dx_CmdPushDescriptorSetWithTemplateKHR(
+      commandBuffer, (const void *)info->descriptorUpdateTemplate,
+      (VkDescriptorSetLayout)info->layout, info->pData);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
