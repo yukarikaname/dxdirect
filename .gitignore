@@ -35,3 +35,6 @@ backends/agx/refs/g18g-metallib/*.bin
 /tools/dxd-vk-icd/icd_compute_selftest
 /tools/dxd-vk-icd/icd_graphics_selftest
 /tools/*/*.log
+
+# Reverse-engineering working notes: local-only, not repo documentation
+backends/agx/NOTES-*.md
