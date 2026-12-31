@@ -38,6 +38,8 @@
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_chip.h"
+#include "aurora/lib/agx_linker.h"
+#include "aurora/lib/agx_nir_lower_vbo.h"
 
 /* Pipeline checkpoints for bisecting compiler walls; silent unless
  * AGX3C_CKPT=1 (the ICD captures agx3c stderr, so keep normal runs
@@ -759,6 +761,54 @@ agx3c_set_agx_to_preamble_cb(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* load_vbo_stride_agx -> preamble word. The driver resolves dynamic
+ * strides through the root table (draw.attrib_strides[slot],
+ * hk_nir_lower_descriptors.c); agx3c v0 has no root table, so 32-bit
+ * stride slots live above the vertex-ABI region:
+ * uniform_base(256) + 4*nr + 2*nr + 8 + 4*slot (VBO bases at 4*vbo,
+ * clamps at 4*nr+2*vbo, first_vertex/base_instance after them). The
+ * ICD publishes per-binding strides from VkPipelineVertexInputState
+ * there later (engine work, NOTES). */
+static unsigned g_agx3c_vbo_nr;
+
+static bool
+agx3c_vbo_stride_to_preamble_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_vbo_stride_agx)
+      return false;
+   if (!nir_src_is_const(intr->src[0]))
+      return false; /* fail closed: emitter refuses what stays */
+   const unsigned slot = nir_src_as_uint(intr->src[0]);
+   b->cursor = nir_before_instr(instr);
+   const unsigned base =
+      256 + 4 * g_agx3c_vbo_nr + 2 * g_agx3c_vbo_nr + 8 + 4 * slot;
+   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 32, .base = base));
+   return true;
+}
+
+/* UVS slot indirection: agx_nir_lower_uvs emits load_uvs_index_agx for
+ * non-relocatable multi-varying layouts; the driver resolves it at link
+ * time (inline_uvs_index, agx_nir_lower_uvs.c). agx3c compiles
+ * standalone, so v0 uses the identity mapping (slot = location) -- the
+ * ICD's pipeline linking and UVS publication must use the same mapping
+ * for VS/FS to agree (engine work, NOTES). */
+static bool
+agx3c_inline_uvs_index_cb(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_uvs_index_agx)
+      return false;
+   const unsigned slot = nir_intrinsic_io_semantics(intr).location;
+   b->cursor = nir_before_instr(instr);
+   nir_def_replace(&intr->def, nir_imm_intN_t(b, slot, 16));
+   return true;
+}
+
 /* Dead var-derefs trip the emitter's "should've been lowered" assert:
  * vtn leaves sampler/uniform placeholder derefs (root=Sampler0,
  * nir_var_uniform) whose users our descriptor/texture foldings remove,
@@ -1316,6 +1366,87 @@ main(int argc, char **argv)
       AGX3C_CKPT("ckpt g17p set-agx done\n\n");
       if (getenv("AGX3C_DUMP_POST_G17P"))
          nir_print_shader(nir, stderr);
+   }
+
+   /* Vertex attribute fetch lowering (driver order: descriptor
+    * legalization first, then hk_compile_shader's lower_vbo call). The
+    * driver's attribs[] comes from VkPipelineVertexInputState at pipeline
+    * creation; agx3c compiles standalone, so v1 synthesizes the layout
+    * from the shader's load_input locations: every read slot becomes
+    * R32G32B32A32_SFLOAT with runtime strides (dynamic_strides: the
+    * lowering emits nir_load_vbo_stride_agx instead of baking a stride)
+    * and soft-fault robustness. The ICD publishes the real layout and
+    * VBO bases/strides through the vertex ABI uniforms later (engine
+    * work, NOTES). G18G is AGX3D: agx_chip_agx3_path() is false, so the
+    * driver uses the plain (non-raw) lowering here. */
+   if (stage == MESA_SHADER_VERTEX) {
+      NIR_PASS(_, nir, nir_shader_instructions_pass,
+               agx3c_inline_uvs_index_cb, nir_metadata_control_flow, NULL);
+
+      struct agx_velem_key attribs[AGX_MAX_ATTRIBS] = {{0}};
+      bool too_many = false;
+      /* nr for the vertex-ABI uniform layout: the driver reads
+       * info.vs.attrib_components_read (its own struct); agx3c computes
+       * the same value from the shader's load_input slots -- highest
+       * read slot + 1 (lower_vbo consumes the intrinsics below). */
+      unsigned max_slot = 0;
+      bool any_attrib = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+               if (ii->intrinsic != nir_intrinsic_load_input)
+                  continue;
+               nir_src *off = nir_get_io_offset_src(ii);
+               if (!nir_src_is_const(*off)) {
+                  fprintf(stderr,
+                          "agx3c: attribute indirects are not supported "
+                          "(fail closed)\n");
+                  return 1;
+               }
+               unsigned idx =
+                  nir_intrinsic_base(ii) + nir_src_as_uint(*off);
+               if (idx >= AGX_MAX_ATTRIBS) {
+                  too_many = true;
+                  continue;
+               }
+               attribs[idx].format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+               if (idx > max_slot)
+                  max_slot = idx;
+               any_attrib = true;
+            }
+         }
+      }
+      if (too_many) {
+         fprintf(stderr, "agx3c: shader reads more than %d attribute "
+                         "slots (fail closed)\n",
+                 AGX_MAX_ATTRIBS);
+         return 1;
+      }
+      struct agx_robustness rs = {
+         .level = AGX_ROBUSTNESS_DISABLED,
+         .soft_fault = true,
+      };
+      agx_nir_lower_vbo(nir, attribs, rs, true);
+      AGX3C_CKPT("ckpt lower-vbo done\n\n");
+
+      /* Vertex ABI uniform mapping (driver order: right after lower_vbo,
+       * hk_compile_shader): the VUNI intrinsics (per-attribute VBO base,
+       * clamp bounds, first_vertex, base_instance) become preamble words.
+       * uniform_base=256 keeps the vertex ABI above dxdirect's descriptor
+       * table region (halfwords 0..255: GPU-VA slots at slot*4, per-set
+       * heap bases at slots 60..63), so UBO and attribute words never
+       * collide; the ICD publishes VBO bases/strides at 256 +
+       * AGX_ABI_VUNI_* later (engine work, NOTES). */
+      unsigned nr = any_attrib ? max_slot + 1 : 0;
+      agx_nir_lower_non_monolithic_uniforms_at(nir, nr, 256);
+      g_agx3c_vbo_nr = nr;
+      NIR_PASS(_, nir, nir_shader_instructions_pass,
+               agx3c_vbo_stride_to_preamble_cb, nir_metadata_control_flow,
+               NULL);
+      AGX3C_CKPT("ckpt vuni-uniforms done\n\n");
    }
 
    /* Standalone-SPIR-V callers must lower return/goto control flow before
